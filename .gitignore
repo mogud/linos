@@ -6,4 +6,5 @@ build/
 *.elf
 *.ppm
 *.png
+!docs/assets/*.png
 serial.log
