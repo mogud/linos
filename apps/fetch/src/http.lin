@@ -1,0 +1,770 @@
+// Pure-Lin URL parser, UDP DNS A-record resolver (10.0.2.3:53),
+// HTTP/1.1 client (Content-Length, chunked, redirects), and TLS 1.3 HTTPS transport.
+
+import std.fs
+import std.io
+import std.net
+import std.time
+import std.tls
+
+pub const MAX_REDIRECTS: I64 = 4
+pub const MAX_BODY_BYTES: I64 = 1048576 // 1 MiB safety cap
+
+pub struct ParsedUrl {
+	pub scheme: String // "http", "https", "file"
+	pub host: String
+	pub port: U16
+	pub explicitPort: Bool
+	pub path: String   // includes leading '/' and optional '?query'
+}
+
+pub struct HttpResponse {
+	pub status: I64
+	pub statusText: String
+	pub contentType: String
+	pub location: String
+	pub finalUrl: String
+	pub scheme: String
+	pub isTls: Bool
+	pub tlsCipher: U16
+	pub body: List[U8]
+}
+
+pub fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+pub fun StrEqCI(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		if AsciiLowerByte(ab[i]) != AsciiLowerByte(bb[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+pub fun StrStartsWith(s: String, prefix: String) -> Bool {
+	let sb = s.Bytes()
+	let pb = prefix.Bytes()
+	if sb.Len() < pb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < pb.Len() {
+		if sb[i] != pb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+pub fun StrStartsWithCI(s: String, prefix: String) -> Bool {
+	let sb = s.Bytes()
+	let pb = prefix.Bytes()
+	if sb.Len() < pb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < pb.Len() {
+		if AsciiLowerByte(sb[i]) != AsciiLowerByte(pb[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+pub fun StrContainsCI(s: String, needle: String) -> Bool {
+	let sb = s.Bytes()
+	let nb = needle.Bytes()
+	if nb.Len() == 0 {
+		return true
+	}
+	if sb.Len() < nb.Len() {
+		return false
+	}
+	let limit = sb.Len() - nb.Len()
+	var i: I64 = 0
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < nb.Len() {
+			if AsciiLowerByte(sb[i + j]) != AsciiLowerByte(nb[j]) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+pub fun StrSub(s: String, start: I64, end: I64) -> String {
+	let bs = s.Bytes()
+	let lo = if start < 0 { 0 } else if start > bs.Len() { bs.Len() } else { start }
+	let hi = if end < lo { lo } else if end > bs.Len() { bs.Len() } else { end }
+	let sb = StringBuilder.WithCapacity(hi - lo)
+	var i = lo
+	for i < hi {
+		sb.AppendByte(bs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun StrTrim(s: String) -> String {
+	let bs = s.Bytes()
+	var lo: I64 = 0
+	var hi = bs.Len()
+	for lo < hi && (bs[lo] == 0x20u8 || bs[lo] == 0x09u8 || bs[lo] == 0x0Du8 || bs[lo] == 0x0Au8) {
+		lo += 1
+	}
+	for hi > lo && (bs[hi - 1] == 0x20u8 || bs[hi - 1] == 0x09u8 || bs[hi - 1] == 0x0Du8 || bs[hi - 1] == 0x0Au8) {
+		hi -= 1
+	}
+	if lo == 0 && hi == bs.Len() {
+		return s
+	}
+	StrSub(s, lo, hi)
+}
+
+fun ParseDecI64(s: String) -> ?I64 {
+	let bs = StrTrim(s).Bytes()
+	if bs.Len() == 0 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b < 0x30u8 || b > 0x39u8 {
+			return .None
+		}
+		acc = acc * 10 + ((b - 0x30u8) as I64)
+		i += 1
+	}
+	.Some(acc)
+}
+
+pub fun ParseUrl(rawUrl: String) -> ParsedUrl ! String {
+	let trimmed = StrTrim(rawUrl)
+	if trimmed.Len() == 0 {
+		return .Err("empty URL")
+	}
+	// Strip #fragment
+	let tb = trimmed.Bytes()
+	var endPos = tb.Len()
+	var fi: I64 = 0
+	for fi < tb.Len() {
+		if tb[fi] == b'#' {
+			endPos = fi
+			break
+		}
+		fi += 1
+	}
+	let u = StrSub(trimmed, 0, endPos)
+
+	if StrStartsWithCI(u, "file:///") {
+		let p = StrSub(u, 7, u.Bytes().Len())
+		return .Ok(ParsedUrl{ scheme: "file"; host: ""; port: 0u16; explicitPort: false; path: p })
+	}
+	if StrStartsWithCI(u, "file://") {
+		let p = StrSub(u, 6, u.Bytes().Len())
+		return .Ok(ParsedUrl{ scheme: "file"; host: ""; port: 0u16; explicitPort: false; path: p })
+	}
+
+	var scheme = ""
+	var rest = ""
+	var defaultPort: U16 = 80u16
+	if StrStartsWithCI(u, "https://") {
+		scheme = "https"
+		rest = StrSub(u, 8, u.Bytes().Len())
+		defaultPort = 443u16
+	} else if StrStartsWithCI(u, "http://") {
+		scheme = "http"
+		rest = StrSub(u, 7, u.Bytes().Len())
+		defaultPort = 80u16
+	} else {
+		return .Err("unsupported URL scheme: " + u)
+	}
+
+	let rb = rest.Bytes()
+	var authEnd = rb.Len()
+	var i: I64 = 0
+	for i < rb.Len() {
+		if rb[i] == b'/' || rb[i] == b'?' {
+			authEnd = i
+			break
+		}
+		i += 1
+	}
+	let authority = StrSub(rest, 0, authEnd)
+	if authority.Len() == 0 {
+		return .Err("missing host in URL")
+	}
+	var path = if authEnd < rb.Len() {
+		let tail = StrSub(rest, authEnd, rb.Len())
+		if tail.Bytes()[0] == b'?' { "/" + tail } else { tail }
+	} else {
+		"/"
+	}
+
+	let ab = authority.Bytes()
+	var colonIdx: I64 = -1
+	var ci: I64 = 0
+	for ci < ab.Len() {
+		if ab[ci] == b':' {
+			colonIdx = ci
+		}
+		ci += 1
+	}
+	var host = authority
+	var port = defaultPort
+	var explicitPort = false
+	if colonIdx >= 0 {
+		host = StrSub(authority, 0, colonIdx)
+		let portStr = StrSub(authority, colonIdx + 1, ab.Len())
+		match ParseDecI64(portStr) {
+			.Some(pv) => {
+				if pv <= 0 || pv > 65535 {
+					return .Err("invalid port: " + portStr)
+				}
+				port = pv as U16
+				explicitPort = pv != (defaultPort as I64)
+			}
+			.None => return .Err("invalid port: " + portStr)
+		}
+	}
+	if host.Len() == 0 {
+		return .Err("missing host in URL")
+	}
+	.Ok(ParsedUrl{
+		scheme: scheme
+		host: host
+		port: port
+		explicitPort: explicitPort
+		path: path
+	})
+}
+
+pub fun FormatOrigin(u: ParsedUrl) -> String {
+	if u.scheme == "file" {
+		return "file://"
+	}
+	if u.explicitPort {
+		return u.scheme + "://" + u.host + ":" + (u.port as I64).ToString()
+	}
+	u.scheme + "://" + u.host
+}
+
+pub fun ResolveUrl(baseUrl: String, href: String) -> String {
+	let h = StrTrim(href)
+	if h.Len() == 0 {
+		return baseUrl
+	}
+	if StrStartsWithCI(h, "http://") || StrStartsWithCI(h, "https://") || StrStartsWithCI(h, "file://") {
+		return h
+	}
+	let base = match ParseUrl(baseUrl) {
+		.Ok(u) => u
+		.Err(_) => return h
+	}
+	if StrStartsWith(h, "//") {
+		return base.scheme + ":" + h
+	}
+	if h.Bytes()[0] == b'/' {
+		return FormatOrigin(base) + h
+	}
+	// Strip query from base path and keep directory prefix
+	let pb = base.path.Bytes()
+	var pathEnd = pb.Len()
+	var qi: I64 = 0
+	for qi < pb.Len() {
+		if pb[qi] == b'?' {
+			pathEnd = qi
+			break
+		}
+		qi += 1
+	}
+	var lastSlash: I64 = 0
+	var si: I64 = 0
+	for si < pathEnd {
+		if pb[si] == b'/' {
+			lastSlash = si
+		}
+		si += 1
+	}
+	let dir = StrSub(base.path, 0, lastSlash + 1)
+	if base.scheme == "file" {
+		return "file://" + dir + h
+	}
+	FormatOrigin(base) + dir + h
+}
+
+/// Resolves an IPv4 literal, `localhost`, or domain name via UDP A-record query to `10.0.2.3:53`.
+pub fun ResolveHostV4(host: String) -> net.IpAddr ! String {
+	match net.IpAddr.Parse(host) {
+		.Some(ip) => return .Ok(ip)
+		.None => {}
+	}
+	if StrEqCI(host, "localhost") {
+		return .Ok(net.IpAddr.LocalhostV4())
+	}
+
+	let dnsAddr = net.SocketAddr.New(net.IpAddr.FromV4(10u8, 0u8, 2u8, 3u8), 53u16)
+	var sock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => return .Err("DNS socket bind failed: " + e.ToString())
+	}
+	defer { sock.Close() }
+
+	let timeout = time.Duration.FromSeconds(3)
+	sock.SetReadTimeout(timeout)
+	sock.SetWriteTimeout(timeout)
+
+	let txId: U16 = ((time.NowNanos() ^ 0x4C49) & 0xFFFF) as U16
+	let query = match net.BuildDnsQuery(host, txId, 1u16) {
+		.Ok(q) => q
+		.Err(e) => return .Err("DNS query build failed: " + e.ToString())
+	}
+	match sock.SendTo(query.AsSlice(), dnsAddr) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("DNS send failed: " + e.ToString())
+	}
+
+	let rx: List[U8] = []
+	let deadlineNs = time.NowNanos() + timeout.AsNanos()
+	for true {
+		rx.Clear()
+		let meta = match sock.RecvFrom(rx, 2048) {
+			.Ok(m) => m
+			.Err(e) => return .Err("DNS lookup failed for " + host + ": " + e.ToString())
+		}
+		if meta.n >= 12 {
+			let resp = rx[0..meta.n]
+			let gotId = (((resp[0] as I64) << 8) | (resp[1] as I64)) as U16
+			if gotId == txId && (resp[2] & 0x80u8) != 0u8 {
+				match net.ParseDnsResponse(resp, txId) {
+					.Ok(ips) => {
+						var i: I64 = 0
+						for i < ips.Len() {
+							if ips[i].IsV4() {
+								return .Ok(ips[i])
+							}
+							i += 1
+						}
+						if ips.Len() > 0 {
+							return .Ok(ips[0])
+						}
+						return .Err("DNS returned no records for " + host)
+					}
+					.Err(e) => return .Err("DNS error for " + host + ": " + e.ToString())
+				}
+			}
+		}
+		let rem = deadlineNs - time.NowNanos()
+		if rem <= 0 {
+			return .Err("DNS timeout for " + host)
+		}
+		sock.SetReadTimeout(time.Duration.FromNanos(rem))
+	}
+	.Err("DNS timeout for " + host)
+}
+
+fun AppendStr(dst: List[U8], s: String) {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		dst.Push(bs[i])
+		i += 1
+	}
+}
+
+fun WriteAll[S](var stream: S, data: Slice[U8]) -> Unit ! io.IoError where S: io.Writer {
+	var off: I64 = 0
+	for off < data.Len() {
+		let n = try stream.Write(data[off..data.Len()])
+		if n <= 0 {
+			return .Err(io.IoError.New(.WriteZero, "short write"))
+		}
+		off += n
+	}
+	.Ok(.())
+}
+
+fun FindHeaderEnd(raw: Slice[U8]) -> struct(I64, I64) {
+	let n = raw.Len()
+	var i: I64 = 0
+	for i + 3 < n {
+		if raw[i] == 0x0Du8 && raw[i + 1] == 0x0Au8 && raw[i + 2] == 0x0Du8 && raw[i + 3] == 0x0Au8 {
+			return .(i, i + 4)
+		}
+		i += 1
+	}
+	i = 0
+	for i + 1 < n {
+		if raw[i] == 0x0Au8 && raw[i + 1] == 0x0Au8 {
+			return .(i, i + 2)
+		}
+		i += 1
+	}
+	.(-1, -1)
+}
+
+struct ParsedHeaders {
+	status: I64
+	statusText: String
+	contentType: String
+	location: String
+	contentLength: I64 // -1 if absent
+	chunked: Bool
+}
+
+fun ParseHeaders(hdrBytes: Slice[U8]) -> ParsedHeaders {
+	var out = ParsedHeaders{
+		status: 0
+		statusText: ""
+		contentType: ""
+		location: ""
+		contentLength: -1
+		chunked: false
+	}
+	let n = hdrBytes.Len()
+	var pos: I64 = 0
+	var lineIdx: I64 = 0
+	for pos < n {
+		var end = pos
+		for end < n && hdrBytes[end] != 0x0Au8 && hdrBytes[end] != 0x0Du8 {
+			end += 1
+		}
+		let line = String.FromBytes(hdrBytes[pos..end])
+		if lineIdx == 0 {
+			// HTTP/1.1 200 OK
+			let lb = line.Bytes()
+			var sp: I64 = 0
+			for sp < lb.Len() && lb[sp] != 0x20u8 {
+				sp += 1
+			}
+			for sp < lb.Len() && lb[sp] == 0x20u8 {
+				sp += 1
+			}
+			var code: I64 = 0
+			for sp < lb.Len() && lb[sp] >= 0x30u8 && lb[sp] <= 0x39u8 {
+				code = code * 10 + ((lb[sp] - 0x30u8) as I64)
+				sp += 1
+			}
+			out.status = code
+			for sp < lb.Len() && lb[sp] == 0x20u8 {
+				sp += 1
+			}
+			out.statusText = StrTrim(StrSub(line, sp, lb.Len()))
+		} else {
+			let lb = line.Bytes()
+			var colon: I64 = -1
+			var ci: I64 = 0
+			for ci < lb.Len() {
+				if lb[ci] == b':' {
+					colon = ci
+					break
+				}
+				ci += 1
+			}
+			if colon > 0 {
+				let name = StrTrim(StrSub(line, 0, colon))
+				let val = StrTrim(StrSub(line, colon + 1, lb.Len()))
+				if StrEqCI(name, "content-type") {
+					out.contentType = val
+				} else if StrEqCI(name, "location") {
+					out.location = val
+				} else if StrEqCI(name, "content-length") {
+					match ParseDecI64(val) {
+						.Some(cl) => { out.contentLength = cl }
+						.None => {}
+					}
+				} else if StrEqCI(name, "transfer-encoding") {
+					if StrContainsCI(val, "chunked") {
+						out.chunked = true
+					}
+				}
+			}
+		}
+		lineIdx += 1
+		pos = end
+		if pos < n && hdrBytes[pos] == 0x0Du8 { pos += 1 }
+		if pos < n && hdrBytes[pos] == 0x0Au8 { pos += 1 }
+	}
+	out
+}
+
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8) as I64 }
+	if b >= 0x61u8 && b <= 0x66u8 { return 10 + ((b - 0x61u8) as I64) }
+	if b >= 0x41u8 && b <= 0x46u8 { return 10 + ((b - 0x41u8) as I64) }
+	-1
+}
+
+fun DecodeChunked(raw: Slice[U8]) -> List[U8] {
+	let out: List[U8] = []
+	let n = raw.Len()
+	var pos: I64 = 0
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && raw[lineEnd] != 0x0Au8 && raw[lineEnd] != 0x0Du8 {
+			lineEnd += 1
+		}
+		var chunkSize: I64 = 0
+		var gotDigit = false
+		var p = pos
+		for p < lineEnd {
+			let b = raw[p]
+			if b == b';' || b == 0x20u8 || b == 0x09u8 {
+				break
+			}
+			let d = HexDigitVal(b)
+			if d < 0 {
+				break
+			}
+			gotDigit = true
+			chunkSize = (chunkSize << 4) | d
+			p += 1
+		}
+		if !gotDigit {
+			break
+		}
+		pos = lineEnd
+		if pos < n && raw[pos] == 0x0Du8 { pos += 1 }
+		if pos < n && raw[pos] == 0x0Au8 { pos += 1 }
+		if chunkSize == 0 {
+			break
+		}
+		let copyLen = if pos + chunkSize <= n { chunkSize } else { n - pos }
+		var k: I64 = 0
+		for k < copyLen && out.Len() < MAX_BODY_BYTES {
+			out.Push(raw[pos + k])
+			k += 1
+		}
+		pos += copyLen
+		if pos < n && raw[pos] == 0x0Du8 { pos += 1 }
+		if pos < n && raw[pos] == 0x0Au8 { pos += 1 }
+	}
+	out
+}
+
+fun HasChunkedTerminator(body: Slice[U8]) -> Bool {
+	let n = body.Len()
+	if n < 5 {
+		return false
+	}
+	if n >= 5 && body[n - 5] == 0x30u8 && body[n - 4] == 0x0Du8 && body[n - 3] == 0x0Au8 &&
+			body[n - 2] == 0x0Du8 && body[n - 1] == 0x0Au8 {
+		return true
+	}
+	false
+}
+
+fun ReadHttpResponse[S](var stream: S) -> struct(ParsedHeaders, List[U8]) ! String where S: io.Reader {
+	let raw: List[U8] = []
+	var hdrEnd: I64 = -1
+	var bodyStart: I64 = -1
+	var hdrs = ParsedHeaders{
+		status: 0
+		statusText: ""
+		contentType: ""
+		location: ""
+		contentLength: -1
+		chunked: false
+	}
+
+	for raw.Len() < MAX_BODY_BYTES + 65536 {
+		let got = match stream.Read(raw, 8192) {
+			.Ok(n) => n
+			.Err(e) => {
+				if hdrEnd >= 0 && raw.Len() > bodyStart {
+					// Partial body still usable if peer aborted without close_notify
+					break
+				}
+				return .Err("read error: " + e.ToString())
+			}
+		}
+		if got == 0 {
+			break
+		}
+		if hdrEnd < 0 {
+			let .(he, bs) = FindHeaderEnd(raw.AsSlice())
+			if he >= 0 {
+				hdrEnd = he
+				bodyStart = bs
+				hdrs = ParseHeaders(raw[0..hdrEnd])
+			}
+		}
+		if hdrEnd >= 0 {
+			let haveBody = raw.Len() - bodyStart
+			if hdrs.contentLength >= 0 && haveBody >= hdrs.contentLength {
+				break
+			}
+			if hdrs.chunked && HasChunkedTerminator(raw[bodyStart..raw.Len()]) {
+				break
+			}
+		}
+	}
+
+	if hdrEnd < 0 {
+		return .Err("invalid HTTP response (no header terminator)")
+	}
+
+	let bodySlice = raw[bodyStart..raw.Len()]
+	let body = if hdrs.chunked {
+		DecodeChunked(bodySlice)
+	} else {
+		let want = if hdrs.contentLength >= 0 && hdrs.contentLength < bodySlice.Len() {
+			hdrs.contentLength
+		} else {
+			bodySlice.Len()
+		}
+		let out = List[U8].WithCapacity(want)
+		var i: I64 = 0
+		for i < want && out.Len() < MAX_BODY_BYTES {
+			out.Push(bodySlice[i])
+			i += 1
+		}
+		out
+	}
+	.Ok(.(hdrs, body))
+}
+
+fun HttpGetSingle(url: ParsedUrl, fullUrl: String, insecure: Bool) -> HttpResponse ! String {
+	if url.scheme == "file" {
+		match fs.ReadBytes(url.path) {
+			.Ok(data) => {
+				return .Ok(HttpResponse{
+					status: 200
+					statusText: "OK"
+					contentType: "text/plain"
+					location: ""
+					finalUrl: fullUrl
+					scheme: "file"
+					isTls: false
+					tlsCipher: 0u16
+					body: data
+				})
+			}
+			.Err(e) => return .Err("file read failed: " + e.ToString())
+		}
+	}
+
+	let ip = try ResolveHostV4(url.host)
+	let addr = net.SocketAddr.New(ip, url.port)
+	let timeout = time.Duration.FromSeconds(10)
+	let cfg = net.ConnectConfig{ timeout: timeout; noDelay: true; keepAlive: false }
+	var tcp = match net.TcpStream.ConnectWith(addr, cfg) {
+		.Ok(s) => s
+		.Err(e) => return .Err("connect " + addr.ToString() + " failed: " + e.ToString())
+	}
+	tcp.SetReadTimeout(timeout)
+	tcp.SetWriteTimeout(timeout)
+
+	let hostHeader = if url.explicitPort {
+		url.host + ":" + (url.port as I64).ToString()
+	} else {
+		url.host
+	}
+	let reqStr = "GET " + url.path + " HTTP/1.1\r\n" +
+		"Host: " + hostHeader + "\r\n" +
+		"User-Agent: LinOS-Browser/0.1\r\n" +
+		"Accept: text/html, text/plain, */*\r\n" +
+		"Accept-Encoding: identity\r\n" +
+		"Connection: close\r\n\r\n"
+	let reqBytes: List[U8] = []
+	AppendStr(reqBytes, reqStr)
+
+	if url.scheme == "https" {
+		let tlsCfg = tls.Config{
+			serverName: url.host
+			insecureSkipVerify: insecure
+		}
+		var st = match tls.Stream[net.TcpStream].ConnectWith(tcp, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp.Close()
+				return .Err("TLS 1.3 handshake failed: " + e.ToString())
+			}
+		}
+		defer { st.Close() }
+		st.SetReadTimeout(timeout)
+		st.SetWriteTimeout(timeout)
+
+		match WriteAll(var st, reqBytes.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err("HTTPS send failed: " + e.ToString())
+		}
+		let .(hdrs, body) = try ReadHttpResponse(var st)
+		return .Ok(HttpResponse{
+			status: hdrs.status
+			statusText: hdrs.statusText
+			contentType: hdrs.contentType
+			location: hdrs.location
+			finalUrl: fullUrl
+			scheme: "https"
+			isTls: true
+			tlsCipher: st.cipherSuite
+			body: body
+		})
+	}
+
+	defer { tcp.Close() }
+	match WriteAll(var tcp, reqBytes.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("HTTP send failed: " + e.ToString())
+	}
+	let .(hdrs, body) = try ReadHttpResponse(var tcp)
+	.Ok(HttpResponse{
+		status: hdrs.status
+		statusText: hdrs.statusText
+		contentType: hdrs.contentType
+		location: hdrs.location
+		finalUrl: fullUrl
+		scheme: "http"
+		isTls: false
+		tlsCipher: 0u16
+		body: body
+	})
+}
+
+pub fun HttpGet(initialUrl: String, insecure: Bool) -> HttpResponse ! String {
+	var cur = StrTrim(initialUrl)
+	var hops: I64 = 0
+	for hops <= MAX_REDIRECTS {
+		let parsed = try ParseUrl(cur)
+		let resp = try HttpGetSingle(parsed, cur, insecure)
+		let st = resp.status
+		if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && resp.location.Len() > 0 {
+			if hops >= MAX_REDIRECTS {
+				return .Err("too many redirects (>" + MAX_REDIRECTS.ToString() + ")")
+			}
+			cur = ResolveUrl(cur, resp.location)
+			hops += 1
+			continue
+		}
+		return .Ok(resp)
+	}
+	.Err("too many redirects")
+}
+
+pub fun CipherSuiteName(suite: U16) -> String {
+	if suite == 0x1301u16 { return "TLS_AES_128_GCM_SHA256" }
+	if suite == 0x1302u16 { return "TLS_AES_256_GCM_SHA384" }
+	if suite == 0x1303u16 { return "TLS_CHACHA20_POLY1305_SHA256" }
+	"TLS13"
+}

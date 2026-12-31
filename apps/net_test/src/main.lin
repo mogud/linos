@@ -1,0 +1,480 @@
+// LinOS Wave 4 (M4) Ring 3 networking & TLS 1.3 test (`NET_TEST.A`).
+// Built with: lin build --target x86_64-custom --static -P pal_net=true apps/net_test -o build/esp/APPS/NET_TEST.A
+//
+// Tests:
+//   1. Loopback UDP echo (127.0.0.1)           -> NET_UDP_LOOPBACK_OK
+//   2. Loopback TCP echo (127.0.0.1, 4 KiB)    -> NET_TCP_LOOPBACK_OK
+//   3. With `--host-test`:
+//      - HTTP GET http://10.0.2.2:18080/hello  -> NET_HTTP_OK
+//      - HTTPS TLS 1.3 GET https://10.0.2.2:18443/hello -> NET_HTTPS_TLS13_OK
+//   4. Prints NET_TEST_ALL_PASS and exits 0.
+
+import std.io
+import std.net
+import std.time
+import std.tls
+
+@Extern("lin_pal_exit")
+unsafe fun LinPalExit(code: I32)
+
+@Extern("lin_pal_proc_args")
+unsafe fun LinPalProcArgs(buf: *U8, cap: USize) -> I64
+
+fun Fail(msg: String) {
+	Println("NET_TEST_FAIL: " + msg)
+	unsafe {
+		LinPalExit(1i32)
+	}
+}
+
+fun HasArg(needle: String) -> Bool {
+	var buf: Array[U8, 512] = Array.Zero()
+	let n = unsafe LinPalProcArgs(&buf[0], 512usize)
+	if n <= 0 {
+		return false
+	}
+	let limit = if n > 512 { 512 } else { n }
+	let nb = needle.Bytes()
+	let nLen = nb.Len()
+	if nLen == 0 {
+		return false
+	}
+	// Parse NUL-separated argv strings
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= limit {
+		let atEnd = i == limit || buf[i] == 0u8
+		if atEnd {
+			let tokLen = i - start
+			if tokLen == nLen {
+				var ok = true
+				var j: I64 = 0
+				for j < nLen {
+					if buf[start + j] != nb[j] {
+						ok = false
+						break
+					}
+					j += 1
+				}
+				if ok {
+					return true
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	false
+}
+
+fun AppendStr(dst: List[U8], s: String) {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		dst.Push(bs[i])
+		i += 1
+	}
+}
+
+fun ReadAllHttp[S](var stream: S) -> List[U8] ! io.IoError where S: io.Reader {
+	let resp: List[U8] = []
+	for true {
+		let got = try stream.Read(resp, 4096)
+		if got == 0 {
+			break
+		}
+		if resp.Len() > 131072 {
+			break
+		}
+	}
+	.Ok(resp)
+}
+
+fun WriteAll[S](var stream: S, data: Slice[U8]) -> Unit ! io.IoError where S: io.Writer {
+	var off: I64 = 0
+	for off < data.Len() {
+		let n = try stream.Write(data[off..data.Len()])
+		if n <= 0 {
+			return .Err(io.IoError.New(.WriteZero, "short write"))
+		}
+		off += n
+	}
+	.Ok(.())
+}
+
+fun ParseHttpStatusAndBody(raw: Slice[U8]) -> struct(I64, String) {
+	let n = raw.Len()
+	// Find \r\n for status line
+	var lineEnd: I64 = 0
+	for lineEnd < n {
+		if raw[lineEnd] == 0x0Du8 || raw[lineEnd] == 0x0Au8 {
+			break
+		}
+		lineEnd += 1
+	}
+	var status: I64 = 0
+	var sp = 0
+	for sp < lineEnd && raw[sp] != 0x20u8 {
+		sp += 1
+	}
+	sp += 1
+	for sp < lineEnd && raw[sp] >= 0x30u8 && raw[sp] <= 0x39u8 {
+		status = status * 10 + ((raw[sp] - 0x30u8) as I64)
+		sp += 1
+	}
+	// Find \r\n\r\n or \n\n header terminator
+	var bodyStart = n
+	var i: I64 = 0
+	for i + 3 < n {
+		if raw[i] == 0x0Du8 && raw[i + 1] == 0x0Au8 && raw[i + 2] == 0x0Du8 && raw[i + 3] == 0x0Au8 {
+			bodyStart = i + 4
+			break
+		}
+		i += 1
+	}
+	if bodyStart == n {
+		i = 0
+		for i + 1 < n {
+			if raw[i] == 0x0Au8 && raw[i + 1] == 0x0Au8 {
+				bodyStart = i + 2
+				break
+			}
+			i += 1
+		}
+	}
+	let body = if bodyStart < n {
+		String.FromBytes(raw[bodyStart..n])
+	} else {
+		""
+	}
+	.(status, body)
+}
+
+fun FirstLine(s: String) -> String {
+	let bs = s.Bytes()
+	var end: I64 = 0
+	for end < bs.Len() {
+		if bs[end] == 0x0Au8 || bs[end] == 0x0Du8 {
+			break
+		}
+		end += 1
+	}
+	if end == bs.Len() {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(end)
+	var i: I64 = 0
+	for i < end {
+		sb.AppendByte(bs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun TestUdpLoopback() {
+	let lo = net.IpAddr.LocalhostV4()
+	var srv = match net.UdpSocket.Bind(net.SocketAddr.New(lo, 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("udp server bind: " + e.ToString())
+			return
+		}
+	}
+	defer { srv.Close() }
+
+	let srvAddr = match srv.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => {
+			Fail("udp server LocalAddr: " + e.ToString())
+			return
+		}
+	}
+
+	var cli = match net.UdpSocket.Bind(net.SocketAddr.New(lo, 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("udp client bind: " + e.ToString())
+			return
+		}
+	}
+	defer { cli.Close() }
+
+	let timeout = time.Duration.FromSeconds(3)
+	srv.SetReadTimeout(timeout)
+	cli.SetReadTimeout(timeout)
+
+	let msg = "LINOS_UDP_ECHO_OK_1234567890"
+	let payload: List[U8] = []
+	AppendStr(payload, msg)
+
+	match cli.SendTo(payload.AsSlice(), srvAddr) {
+		.Ok(n) => {
+			if n != payload.Len() {
+				Fail("udp client short SendTo: " + n.ToString())
+			}
+		}
+		.Err(e) => Fail("udp client SendTo: " + e.ToString())
+	}
+
+	let srvRx: List[U8] = []
+	let meta = match srv.RecvFrom(srvRx, 2048) {
+		.Ok(m) => m
+		.Err(e) => {
+			Fail("udp server RecvFrom: " + e.ToString())
+			return
+		}
+	}
+	if meta.n != payload.Len() {
+		Fail("udp server len mismatch: " + meta.n.ToString())
+	}
+	let gotSrv = String.FromBytes(srvRx[0..meta.n])
+	if gotSrv != msg {
+		Fail("udp server payload mismatch: " + gotSrv)
+	}
+
+	match srv.SendTo(srvRx[0..meta.n], meta.from) {
+		.Ok(_) => {}
+		.Err(e) => Fail("udp server echo SendTo: " + e.ToString())
+	}
+
+	let cliRx: List[U8] = []
+	let cliMeta = match cli.RecvFrom(cliRx, 2048) {
+		.Ok(m) => m
+		.Err(e) => {
+			Fail("udp client RecvFrom: " + e.ToString())
+			return
+		}
+	}
+	let gotCli = String.FromBytes(cliRx[0..cliMeta.n])
+	if gotCli != msg {
+		Fail("udp client echo mismatch: " + gotCli)
+	}
+
+	Println("NET_UDP_LOOPBACK_OK")
+}
+
+fun TestTcpLoopback() {
+	let lo = net.IpAddr.LocalhostV4()
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(lo, 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			Fail("tcp listen: " + e.ToString())
+			return
+		}
+	}
+	defer { listener.Close() }
+
+	let srvAddr = match listener.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => {
+			Fail("tcp listener LocalAddr: " + e.ToString())
+			return
+		}
+	}
+
+	// Single-threaded loopback: connect first so SYN/connection is queued, then accept.
+	let cfg = net.ConnectConfig{ timeout: time.Duration.FromSeconds(3); noDelay: true; keepAlive: false }
+	var cli = match net.TcpStream.ConnectWith(srvAddr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("tcp client connect: " + e.ToString())
+			return
+		}
+	}
+	defer { cli.Close() }
+
+	var srv = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("tcp listener accept: " + e.ToString())
+			return
+		}
+	}
+	defer { srv.Close() }
+
+	let timeout = time.Duration.FromSeconds(3)
+	cli.SetReadTimeout(timeout)
+	cli.SetWriteTimeout(timeout)
+	srv.SetReadTimeout(timeout)
+	srv.SetWriteTimeout(timeout)
+
+	// Send multi-KB payload (4096 bytes) client -> server
+	let totalLen: I64 = 4096
+	let tx: List[U8] = []
+	var i: I64 = 0
+	for i < totalLen {
+		tx.Push(((i * 37 + 13) & 0xFF) as U8)
+		i += 1
+	}
+
+	match WriteAll(var cli, tx.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => Fail("tcp client write: " + e.ToString())
+	}
+
+	let srvRx: List[U8] = []
+	for srvRx.Len() < totalLen {
+		let got = match srv.Read(srvRx, totalLen - srvRx.Len()) {
+			.Ok(n) => n
+			.Err(e) => {
+				Fail("tcp server read: " + e.ToString())
+				return
+			}
+		}
+		if got == 0 {
+			Fail("tcp server unexpected EOF at " + srvRx.Len().ToString())
+		}
+	}
+
+	// Echo server -> client
+	match WriteAll(var srv, srvRx.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => Fail("tcp server echo write: " + e.ToString())
+	}
+
+	let cliRx: List[U8] = []
+	for cliRx.Len() < totalLen {
+		let got = match cli.Read(cliRx, totalLen - cliRx.Len()) {
+			.Ok(n) => n
+			.Err(e) => {
+				Fail("tcp client read: " + e.ToString())
+				return
+			}
+		}
+		if got == 0 {
+			Fail("tcp client unexpected EOF at " + cliRx.Len().ToString())
+		}
+	}
+
+	var k: I64 = 0
+	for k < totalLen {
+		if cliRx[k] != tx[k] {
+			Fail("tcp loopback mismatch at byte " + k.ToString())
+		}
+		k += 1
+	}
+
+	Println("NET_TCP_LOOPBACK_OK")
+}
+
+fun TestHostHttp() {
+	let ip = net.IpAddr.FromV4(10u8, 0u8, 2u8, 2u8)
+	let addr = net.SocketAddr.New(ip, 18080u16)
+	let cfg = net.ConnectConfig{ timeout: time.Duration.FromSeconds(5); noDelay: true; keepAlive: false }
+	var tcp = match net.TcpStream.ConnectWith(addr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("http connect 10.0.2.2:18080: " + e.ToString())
+			return
+		}
+	}
+	defer { tcp.Close() }
+
+	let timeout = time.Duration.FromSeconds(5)
+	tcp.SetReadTimeout(timeout)
+	tcp.SetWriteTimeout(timeout)
+
+	let req: List[U8] = []
+	AppendStr(req, "GET /hello HTTP/1.1\r\nHost: 10.0.2.2:18080\r\nUser-Agent: LinOS-net_test/0.1\r\nConnection: close\r\n\r\n")
+	match WriteAll(var tcp, req.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => Fail("http send: " + e.ToString())
+	}
+
+	let raw = match ReadAllHttp(var tcp) {
+		.Ok(r) => r
+		.Err(e) => {
+			Fail("http read: " + e.ToString())
+			return
+		}
+	}
+	let .(status, body) = ParseHttpStatusAndBody(raw.AsSlice())
+	if status != 200 {
+		Fail("http expected 200, got " + status.ToString() + " bytes=" + raw.Len().ToString())
+	}
+	if body.Len() == 0 {
+		Fail("http empty response body")
+	}
+	Println("NET_HTTP_BODY: " + FirstLine(body))
+	Println("NET_HTTP_OK")
+}
+
+fun HexU16(v: U16) -> String {
+	let digits = "0123456789abcdef".Bytes()
+	let sb = StringBuilder.WithCapacity(4)
+	sb.AppendByte(digits[((v >> 12u16) & 0xFu16) as I64])
+	sb.AppendByte(digits[((v >> 8u16) & 0xFu16) as I64])
+	sb.AppendByte(digits[((v >> 4u16) & 0xFu16) as I64])
+	sb.AppendByte(digits[(v & 0xFu16) as I64])
+	sb.Build()
+}
+
+fun TestHostHttps() {
+	let ip = net.IpAddr.FromV4(10u8, 0u8, 2u8, 2u8)
+	let addr = net.SocketAddr.New(ip, 18443u16)
+	let cfg = net.ConnectConfig{ timeout: time.Duration.FromSeconds(8); noDelay: true; keepAlive: false }
+	var tcp = match net.TcpStream.ConnectWith(addr, cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Fail("https tcp connect 10.0.2.2:18443: " + e.ToString())
+			return
+		}
+	}
+	let timeout = time.Duration.FromSeconds(8)
+	tcp.SetReadTimeout(timeout)
+	tcp.SetWriteTimeout(timeout)
+
+	let tlsCfg = tls.Config{
+		serverName: "10.0.2.2"
+		insecureSkipVerify: true
+	}
+	var st = match tls.Stream[net.TcpStream].ConnectWith(tcp, tlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			tcp.Close()
+			Fail("https tls 1.3 handshake: " + e.ToString())
+			return
+		}
+	}
+	defer { st.Close() }
+
+	st.SetReadTimeout(timeout)
+	st.SetWriteTimeout(timeout)
+
+	let req: List[U8] = []
+	AppendStr(req, "GET /hello HTTP/1.1\r\nHost: 10.0.2.2:18443\r\nUser-Agent: LinOS-net_test/0.1\r\nConnection: close\r\n\r\n")
+	match WriteAll(var st, req.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => Fail("https send: " + e.ToString())
+	}
+
+	let raw = match ReadAllHttp(var st) {
+		.Ok(r) => r
+		.Err(e) => {
+			Fail("https read: " + e.ToString())
+			return
+		}
+	}
+	let .(status, body) = ParseHttpStatusAndBody(raw.AsSlice())
+	if status != 200 {
+		Fail("https expected 200, got " + status.ToString() + " bytes=" + raw.Len().ToString())
+	}
+	if body.Len() == 0 {
+		Fail("https empty response body")
+	}
+	Println("NET_HTTPS_CIPHER: 0x" + HexU16(st.cipherSuite))
+	Println("NET_HTTPS_BODY: " + FirstLine(body))
+	Println("NET_HTTPS_TLS13_OK")
+}
+
+pub fun Main() {
+	TestUdpLoopback()
+	TestTcpLoopback()
+
+	if HasArg("--host-test") {
+		TestHostHttp()
+		TestHostHttps()
+	}
+
+	Println("NET_TEST_ALL_PASS")
+}

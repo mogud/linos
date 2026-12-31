@@ -1,0 +1,101 @@
+// LinOS Wave 4 (M4) CLI HTTP/HTTPS downloader (`FETCH.A`).
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/fetch -o build/esp/APPS/FETCH.A
+//
+// Usage: fetch <url> [-o <path>] [--insecure|-k]
+
+import std.fs
+import std.os
+
+@Extern("lin_pal_write")
+unsafe fun LinPalWrite(stream: I32, data: *U8, len: USize) -> I64
+
+fun WriteStream(stream: I32, data: Slice[U8]) {
+	if data.Len() <= 0 {
+		return
+	}
+	var off: I64 = 0
+	fixed (data) {
+		for off < data.Len() {
+			let n = unsafe LinPalWrite(stream, data.AsPtr() + off, (data.Len() - off) as USize)
+			if n <= 0 {
+				break
+			}
+			off += n
+		}
+	}
+}
+
+fun Eprintln(msg: String) {
+	let line = msg + "\n"
+	WriteStream(2i32, line.Bytes())
+}
+
+pub fun Main() {
+	let args = os.Args()
+	var url = ""
+	var outPath = ""
+	var insecure = true // default insecure on x86_64-custom (no OS root CA store)
+
+	var i: I64 = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "-o" || a == "--output" {
+			if i + 1 >= args.Len() {
+				Eprintln("fetch: missing path after " + a)
+				os.Exit(1)
+			}
+			outPath = args[i + 1]
+			i += 2
+			continue
+		}
+		if a == "-k" || a == "--insecure" {
+			insecure = true
+			i += 1
+			continue
+		}
+		if a == "-h" || a == "--help" {
+			Println("Usage: fetch <url> [-o <path>] [--insecure|-k]")
+			return
+		}
+		if url.Len() == 0 {
+			url = a
+		} else {
+			Eprintln("fetch: unexpected argument: " + a)
+			os.Exit(1)
+		}
+		i += 1
+	}
+
+	if url.Len() == 0 {
+		Eprintln("Usage: fetch <url> [-o <path>] [--insecure|-k]")
+		os.Exit(1)
+	}
+
+	let resp = match HttpGet(url, insecure) {
+		.Ok(r) => r
+		.Err(e) => {
+			Eprintln("fetch: " + e)
+			os.Exit(1)
+			return
+		}
+	}
+
+	if resp.status >= 400 || resp.status == 0 {
+		Eprintln("fetch: HTTP " + resp.status.ToString() + " " + resp.statusText)
+		os.Exit(1)
+	}
+
+	if outPath.Len() > 0 {
+		match fs.WriteBytes(outPath, resp.body.AsSlice()) {
+			.Ok(_) => {
+				Println("FETCH_OK " + resp.status.ToString() + " " + resp.body.Len().ToString() + "B -> " + outPath)
+			}
+			.Err(e) => {
+				Eprintln("fetch: write " + outPath + ": " + e.ToString())
+				os.Exit(1)
+			}
+		}
+	} else {
+		WriteStream(1i32, resp.body.AsSlice())
+	}
+}
