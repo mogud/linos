@@ -1,0 +1,2197 @@
+@file:NoGc
+
+// Pure-Lin Read/Write FAT32 filesystem driver with 8.3 + LFN support,
+// superfloppy (LBA 0) and MBR partition detection, dual-FAT mirroring,
+// and all 11 lin_pal_fs_* backends matching kernel/abi/types.lin.
+//
+// Dual-mode: compiles cleanly in both --bare kernel and host `lin test`.
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+
+// --- Limits & Constants ---
+const SECTOR_SIZE: U32 = 512u32
+const MAX_HANDLES: I64 = 64
+const MAX_PATH_LEN: I64 = 512
+const MAX_NAME_LEN: I64 = 256
+const MAX_LFN_UTF16: I64 = 260
+const FAT32_EOC: U32 = 0x0FFFFFFFu32
+const FAT32_EOC_MIN: U32 = 0x0FFFFFF8u32
+const FAT32_MASK: U32 = 0x0FFFFFFFu32
+
+const ATTR_READ_ONLY: U8 = 0x01u8
+const ATTR_HIDDEN: U8 = 0x02u8
+const ATTR_SYSTEM: U8 = 0x04u8
+const ATTR_VOLUME_ID: U8 = 0x08u8
+const ATTR_DIRECTORY: U8 = 0x10u8
+const ATTR_ARCHIVE: U8 = 0x20u8
+const ATTR_LFN: U8 = 0x0Fu8
+
+// --- Data Structures ---
+
+struct FsHandle {
+	active: Bool
+	flags: U32
+	isDir: Bool
+	dirty: Bool
+	dirCluster: U32
+	dirEntryOff: U32
+	firstCluster: U32
+	fileSize: U32
+	pos: U32
+	curCluster: U32
+	curClusIdx: U32
+}
+
+struct DirEntryInfo {
+	exists: Bool
+	isDir: Bool
+	attr: U8
+	firstCluster: U32
+	fileSize: U32
+	dirCluster: U32
+	sfnOff: U32       // byte offset of SFN entry within dir cluster chain
+	firstSlotOff: U32 // byte offset of first LFN entry (or SFN if no LFN)
+	slotCount: U32    // total 32-byte slots (lfn + 1)
+}
+
+// --- Volume Global State ---
+unsafe var gMounted: Bool = false
+unsafe var gOps: abi.DiskBlockOps = mem.Uninit[abi.DiskBlockOps]()
+
+unsafe var gPartLba: U64 = 0u64
+unsafe var gSecPerClus: U32 = 1u32
+unsafe var gClusterBytes: U32 = 512u32
+unsafe var gReservedSec: U32 = 0u32
+unsafe var gNumFats: U32 = 2u32
+unsafe var gFatSizeSec: U32 = 0u32
+unsafe var gRootCluster: U32 = 2u32
+unsafe var gFsInfoSec: U32 = 0u32
+unsafe var gFatStartLba: U64 = 0u64
+unsafe var gDataStartLba: U64 = 0u64
+unsafe var gClusterCount: U32 = 0u32
+unsafe var gMaxCluster: U32 = 0u32
+unsafe var gNextFreeClus: U32 = 2u32
+unsafe var gFreeClusCount: U32 = 0xFFFFFFFFu32
+unsafe var gFsInfoDirty: Bool = false
+
+// Single-sector metadata buffer & write-back FAT sector cache
+unsafe var gMetaBuf: Array[U8, 512] = Array.Zero()
+unsafe var gFatCache: Array[U8, 512] = Array.Zero()
+unsafe var gFatCacheSec: U64 = 0xFFFFFFFFFFFFFFFFu64
+unsafe var gFatDirty: Bool = false
+
+// Scratch buffers (single-threaded cooperative kernel / unit tests)
+unsafe var gWorkBuf: Array[U8, 512] = Array.Zero()
+unsafe var gNameScratch: Array[U8, 256] = Array.Zero()
+unsafe var gPartBuf: Array[U8, 256] = Array.Zero()
+unsafe var gUtf16Buf: Array[U16, 260] = Array.Zero()
+unsafe var gSfnBuf: Array[U8, 11] = Array.Zero()
+unsafe var gCandBuf: Array[U8, 11] = Array.Zero()
+unsafe var gLfnScanBuf: Array[U16, 260] = Array.Zero()
+
+// Open file handle table (IDs 1..64, strictly < 10000 for pipe separation)
+unsafe var gHandles: Array[FsHandle, 64] = mem.Uninit[Array[FsHandle, 64]]()
+
+// --- Little-Endian & Memory Helpers ---
+
+fun ReadU16Le(p: *U8, off: I64) -> U16 {
+	unsafe {
+		let b0 = *(p + off) as U16
+		let b1 = *(p + off + 1) as U16
+		b0 | (b1 << 8u16)
+	}
+}
+
+fun ReadU32Le(p: *U8, off: I64) -> U32 {
+	unsafe {
+		let b0 = *(p + off) as U32
+		let b1 = *(p + off + 1) as U32
+		let b2 = *(p + off + 2) as U32
+		let b3 = *(p + off + 3) as U32
+		b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+	}
+}
+
+fun WriteU16Le(p: *U8, off: I64, v: U16) {
+	unsafe {
+		*(p + off) = (v & 0xFFu16) as U8
+		*(p + off + 1) = ((v >> 8u16) & 0xFFu16) as U8
+	}
+}
+
+fun WriteU32Le(p: *U8, off: I64, v: U32) {
+	unsafe {
+		*(p + off) = (v & 0xFFu32) as U8
+		*(p + off + 1) = ((v >> 8u32) & 0xFFu32) as U8
+		*(p + off + 2) = ((v >> 16u32) & 0xFFu32) as U8
+		*(p + off + 3) = ((v >> 24u32) & 0xFFu32) as U8
+	}
+}
+
+fun CopyBytes(dst: *U8, src: *U8, len: U64) {
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			*(dst + (i as I64)) = *(src + (i as I64))
+			i += 1u64
+		}
+	}
+}
+
+fun ZeroBytes(dst: *U8, len: U64) {
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			*(dst + (i as I64)) = 0u8
+			i += 1u64
+		}
+	}
+}
+
+// --- ASCII / Case Helpers ---
+
+fun ToUpperAscii(b: U8) -> U8 {
+	if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fun ToLowerAscii(b: U8) -> U8 {
+	if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fun IsLowerAscii(b: U8) -> Bool {
+	b >= 97u8 && b <= 122u8
+}
+
+fun IsUpperAscii(b: U8) -> Bool {
+	b >= 65u8 && b <= 90u8
+}
+
+fun IsValidSfnChar(b: U8) -> Bool {
+	if b >= 65u8 && b <= 90u8 { return true }
+	if b >= 48u8 && b <= 57u8 { return true }
+	match b {
+		33u8 => true  // '!'
+		35u8 => true  // '#'
+		36u8 => true  // '$'
+		37u8 => true  // '%'
+		38u8 => true  // '&'
+		39u8 => true  // '\''
+		40u8 => true  // '('
+		41u8 => true  // ')'
+		45u8 => true  // '-'
+		64u8 => true  // '@'
+		94u8 => true  // '^'
+		95u8 => true  // '_'
+		96u8 => true  // '`'
+		123u8 => true // '{'
+		125u8 => true // '}'
+		126u8 => true // '~'
+		_ => false
+	}
+}
+
+fun NamesEqualCI(a: *U8, aLen: U64, b: *U8, bLen: U64) -> Bool {
+	if aLen != bLen {
+		return false
+	}
+	var i: U64 = 0u64
+	unsafe {
+		for i < aLen {
+			if ToLowerAscii(*(a + (i as I64))) != ToLowerAscii(*(b + (i as I64))) {
+				return false
+			}
+			i += 1u64
+		}
+	}
+	true
+}
+
+fun SfnChecksum(sfn: *U8) -> U8 {
+	var sum: U8 = 0u8
+	var i: I64 = 0
+	unsafe {
+		for i < 11 {
+			let rot = (((sum & 1u8) << 7u8) | (sum >> 1u8))
+			sum = rot + *(sfn + i)
+			i += 1
+		}
+	}
+	sum
+}
+
+fun IsPowerOfTwo(v: U32) -> Bool {
+	v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+// --- Low-level Block I/O ---
+
+fun ReadSectorsRaw(lba: U64, count: U32, dst: *U8) -> Bool {
+	if count == 0u32 || (dst as U64) == 0u64 {
+		return false
+	}
+	unsafe {
+		if lba >= gOps.totalSectors || (count as U64) > (gOps.totalSectors - lba) {
+			return false
+		}
+		match gOps.readSectors {
+			.Some(fnPtr) => fnPtr.Call(gOps.ctx, lba, count, dst) == 0i32
+			.None => false
+		}
+	}
+}
+
+fun WriteSectorsRaw(lba: U64, count: U32, src: *U8) -> Bool {
+	if count == 0u32 || (src as U64) == 0u64 {
+		return false
+	}
+	unsafe {
+		if lba >= gOps.totalSectors || (count as U64) > (gOps.totalSectors - lba) {
+			return false
+		}
+		match gOps.writeSectors {
+			.Some(fnPtr) => fnPtr.Call(gOps.ctx, lba, count, src) == 0i32
+			.None => false
+		}
+	}
+}
+
+// --- FAT Table Cache & Cluster Helpers ---
+
+fun ClusterToLba(cluster: U32) -> U64 {
+	unsafe {
+		gDataStartLba + (((cluster - 2u32) as U64) * (gSecPerClus as U64))
+	}
+}
+
+fun IsValidCluster(c: U32) -> Bool {
+	c >= 2u32 && c <= (unsafe gMaxCluster)
+}
+
+fun IsEoc(val: U32) -> Bool {
+	(val & FAT32_MASK) >= FAT32_EOC_MIN
+}
+
+fun FlushFatCache() -> Bool {
+	unsafe {
+		if !gFatDirty || gFatCacheSec == 0xFFFFFFFFFFFFFFFFu64 {
+			return true
+		}
+		var fi: U32 = 0u32
+		for fi < gNumFats {
+			let lba = gFatStartLba + ((fi as U64) * (gFatSizeSec as U64)) + gFatCacheSec
+			if !WriteSectorsRaw(lba, 1u32, &gFatCache[0]) {
+				return false
+			}
+			fi += 1u32
+		}
+		gFatDirty = false
+		true
+	}
+}
+
+fun FlushFsInfo() -> Bool {
+	unsafe {
+		if !gFsInfoDirty || gFsInfoSec == 0u32 || gFsInfoSec >= gReservedSec {
+			return true
+		}
+		let lba = gPartLba + (gFsInfoSec as U64)
+		if !ReadSectorsRaw(lba, 1u32, &gWorkBuf[0]) {
+			return false
+		}
+		let leadSig = ReadU32Le(&gWorkBuf[0], 0)
+		let structSig = ReadU32Le(&gWorkBuf[0], 484)
+		if leadSig != 0x41615252u32 || structSig != 0x61417272u32 {
+			gFsInfoDirty = false
+			return true
+		}
+		WriteU32Le(&gWorkBuf[0], 488, gFreeClusCount)
+		WriteU32Le(&gWorkBuf[0], 492, gNextFreeClus)
+		if !WriteSectorsRaw(lba, 1u32, &gWorkBuf[0]) {
+			return false
+		}
+		gFsInfoDirty = false
+		true
+	}
+}
+
+fun LoadFatSector(fatSec: U64) -> Bool {
+	unsafe {
+		if gFatCacheSec == fatSec {
+			return true
+		}
+		if !FlushFatCache() {
+			return false
+		}
+		if fatSec >= (gFatSizeSec as U64) {
+			return false
+		}
+		let lba = gFatStartLba + fatSec
+		if !ReadSectorsRaw(lba, 1u32, &gFatCache[0]) {
+			return false
+		}
+		gFatCacheSec = fatSec
+		gFatDirty = false
+		true
+	}
+}
+
+fun ReadFatEntry(cluster: U32) -> U32 {
+	if !IsValidCluster(cluster) {
+		return FAT32_EOC
+	}
+	let fatOff = (cluster as U64) * 4u64
+	let fatSec = fatOff / 512u64
+	let secOff = (fatOff % 512u64) as I64
+	if !LoadFatSector(fatSec) {
+		return FAT32_EOC
+	}
+	ReadU32Le(unsafe &gFatCache[0], secOff) & FAT32_MASK
+}
+
+fun WriteFatEntry(cluster: U32, val: U32) -> Bool {
+	if !IsValidCluster(cluster) {
+		return false
+	}
+	let fatOff = (cluster as U64) * 4u64
+	let fatSec = fatOff / 512u64
+	let secOff = (fatOff % 512u64) as I64
+	if !LoadFatSector(fatSec) {
+		return false
+	}
+	unsafe {
+		let prev = ReadU32Le(&gFatCache[0], secOff)
+		let merged = (prev & 0xF0000000u32) | (val & FAT32_MASK)
+		WriteU32Le(&gFatCache[0], secOff, merged)
+		gFatDirty = true
+	}
+	true
+}
+
+fun ZeroCluster(cluster: U32) -> Bool {
+	if !IsValidCluster(cluster) {
+		return false
+	}
+	unsafe {
+		ZeroBytes(&gWorkBuf[0], 512u64)
+		let baseLba = ClusterToLba(cluster)
+		var s: U32 = 0u32
+		for s < gSecPerClus {
+			if !WriteSectorsRaw(baseLba + (s as U64), 1u32, &gWorkBuf[0]) {
+				return false
+			}
+			s += 1u32
+		}
+	}
+	true
+}
+
+fun AllocCluster(prevCluster: U32, zeroFill: Bool) -> U32 {
+	unsafe {
+		if gClusterCount == 0u32 {
+			return 0u32
+		}
+		var start = gNextFreeClus
+		if !IsValidCluster(start) {
+			start = 2u32
+		}
+		var cur = start
+		var tried: U32 = 0u32
+		for tried < gClusterCount {
+			let entry = ReadFatEntry(cur)
+			if entry == 0u32 {
+				if !WriteFatEntry(cur, FAT32_EOC) {
+					return 0u32
+				}
+				if IsValidCluster(prevCluster) {
+					if !WriteFatEntry(prevCluster, cur) {
+						return 0u32
+					}
+				}
+				gNextFreeClus = if cur >= gMaxCluster { 2u32 } else { cur + 1u32 }
+				if gFreeClusCount != 0xFFFFFFFFu32 && gFreeClusCount > 0u32 {
+					gFreeClusCount -= 1u32
+				}
+				gFsInfoDirty = true
+				if zeroFill {
+					if !ZeroCluster(cur) {
+						return 0u32
+					}
+				}
+				return cur
+			}
+			cur = if cur >= gMaxCluster { 2u32 } else { cur + 1u32 }
+			tried += 1u32
+		}
+	}
+	0u32
+}
+
+fun FreeClusterChain(firstCluster: U32) -> Bool {
+	if !IsValidCluster(firstCluster) {
+		return true
+	}
+	var cur = firstCluster
+	var limit: U32 = 0u32
+	let maxSteps = unsafe gClusterCount + 1u32
+	for IsValidCluster(cur) && limit < maxSteps {
+		let next = ReadFatEntry(cur)
+		if !WriteFatEntry(cur, 0u32) {
+			return false
+		}
+		unsafe {
+			if gFreeClusCount != 0xFFFFFFFFu32 {
+				gFreeClusCount += 1u32
+			}
+			if cur < gNextFreeClus {
+				gNextFreeClus = cur
+			}
+			gFsInfoDirty = true
+		}
+		if IsEoc(next) || next == 0u32 {
+			break
+		}
+		cur = next
+		limit += 1u32
+	}
+	true
+}
+
+fun AdvanceCluster(startClus: U32, steps: U32) -> U32 {
+	var cur = startClus
+	var i: U32 = 0u32
+	for i < steps {
+		if !IsValidCluster(cur) {
+			return 0u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) || !IsValidCluster(next) {
+			return 0u32
+		}
+		cur = next
+		i += 1u32
+	}
+	cur
+}
+
+// --- Boot Sector Validation & Mount ---
+
+fun TryParseFat32Vbr(partLba: U64) -> Bool {
+	if !ReadSectorsRaw(partLba, 1u32, unsafe &gMetaBuf[0]) {
+		return false
+	}
+	let p = unsafe &gMetaBuf[0]
+	if unsafe (*(p + 510) != 0x55u8 || *(p + 511) != 0xAAu8) {
+		return false
+	}
+	let bytesPerSec = ReadU16Le(p, 11) as U32
+	let secPerClus = unsafe *(p + 13) as U32
+	let reservedSec = ReadU16Le(p, 14) as U32
+	let numFats = unsafe *(p + 16) as U32
+	let rootEntryCount = ReadU16Le(p, 17) as U32
+	let totSec16 = ReadU16Le(p, 19) as U32
+	let fatSz16 = ReadU16Le(p, 22) as U32
+	let totSec32 = ReadU32Le(p, 32)
+	let fatSz32 = ReadU32Le(p, 36)
+	let rootCluster = ReadU32Le(p, 44)
+	let fsInfoSec = ReadU16Le(p, 48) as U32
+
+	if bytesPerSec != SECTOR_SIZE || !IsPowerOfTwo(secPerClus) || secPerClus > 128u32 {
+		return false
+	}
+	if reservedSec == 0u32 || numFats == 0u32 || rootEntryCount != 0u32 || fatSz16 != 0u32 || fatSz32 == 0u32 {
+		return false
+	}
+	let totalSec = if totSec16 != 0u32 { totSec16 } else { totSec32 }
+	let metaSec = reservedSec + (numFats * fatSz32)
+	if totalSec <= metaSec || rootCluster < 2u32 {
+		return false
+	}
+	let dataSec = totalSec - metaSec
+	let clusterCount = dataSec / secPerClus
+	if clusterCount < 16u32 || rootCluster >= clusterCount + 2u32 {
+		return false
+	}
+	if partLba + (totalSec as U64) > (unsafe gOps.totalSectors) {
+		return false
+	}
+
+	unsafe {
+		gPartLba = partLba
+		gSecPerClus = secPerClus
+		gClusterBytes = secPerClus * SECTOR_SIZE
+		gReservedSec = reservedSec
+		gNumFats = numFats
+		gFatSizeSec = fatSz32
+		gRootCluster = rootCluster
+		gFsInfoSec = fsInfoSec
+		gFatStartLba = partLba + (reservedSec as U64)
+		gDataStartLba = gFatStartLba + ((numFats as U64) * (fatSz32 as U64))
+		gClusterCount = clusterCount
+		gMaxCluster = clusterCount + 1u32
+		gNextFreeClus = 2u32
+		gFreeClusCount = 0xFFFFFFFFu32
+		gFsInfoDirty = false
+		gFatCacheSec = 0xFFFFFFFFFFFFFFFFu64
+		gFatDirty = false
+
+		// Read FSInfo hints if present.
+		if fsInfoSec > 0u32 && fsInfoSec < reservedSec {
+			if ReadSectorsRaw(partLba + (fsInfoSec as U64), 1u32, &gWorkBuf[0]) {
+				if ReadU32Le(&gWorkBuf[0], 0) == 0x41615252u32 && ReadU32Le(&gWorkBuf[0], 484) == 0x61417272u32 {
+					let fc = ReadU32Le(&gWorkBuf[0], 488)
+					let nf = ReadU32Le(&gWorkBuf[0], 492)
+					if fc != 0xFFFFFFFFu32 && fc <= clusterCount {
+						gFreeClusCount = fc
+					}
+					if nf >= 2u32 && nf <= gMaxCluster {
+						gNextFreeClus = nf
+					}
+				}
+			}
+		}
+		gMounted = true
+	}
+	true
+}
+
+pub fun FsMount(ops: *abi.DiskBlockOps) -> Bool {
+	unsafe {
+		gMounted = false
+		mem.Zero(&gHandles[0] as *U8, SizeOf[Array[FsHandle, 64]]())
+	}
+	if (ops as U64) == 0u64 {
+		return false
+	}
+	unsafe {
+		gOps = *ops
+		if gOps.totalSectors == 0u64 {
+			return false
+		}
+	}
+	// Ensure both callbacks are wired.
+	var hasRead = false
+	var hasWrite = false
+	unsafe {
+		match gOps.readSectors {
+			.Some(_) => hasRead = true
+			.None => hasRead = false
+		}
+		match gOps.writeSectors {
+			.Some(_) => hasWrite = true
+			.None => hasWrite = false
+		}
+	}
+	if !hasRead || !hasWrite {
+		return false
+	}
+
+	// 1. Try superfloppy FAT32 VBR at LBA 0.
+	if TryParseFat32Vbr(0u64) {
+		return true
+	}
+
+	// 2. Fallback: inspect MBR partition table at LBA 0.
+	if !ReadSectorsRaw(0u64, 1u32, unsafe &gMetaBuf[0]) {
+		return false
+	}
+	let p = unsafe &gMetaBuf[0]
+	if unsafe (*(p + 510) != 0x55u8 || *(p + 511) != 0xAAu8) {
+		return false
+	}
+	var i: I64 = 0
+	for i < 4 {
+		let off = 446 + i * 16
+		let pType = unsafe *(p + off + 4)
+		if pType == 0x0Bu8 || pType == 0x0Cu8 {
+			let startLba = ReadU32Le(p, off + 8) as U64
+			if startLba > 0u64 && startLba < (unsafe gOps.totalSectors) {
+				if TryParseFat32Vbr(startLba) {
+					return true
+				}
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+pub fun FsIsMounted() -> Bool {
+	unsafe gMounted
+}
+
+pub fun FsGetVolumeInfo(outClusterBytes: *U32, outClusterCount: *U32) {
+	unsafe {
+		if (outClusterBytes as U64) != 0u64 {
+			*outClusterBytes = gClusterBytes
+		}
+		if (outClusterCount as U64) != 0u64 {
+			*outClusterCount = gClusterCount
+		}
+	}
+}
+
+// --- Directory Entry Byte Access ---
+
+fun DirOffsetToLbaOff(dirStartCluster: U32, byteOff: U32, outLba: *U64, outSecOff: *I64) -> Bool {
+	let cb = unsafe gClusterBytes
+	let clusIdx = byteOff / cb
+	let inClus = byteOff % cb
+	let clus = AdvanceCluster(dirStartCluster, clusIdx)
+	if !IsValidCluster(clus) {
+		return false
+	}
+	let secIdx = inClus / SECTOR_SIZE
+	let secOff = (inClus % SECTOR_SIZE) as I64
+	unsafe {
+		*outLba = ClusterToLba(clus) + (secIdx as U64)
+		*outSecOff = secOff
+	}
+	true
+}
+
+fun ReadDirSlot(dirStartCluster: U32, byteOff: U32, out32: *U8) -> Bool {
+	var lba: U64 = 0u64
+	var secOff: I64 = 0
+	if !DirOffsetToLbaOff(dirStartCluster, byteOff, &lba, &secOff) {
+		return false
+	}
+	if !ReadSectorsRaw(lba, 1u32, unsafe &gMetaBuf[0]) {
+		return false
+	}
+	CopyBytes(out32, unsafe (&gMetaBuf[0]) + secOff, 32u64)
+	true
+}
+
+fun WriteDirSlot(dirStartCluster: U32, byteOff: U32, slot32: *U8) -> Bool {
+	var lba: U64 = 0u64
+	var secOff: I64 = 0
+	if !DirOffsetToLbaOff(dirStartCluster, byteOff, &lba, &secOff) {
+		return false
+	}
+	if !ReadSectorsRaw(lba, 1u32, unsafe &gMetaBuf[0]) {
+		return false
+	}
+	CopyBytes(unsafe (&gMetaBuf[0]) + secOff, slot32, 32u64)
+	WriteSectorsRaw(lba, 1u32, unsafe &gMetaBuf[0])
+}
+
+// --- LFN / UTF-8 / 8.3 Encoding & Decoding ---
+
+fun Utf8ToUtf16(src: *U8, srcLen: U64, out16: *U16, max16: I64) -> I64 {
+	var si: U64 = 0u64
+	var di: I64 = 0
+	unsafe {
+		for si < srcLen && di < max16 {
+			let b0 = *(src + (si as I64)) as U32
+			if b0 < 0x80u32 {
+				*(out16 + di) = b0 as U16
+				si += 1u64
+				di += 1
+			} else if (b0 & 0xE0u32) == 0xC0u32 && si + 1u64 < srcLen {
+				let b1 = *(src + (si as I64) + 1) as U32
+				let cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+				*(out16 + di) = cp as U16
+				si += 2u64
+				di += 1
+			} else if (b0 & 0xF0u32) == 0xE0u32 && si + 2u64 < srcLen {
+				let b1 = *(src + (si as I64) + 1) as U32
+				let b2 = *(src + (si as I64) + 2) as U32
+				let cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+				*(out16 + di) = cp as U16
+				si += 3u64
+				di += 1
+			} else {
+				*(out16 + di) = 0x3Fu16 // '?'
+				si += 1u64
+				di += 1
+			}
+		}
+	}
+	di
+}
+
+fun Utf16ToUtf8(src16: *U16, srcLen: I64, dst: *U8, maxBytes: I64) -> U64 {
+	var si: I64 = 0
+	var di: I64 = 0
+	unsafe {
+		for si < srcLen {
+			let ch = *(src16 + si) as U32
+			if ch == 0u32 {
+				break
+			}
+			if ch < 0x80u32 {
+				if di + 1 >= maxBytes { break }
+				*(dst + di) = ch as U8
+				di += 1
+			} else if ch < 0x800u32 {
+				if di + 2 >= maxBytes { break }
+				*(dst + di) = (0xC0u32 | (ch >> 6u32)) as U8
+				*(dst + di + 1) = (0x80u32 | (ch & 0x3Fu32)) as U8
+				di += 2
+			} else {
+				if di + 3 >= maxBytes { break }
+				*(dst + di) = (0xE0u32 | (ch >> 12u32)) as U8
+				*(dst + di + 1) = (0x80u32 | ((ch >> 6u32) & 0x3Fu32)) as U8
+				*(dst + di + 2) = (0x80u32 | (ch & 0x3Fu32)) as U8
+				di += 3
+			}
+			si += 1
+		}
+	}
+	di as U64
+}
+
+fun DecodeSfnName(entry: *U8, outBuf: *U8) -> U64 {
+	let ntRes = unsafe *(entry + 12)
+	let lowerBase = (ntRes & 0x08u8) != 0u8
+	let lowerExt = (ntRes & 0x10u8) != 0u8
+
+	var baseLen: I64 = 8
+	unsafe {
+		for baseLen > 0 && *(entry + baseLen - 1) == 32u8 {
+			baseLen -= 1
+		}
+	}
+	var extLen: I64 = 3
+	unsafe {
+		for extLen > 0 && *(entry + 8 + extLen - 1) == 32u8 {
+			extLen -= 1
+		}
+	}
+	var pos: I64 = 0
+	var i: I64 = 0
+	unsafe {
+		for i < baseLen {
+			var ch = *(entry + i)
+			if i == 0 && ch == 0x05u8 { ch = 0xE5u8 }
+			if lowerBase { ch = ToLowerAscii(ch) }
+			*(outBuf + pos) = ch
+			pos += 1
+			i += 1
+		}
+		if extLen > 0 {
+			*(outBuf + pos) = 46u8 // '.'
+			pos += 1
+			i = 0
+			for i < extLen {
+				var ch = *(entry + 8 + i)
+				if lowerExt { ch = ToLowerAscii(ch) }
+				*(outBuf + pos) = ch
+				pos += 1
+				i += 1
+			}
+		}
+	}
+	pos as U64
+}
+
+fun StoreLfnChunk(entry: *U8, ord: I64, dst16: *U16) {
+	if ord < 1 || ord > 20 {
+		return
+	}
+	let base = (ord - 1) * 13
+	var i: I64 = 0
+	for i < 5 {
+		let idx = base + i
+		if idx < MAX_LFN_UTF16 {
+			unsafe { *(dst16 + idx) = ReadU16Le(entry, 1 + i * 2) }
+		}
+		i += 1
+	}
+	i = 0
+	for i < 6 {
+		let idx = base + 5 + i
+		if idx < MAX_LFN_UTF16 {
+			unsafe { *(dst16 + idx) = ReadU16Le(entry, 14 + i * 2) }
+		}
+		i += 1
+	}
+	i = 0
+	for i < 2 {
+		let idx = base + 11 + i
+		if idx < MAX_LFN_UTF16 {
+			unsafe { *(dst16 + idx) = ReadU16Le(entry, 28 + i * 2) }
+		}
+		i += 1
+	}
+}
+
+fun ReadLfnChunkChar(src16: *U16, totalLen: I64, idx: I64) -> U16 {
+	if idx < totalLen {
+		unsafe *(src16 + idx)
+	} else if idx == totalLen {
+		0x0000u16
+	} else {
+		0xFFFFu16
+	}
+}
+
+fun FillLfnEntry(out32: *U8, ord: I64, isLast: Bool, checksum: U8, src16: *U16, totalLen: I64) {
+	ZeroBytes(out32, 32u64)
+	let seq = (ord as U8) | (if isLast { 0x40u8 } else { 0x00u8 })
+	unsafe {
+		*(out32 + 0) = seq
+		*(out32 + 11) = ATTR_LFN
+		*(out32 + 12) = 0u8
+		*(out32 + 13) = checksum
+		*(out32 + 26) = 0u8
+		*(out32 + 27) = 0u8
+	}
+	let base = (ord - 1) * 13
+	var i: I64 = 0
+	for i < 5 {
+		WriteU16Le(out32, 1 + i * 2, ReadLfnChunkChar(src16, totalLen, base + i))
+		i += 1
+	}
+	i = 0
+	for i < 6 {
+		WriteU16Le(out32, 14 + i * 2, ReadLfnChunkChar(src16, totalLen, base + 5 + i))
+		i += 1
+	}
+	i = 0
+	for i < 2 {
+		WriteU16Le(out32, 28 + i * 2, ReadLfnChunkChar(src16, totalLen, base + 11 + i))
+		i += 1
+	}
+}
+
+// Check if `name` fits cleanly in pure uppercase/single-case 8.3 without LFN.
+// Always sets `outNeedLfn` true if mixed case, >8.3, non-ASCII, or special chars.
+fun BuildBaseSfn(name: *U8, nameLen: U64, outSfn11: *U8, outNeedLfn: *Bool, outNtRes: *U8) {
+	var i: I64 = 0
+	unsafe {
+		for i < 11 {
+			*(outSfn11 + i) = 32u8 // ' '
+			i += 1
+		}
+	}
+	var lastDot: I64 = -1
+	var dotCount: I64 = 0
+	i = 0
+	unsafe {
+		for i < (nameLen as I64) {
+			if *(name + i) == 46u8 {
+				lastDot = i
+				dotCount += 1
+			}
+			i += 1
+		}
+	}
+
+	var baseEnd: I64 = nameLen as I64
+	var extStart: I64 = nameLen as I64
+	if lastDot > 0 {
+		baseEnd = lastDot
+		extStart = lastDot + 1
+	}
+
+	var needLfn = false
+	var hasLowerBase = false
+	var hasUpperBase = false
+	var hasLowerExt = false
+	var hasUpperExt = false
+
+	if dotCount > 1 || lastDot == 0 || (lastDot > 0 && extStart == (nameLen as I64)) {
+		needLfn = true
+	}
+
+	var bp: I64 = 0
+	i = 0
+	unsafe {
+		for i < baseEnd {
+			let ch = *(name + i)
+			if ch == 32u8 || ch == 46u8 {
+				needLfn = true
+			} else {
+				if IsLowerAscii(ch) { hasLowerBase = true }
+				if IsUpperAscii(ch) { hasUpperBase = true }
+				let up = ToUpperAscii(ch)
+				if !IsValidSfnChar(up) {
+					needLfn = true
+					if bp < 8 {
+						*(outSfn11 + bp) = 95u8 // '_'
+						bp += 1
+					}
+				} else {
+					if bp < 8 {
+						*(outSfn11 + bp) = up
+						bp += 1
+					} else {
+						needLfn = true
+					}
+				}
+			}
+			i += 1
+		}
+	}
+	if bp == 0 {
+		unsafe { *(outSfn11 + 0) = 95u8 }
+		needLfn = true
+	}
+
+	var ep: I64 = 0
+	i = extStart
+	unsafe {
+		for i < (nameLen as I64) {
+			let ch = *(name + i)
+			if ch == 32u8 || ch == 46u8 {
+				needLfn = true
+			} else {
+				if IsLowerAscii(ch) { hasLowerExt = true }
+				if IsUpperAscii(ch) { hasUpperExt = true }
+				let up = ToUpperAscii(ch)
+				if !IsValidSfnChar(up) {
+					needLfn = true
+					if ep < 3 {
+						*(outSfn11 + 8 + ep) = 95u8
+						ep += 1
+					}
+				} else {
+					if ep < 3 {
+						*(outSfn11 + 8 + ep) = up
+						ep += 1
+					} else {
+						needLfn = true
+					}
+				}
+			}
+			i += 1
+		}
+	}
+
+	if (hasLowerBase && hasUpperBase) || (hasLowerExt && hasUpperExt) {
+		needLfn = true
+	}
+	// If any case is mixed or non-8.3, prefer clean LFN with ntRes = 0.
+	var ntRes: U8 = 0u8
+	if !needLfn {
+		if hasLowerBase && !hasUpperBase { ntRes = ntRes | 0x08u8 }
+		if hasLowerExt && !hasUpperExt { ntRes = ntRes | 0x10u8 }
+	}
+	unsafe {
+		*outNeedLfn = needLfn
+		*outNtRes = ntRes
+	}
+}
+
+fun SfnExistsInDir(dirStartCluster: U32, sfn11: *U8) -> Bool {
+	var cur = dirStartCluster
+	let maxSteps = unsafe gClusterCount + 1u32
+	var steps: U32 = 0u32
+	for IsValidCluster(cur) && steps < maxSteps {
+		let baseLba = ClusterToLba(cur)
+		var sec: U32 = 0u32
+		for sec < (unsafe gSecPerClus) {
+			if !ReadSectorsRaw(baseLba + (sec as U64), 1u32, unsafe &gMetaBuf[0]) {
+				return false
+			}
+			var off: I64 = 0
+			for off < 512 {
+				let e = unsafe (&gMetaBuf[0]) + off
+				let first = unsafe *e
+				if first == 0x00u8 {
+					return false
+				}
+				if first != 0xE5u8 {
+					let attr = unsafe *(e + 11)
+					if attr != ATTR_LFN && (attr & ATTR_VOLUME_ID) == 0u8 {
+						var k: I64 = 0
+						var eq = true
+						unsafe {
+							for k < 11 {
+								if *(e + k) != *(sfn11 + k) {
+									eq = false
+									break
+								}
+								k += 1
+							}
+						}
+						if eq {
+							return true
+						}
+					}
+				}
+				off += 32
+			}
+			sec += 1u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) { break }
+		cur = next
+		steps += 1u32
+	}
+	false
+}
+
+fun MakeUniqueSfn(dirStartCluster: U32, baseSfn11: *U8, needLfn: Bool, outSfn11: *U8) -> Bool {
+	CopyBytes(outSfn11, baseSfn11, 11u64)
+	if !needLfn && !SfnExistsInDir(dirStartCluster, outSfn11) {
+		return true
+	}
+	if !SfnExistsInDir(dirStartCluster, outSfn11) {
+		return true
+	}
+	var tail: U32 = 1u32
+	var digits: Array[U8, 8] = Array.Zero()
+	for tail < 999999u32 {
+		CopyBytes(outSfn11, baseSfn11, 11u64)
+		var v = tail
+		var dLen: I64 = 0
+		for v > 0u32 {
+			digits[dLen] = (48u32 + (v % 10u32)) as U8
+			v = v / 10u32
+			dLen += 1
+		}
+		// Find actual non-space base length.
+		var baseLen: I64 = 8
+		unsafe {
+			for baseLen > 0 && *(outSfn11 + baseLen - 1) == 32u8 {
+				baseLen -= 1
+			}
+		}
+		let maxPrefix = 8 - (1 + dLen)
+		var pLen = baseLen
+		if pLen > maxPrefix { pLen = maxPrefix }
+		if pLen < 0 { pLen = 0 }
+		unsafe {
+			*(outSfn11 + pLen) = 126u8 // '~'
+			var j: I64 = 0
+			for j < dLen {
+				*(outSfn11 + pLen + 1 + j) = digits[dLen - 1 - j]
+				j += 1
+			}
+			var pad = pLen + 1 + dLen
+			for pad < 8 {
+				*(outSfn11 + pad) = 32u8
+				pad += 1
+			}
+		}
+		if !SfnExistsInDir(dirStartCluster, outSfn11) {
+			return true
+		}
+		tail += 1u32
+	}
+	false
+}
+
+// --- Directory Scanning ---
+
+fun LookupInDir(dirStartCluster: U32, targetName: *U8, targetLen: U64, out: *DirEntryInfo) -> Bool {
+	unsafe {
+		mem.Zero(out as *U8, SizeOf[DirEntryInfo]())
+	}
+	if !IsValidCluster(dirStartCluster) || targetLen == 0u64 {
+		return false
+	}
+
+	var lfnActive = false
+	var lfnChecksum: U8 = 0u8
+	var lfnFirstOff: U32 = 0u32
+	var lfnCount: U32 = 0u32
+	var lfnMaxOrd: I64 = 0
+
+	var cur = dirStartCluster
+	var clusIdx: U32 = 0u32
+	let maxSteps = unsafe gClusterCount + 1u32
+	let cb = unsafe gClusterBytes
+
+	for IsValidCluster(cur) && clusIdx < maxSteps {
+		let baseLba = ClusterToLba(cur)
+		var sec: U32 = 0u32
+		for sec < (unsafe gSecPerClus) {
+			if !ReadSectorsRaw(baseLba + (sec as U64), 1u32, unsafe &gMetaBuf[0]) {
+				return false
+			}
+			var off: I64 = 0
+			for off < 512 {
+				let byteOff = (clusIdx * cb) + (sec * SECTOR_SIZE) + (off as U32)
+				let e = unsafe (&gMetaBuf[0]) + off
+				let first = unsafe *e
+				if first == 0x00u8 {
+					return false
+				}
+				if first == 0xE5u8 {
+					lfnActive = false
+					lfnCount = 0u32
+					off += 32
+					continue
+				}
+				let attr = unsafe *(e + 11)
+				if attr == ATTR_LFN {
+					let seq = first
+					let ord = (seq & 0x1Fu8) as I64
+					let csum = unsafe *(e + 13)
+					if (seq & 0x40u8) != 0u8 {
+						unsafe mem.Zero(&gLfnScanBuf[0] as *U8, SizeOf[Array[U16, 260]]())
+						lfnActive = true
+						lfnChecksum = csum
+						lfnFirstOff = byteOff
+						lfnCount = 1u32
+						lfnMaxOrd = ord
+						StoreLfnChunk(e, ord, unsafe &gLfnScanBuf[0])
+					} else if lfnActive && csum == lfnChecksum && ord >= 1 && ord < lfnMaxOrd {
+						StoreLfnChunk(e, ord, unsafe &gLfnScanBuf[0])
+						lfnCount += 1u32
+						lfnMaxOrd = ord
+					} else {
+						lfnActive = false
+						lfnCount = 0u32
+					}
+					off += 32
+					continue
+				}
+				if (attr & ATTR_VOLUME_ID) != 0u8 {
+					lfnActive = false
+					lfnCount = 0u32
+					off += 32
+					continue
+				}
+
+				// SFN entry!
+				var nameLen: U64 = 0u64
+				var usedLfn = false
+				if lfnActive && SfnChecksum(e) == lfnChecksum {
+					nameLen = Utf16ToUtf8(unsafe &gLfnScanBuf[0], MAX_LFN_UTF16, unsafe &gNameScratch[0], MAX_NAME_LEN)
+					usedLfn = true
+				} else {
+					nameLen = DecodeSfnName(e, unsafe &gNameScratch[0])
+				}
+
+				if NamesEqualCI(unsafe &gNameScratch[0], nameLen, targetName, targetLen) {
+					let clusHi = ReadU16Le(e, 20) as U32
+					let clusLo = ReadU16Le(e, 26) as U32
+					var firstClus = (clusHi << 16u32) | clusLo
+					if (attr & ATTR_DIRECTORY) != 0u8 && firstClus == 0u32 {
+						firstClus = unsafe gRootCluster
+					}
+					let fSize = ReadU32Le(e, 28)
+					unsafe {
+						(*out).exists = true
+						(*out).isDir = (attr & ATTR_DIRECTORY) != 0u8
+						(*out).attr = attr
+						(*out).firstCluster = firstClus
+						(*out).fileSize = fSize
+						(*out).dirCluster = dirStartCluster
+						(*out).sfnOff = byteOff
+						(*out).firstSlotOff = if usedLfn { lfnFirstOff } else { byteOff }
+						(*out).slotCount = if usedLfn { lfnCount + 1u32 } else { 1u32 }
+					}
+					return true
+				}
+
+				lfnActive = false
+				lfnCount = 0u32
+				off += 32
+			}
+			sec += 1u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) { break }
+		cur = next
+		clusIdx += 1u32
+	}
+	false
+}
+
+fun IsDirEmpty(dirCluster: U32) -> Bool {
+	if !IsValidCluster(dirCluster) {
+		return true
+	}
+	var cur = dirCluster
+	var steps: U32 = 0u32
+	let maxSteps = unsafe gClusterCount + 1u32
+	for IsValidCluster(cur) && steps < maxSteps {
+		let baseLba = ClusterToLba(cur)
+		var sec: U32 = 0u32
+		for sec < (unsafe gSecPerClus) {
+			if !ReadSectorsRaw(baseLba + (sec as U64), 1u32, unsafe &gMetaBuf[0]) {
+				return false
+			}
+			var off: I64 = 0
+			for off < 512 {
+				let e = unsafe (&gMetaBuf[0]) + off
+				let first = unsafe *e
+				if first == 0x00u8 {
+					return true
+				}
+				if first != 0xE5u8 {
+					let attr = unsafe *(e + 11)
+					if attr != ATTR_LFN && (attr & ATTR_VOLUME_ID) == 0u8 {
+						let nLen = DecodeSfnName(e, unsafe &gNameScratch[0])
+						let b0 = unsafe gNameScratch[0]
+						let b1 = unsafe gNameScratch[1]
+						let isDot = (nLen == 1u64 && b0 == 46u8)
+						let isDotDot = (nLen == 2u64 && b0 == 46u8 && b1 == 46u8)
+						if !isDot && !isDotDot {
+							return false
+						}
+					}
+				}
+				off += 32
+			}
+			sec += 1u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) { break }
+		cur = next
+		steps += 1u32
+	}
+	true
+}
+
+// --- Path Splitting & Resolution ---
+
+fun SplitParentAndBase(path: *U8, pathLen: U64, outParentLen: *U64, outBasePtr: **U8, outBaseLen: *U64) -> Bool {
+	if (path as U64) == 0u64 || pathLen == 0u64 {
+		return false
+	}
+	var end = pathLen as I64
+	unsafe {
+		for end > 1 && *(path + end - 1) == 47u8 {
+			end -= 1
+		}
+	}
+	if end == 1 && (unsafe *path) == 47u8 {
+		// Root path "/"
+		unsafe {
+			*outParentLen = 0u64
+			*outBasePtr = path
+			*outBaseLen = 0u64
+		}
+		return true
+	}
+	var slash = end - 1
+	unsafe {
+		for slash >= 0 && *(path + slash) != 47u8 {
+			slash -= 1
+		}
+	}
+	if slash < 0 {
+		unsafe {
+			*outParentLen = 0u64
+			*outBasePtr = path
+			*outBaseLen = end as U64
+		}
+	} else {
+		let pLen = if slash == 0 { 1u64 } else { slash as U64 }
+		let bPtr = unsafe (path + slash + 1)
+		let bLen = (end - slash - 1) as U64
+		if bLen == 0u64 || bLen >= (MAX_NAME_LEN as U64) {
+			return false
+		}
+		unsafe {
+			*outParentLen = pLen
+			*outBasePtr = bPtr
+			*outBaseLen = bLen
+		}
+	}
+	true
+}
+
+// Resolves path to either root (outCluster = gRootCluster, outEntry.exists = true, isDir = true)
+// or a directory/file entry.
+fun ResolvePath(path: *U8, pathLen: U64, outEntry: *DirEntryInfo, outCluster: *U32) -> I64 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+	if (path as U64) == 0u64 || pathLen == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		mem.Zero(outEntry as *U8, SizeOf[DirEntryInfo]())
+	}
+
+	var curClus = unsafe gRootCluster
+	var isRoot = true
+	var idx: I64 = 0
+	let n = pathLen as I64
+
+	for idx < n {
+		unsafe {
+			for idx < n && *(path + idx) == 47u8 {
+				idx += 1
+			}
+		}
+		if idx >= n {
+			break
+		}
+		let start = idx
+		unsafe {
+			for idx < n && *(path + idx) != 47u8 {
+				idx += 1
+			}
+		}
+		let partLen = (idx - start) as U64
+		if partLen >= (MAX_NAME_LEN as U64) {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		// Copy component into gPartBuf
+		CopyBytes(unsafe &gPartBuf[0], unsafe (path + start), partLen)
+
+		// Skip "."
+		if partLen == 1u64 && (unsafe gPartBuf[0]) == 46u8 {
+			continue
+		}
+		// Handle ".."
+		if partLen == 2u64 && (unsafe gPartBuf[0]) == 46u8 && (unsafe gPartBuf[1]) == 46u8 {
+			if !isRoot {
+				var dd: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+				var ddArr: Array[U8, 2] = [46u8, 46u8]
+				if LookupInDir(curClus, unsafe &ddArr[0], 2u64, &dd) && dd.isDir {
+					curClus = if dd.firstCluster == 0u32 { unsafe gRootCluster } else { dd.firstCluster }
+					if curClus == (unsafe gRootCluster) {
+						isRoot = true
+					}
+				} else {
+					curClus = unsafe gRootCluster
+					isRoot = true
+				}
+			}
+			continue
+		}
+
+		// Must be inside a directory before descending.
+		var ent: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+		if !LookupInDir(curClus, unsafe &gPartBuf[0], partLen, &ent) {
+			return abi.LIN_PAL_ERR_NOT_FOUND
+		}
+		// Check if more non-slash components follow.
+		var probe = idx
+		unsafe {
+			for probe < n && *(path + probe) == 47u8 {
+				probe += 1
+			}
+		}
+		if probe < n {
+			if !ent.isDir {
+				return abi.LIN_PAL_ERR_NOT_DIR
+			}
+			curClus = ent.firstCluster
+			isRoot = (curClus == (unsafe gRootCluster))
+		} else {
+			unsafe {
+				*outEntry = ent
+				*outCluster = if ent.isDir { ent.firstCluster } else { curClus }
+			}
+			return 0
+		}
+	}
+
+	// Resolved to root directory.
+	unsafe {
+		(*outEntry).exists = true
+		(*outEntry).isDir = true
+		(*outEntry).attr = ATTR_DIRECTORY
+		(*outEntry).firstCluster = gRootCluster
+		(*outEntry).fileSize = 0u32
+		(*outEntry).dirCluster = gRootCluster
+		*outCluster = gRootCluster
+	}
+	0
+}
+
+// --- Creating / Updating / Removing Directory Entries ---
+
+fun FindFreeDirSlots(dirStartCluster: U32, needSlots: U32, outStartOff: *U32) -> Bool {
+	let cb = unsafe gClusterBytes
+	var cur = dirStartCluster
+	var lastClus = dirStartCluster
+	var clusIdx: U32 = 0u32
+	var runLen: U32 = 0u32
+	var runStart: U32 = 0u32
+	let maxSteps = unsafe gClusterCount + 1u32
+
+	for IsValidCluster(cur) && clusIdx < maxSteps {
+		lastClus = cur
+		let baseLba = ClusterToLba(cur)
+		var sec: U32 = 0u32
+		for sec < (unsafe gSecPerClus) {
+			if !ReadSectorsRaw(baseLba + (sec as U64), 1u32, unsafe &gMetaBuf[0]) {
+				return false
+			}
+			var off: I64 = 0
+			for off < 512 {
+				let byteOff = (clusIdx * cb) + (sec * SECTOR_SIZE) + (off as U32)
+				let first = unsafe *(&gMetaBuf[0] + off)
+				if first == 0x00u8 || first == 0xE5u8 {
+					if runLen == 0u32 {
+						runStart = byteOff
+					}
+					runLen += 1u32
+					if runLen >= needSlots {
+						unsafe { *outStartOff = runStart }
+						return true
+					}
+				} else {
+					runLen = 0u32
+				}
+				off += 32
+			}
+			sec += 1u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) { break }
+		cur = next
+		clusIdx += 1u32
+	}
+
+	// Extend directory by allocating enough zeroed clusters.
+	var newStartOff = if runLen > 0u32 { runStart } else { clusIdx * cb }
+	var totalHave = runLen
+	let slotsPerClus = cb / 32u32
+	for totalHave < needSlots {
+		let newClus = AllocCluster(lastClus, true)
+		if newClus == 0u32 {
+			return false
+		}
+		lastClus = newClus
+		totalHave += slotsPerClus
+	}
+	unsafe { *outStartOff = newStartOff }
+	true
+}
+
+fun CreateDirEntry(
+	dirStartCluster: U32,
+	name: *U8,
+	nameLen: U64,
+	attr: U8,
+	firstCluster: U32,
+	fileSize: U32,
+	outSfnOff: *U32,
+) -> Bool {
+	if nameLen == 0u64 || nameLen >= (MAX_NAME_LEN as U64) {
+		return false
+	}
+	var needLfn = false
+	var ntRes: U8 = 0u8
+	BuildBaseSfn(name, nameLen, unsafe &gSfnBuf[0], &needLfn, &ntRes)
+	if !MakeUniqueSfn(dirStartCluster, unsafe &gSfnBuf[0], needLfn, unsafe &gCandBuf[0]) {
+		return false
+	}
+	let checksum = SfnChecksum(unsafe &gCandBuf[0])
+
+	var utf16Len: I64 = 0
+	var lfnSlots: U32 = 0u32
+	if needLfn {
+		utf16Len = Utf8ToUtf16(name, nameLen, unsafe &gUtf16Buf[0], MAX_LFN_UTF16 - 1)
+		if utf16Len <= 0 {
+			return false
+		}
+		lfnSlots = ((utf16Len + 12) / 13) as U32
+	}
+	let totalSlots = lfnSlots + 1u32
+	var startOff: U32 = 0u32
+	if !FindFreeDirSlots(dirStartCluster, totalSlots, &startOff) {
+		return false
+	}
+
+	var slotBuf: Array[U8, 32] = Array.Zero()
+	var writeOff = startOff
+	// Write LFN entries from highest ordinal down to 1.
+	var ord = lfnSlots as I64
+	for ord >= 1 {
+		FillLfnEntry(unsafe &slotBuf[0], ord, ord == (lfnSlots as I64), checksum, unsafe &gUtf16Buf[0], utf16Len)
+		if !WriteDirSlot(dirStartCluster, writeOff, unsafe &slotBuf[0]) {
+			return false
+		}
+		writeOff += 32u32
+		ord -= 1
+	}
+
+	// Write SFN entry.
+	ZeroBytes(unsafe &slotBuf[0], 32u64)
+	CopyBytes(unsafe &slotBuf[0], unsafe &gCandBuf[0], 11u64)
+	unsafe {
+		slotBuf[11] = attr
+		slotBuf[12] = if needLfn { 0u8 } else { ntRes }
+	}
+	WriteU16Le(unsafe &slotBuf[0], 20, ((firstCluster >> 16u32) & 0xFFFFu32) as U16)
+	WriteU16Le(unsafe &slotBuf[0], 26, (firstCluster & 0xFFFFu32) as U16)
+	WriteU32Le(unsafe &slotBuf[0], 28, fileSize)
+	if !WriteDirSlot(dirStartCluster, writeOff, unsafe &slotBuf[0]) {
+		return false
+	}
+	unsafe { *outSfnOff = writeOff }
+	true
+}
+
+fun MarkEntryDeleted(ent: *DirEntryInfo) -> Bool {
+	unsafe {
+		var off = (*ent).firstSlotOff
+		var i: U32 = 0u32
+		var slot: Array[U8, 32] = Array.Zero()
+		for i < (*ent).slotCount {
+			if !ReadDirSlot((*ent).dirCluster, off, &slot[0]) {
+				return false
+			}
+			slot[0] = 0xE5u8
+			if !WriteDirSlot((*ent).dirCluster, off, &slot[0]) {
+				return false
+			}
+			off += 32u32
+			i += 1u32
+		}
+	}
+	true
+}
+
+fun UpdateDirEntryMeta(dirCluster: U32, sfnOff: U32, firstCluster: U32, fileSize: U32) -> Bool {
+	var slot: Array[U8, 32] = Array.Zero()
+	if !ReadDirSlot(dirCluster, sfnOff, unsafe &slot[0]) {
+		return false
+	}
+	WriteU16Le(unsafe &slot[0], 20, ((firstCluster >> 16u32) & 0xFFFFu32) as U16)
+	WriteU16Le(unsafe &slot[0], 26, (firstCluster & 0xFFFFu32) as U16)
+	WriteU32Le(unsafe &slot[0], 28, fileSize)
+	WriteDirSlot(dirCluster, sfnOff, unsafe &slot[0])
+}
+
+fun EnsureHandleCluster(h: *FsHandle, targetClusIdx: U32, allocate: Bool) -> U32 {
+	unsafe {
+		if (*h).firstCluster < 2u32 {
+			if !allocate {
+				return 0u32
+			}
+			let nc = AllocCluster(0u32, true)
+			if nc == 0u32 {
+				return 0u32
+			}
+			(*h).firstCluster = nc
+			(*h).curCluster = nc
+			(*h).curClusIdx = 0u32
+			(*h).dirty = true
+		}
+
+		var cur = (*h).firstCluster
+		var idx: U32 = 0u32
+		if (*h).curCluster >= 2u32 && targetClusIdx >= (*h).curClusIdx {
+			cur = (*h).curCluster
+			idx = (*h).curClusIdx
+		}
+		for idx < targetClusIdx {
+			var next = ReadFatEntry(cur)
+			if IsEoc(next) || next < 2u32 {
+				if !allocate {
+					return 0u32
+				}
+				next = AllocCluster(cur, true)
+				if next == 0u32 {
+					return 0u32
+				}
+			}
+			cur = next
+			idx += 1u32
+		}
+		(*h).curCluster = cur
+		(*h).curClusIdx = idx
+		cur
+	}
+}
+
+fun FlushHandle(h: *FsHandle) -> Bool {
+	unsafe {
+		if (*h).dirty && !(*h).isDir {
+			if !UpdateDirEntryMeta((*h).dirCluster, (*h).dirEntryOff, (*h).firstCluster, (*h).fileSize) {
+				return false
+			}
+			(*h).dirty = false
+		}
+	}
+	if !FlushFatCache() {
+		return false
+	}
+	FlushFsInfo()
+}
+
+fun GetHandle(handle: I64) -> *FsHandle {
+	if handle < 1 || handle > MAX_HANDLES {
+		return 0 as I64 as *FsHandle
+	}
+	let slot = handle - 1
+	unsafe {
+		if !gHandles[slot].active {
+			return 0 as I64 as *FsHandle
+		}
+		&gHandles[slot]
+	}
+}
+
+// --- Public Tier 1 FS PAL Backend (syscalls 10..20) ---
+
+pub fun FsOpen(path: *U8, pathLen: U64, flags: U32) -> I64 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+	if (path as U64) == 0u64 || pathLen == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+
+	// Find a free handle slot (IDs 1..64 < 10000).
+	var slot: I64 = -1
+	var i: I64 = 0
+	unsafe {
+		for i < MAX_HANDLES {
+			if !gHandles[i].active {
+				slot = i
+				break
+			}
+			i += 1
+		}
+	}
+	if slot < 0 {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+
+	var ent: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var clus: U32 = 0u32
+	let rc = ResolvePath(path, pathLen, &ent, &clus)
+	let wantWrite = (flags & abi.LIN_PAL_FS_WRITE) != 0u32
+	let wantCreate = (flags & abi.LIN_PAL_FS_CREATE) != 0u32
+	let wantTrunc = (flags & abi.LIN_PAL_FS_TRUNC) != 0u32
+	let wantAppend = (flags & abi.LIN_PAL_FS_APPEND) != 0u32
+
+	if rc == 0 {
+		if ent.isDir {
+			return abi.LIN_PAL_ERR_IS_DIR
+		}
+		if (ent.attr & ATTR_READ_ONLY) != 0u8 && (wantWrite || wantTrunc || wantAppend) {
+			return abi.LIN_PAL_ERR_PERM
+		}
+		if wantTrunc && wantWrite {
+			if ent.firstCluster >= 2u32 {
+				_ = FreeClusterChain(ent.firstCluster)
+				ent.firstCluster = 0u32
+			}
+			ent.fileSize = 0u32
+			if !UpdateDirEntryMeta(ent.dirCluster, ent.sfnOff, 0u32, 0u32) {
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			_ = FlushFatCache()
+			_ = FlushFsInfo()
+		}
+	} else if rc == abi.LIN_PAL_ERR_NOT_FOUND && wantCreate {
+		var pLen: U64 = 0u64
+		var bPtr: *U8 = 0 as I64 as *U8
+		var bLen: U64 = 0u64
+		if !SplitParentAndBase(path, pathLen, &pLen, &bPtr, &bLen) || bLen == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		var parentClus: U32 = unsafe gRootCluster
+		if pLen > 0u64 {
+			var pEnt: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+			let prc = ResolvePath(path, pLen, &pEnt, &parentClus)
+			if prc != 0 {
+				return prc
+			}
+			if !pEnt.isDir {
+				return abi.LIN_PAL_ERR_NOT_DIR
+			}
+		}
+		var sfnOff: U32 = 0u32
+		if !CreateDirEntry(parentClus, bPtr, bLen, ATTR_ARCHIVE, 0u32, 0u32, &sfnOff) {
+			return abi.LIN_PAL_ERR_OTHER
+		}
+		_ = FlushFatCache()
+		_ = FlushFsInfo()
+		ent.exists = true
+		ent.isDir = false
+		ent.attr = ATTR_ARCHIVE
+		ent.firstCluster = 0u32
+		ent.fileSize = 0u32
+		ent.dirCluster = parentClus
+		ent.sfnOff = sfnOff
+	} else {
+		return rc
+	}
+
+	unsafe {
+		gHandles[slot].active = true
+		gHandles[slot].flags = flags
+		gHandles[slot].isDir = false
+		gHandles[slot].dirty = false
+		gHandles[slot].dirCluster = ent.dirCluster
+		gHandles[slot].dirEntryOff = ent.sfnOff
+		gHandles[slot].firstCluster = ent.firstCluster
+		gHandles[slot].fileSize = ent.fileSize
+		gHandles[slot].pos = if wantAppend { ent.fileSize } else { 0u32 }
+		gHandles[slot].curCluster = ent.firstCluster
+		gHandles[slot].curClusIdx = 0u32
+	}
+	slot + 1
+}
+
+pub fun FsRead(handle: I64, dst: *U8, cap: U64) -> I64 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+	let h = GetHandle(handle)
+	if (h as U64) == 0u64 || (dst as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		if (*h).isDir {
+			return abi.LIN_PAL_ERR_IS_DIR
+		}
+		if cap == 0u64 || (*h).pos >= (*h).fileSize {
+			return 0
+		}
+		var remain = ((*h).fileSize - (*h).pos) as U64
+		if remain > cap {
+			remain = cap
+		}
+		let cb = gClusterBytes
+		var totalRead: U64 = 0u64
+
+		for remain > 0u64 {
+			let clusIdx = (*h).pos / cb
+			let inClus = (*h).pos % cb
+			let clus = EnsureHandleCluster(h, clusIdx, false)
+			if !IsValidCluster(clus) {
+				break
+			}
+			let secInClus = inClus / SECTOR_SIZE
+			let secOff = inClus % SECTOR_SIZE
+			let lba = ClusterToLba(clus) + (secInClus as U64)
+			var take = (SECTOR_SIZE - secOff) as U64
+			if take > remain {
+				take = remain
+			}
+			if !ReadSectorsRaw(lba, 1u32, &gWorkBuf[0]) {
+				if totalRead > 0u64 { break }
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			CopyBytes(dst + (totalRead as I64), (&gWorkBuf[0]) + (secOff as I64), take)
+			(*h).pos += take as U32
+			totalRead += take
+			remain -= take
+		}
+		totalRead as I64
+	}
+}
+
+pub fun FsWrite(handle: I64, src: *U8, len: U64) -> I64 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+	let h = GetHandle(handle)
+	if (h as U64) == 0u64 || (src as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		if (*h).isDir {
+			return abi.LIN_PAL_ERR_IS_DIR
+		}
+		if ((*h).flags & (abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_APPEND)) == 0u32 {
+			return abi.LIN_PAL_ERR_PERM
+		}
+		if len == 0u64 {
+			return 0
+		}
+		if ((*h).flags & abi.LIN_PAL_FS_APPEND) != 0u32 {
+			(*h).pos = (*h).fileSize
+		}
+
+		let cb = gClusterBytes
+		// If seeking past EOF created a gap, ensure intermediate clusters are allocated & zeroed.
+		if (*h).pos > (*h).fileSize {
+			let gapLastIdx = ((*h).pos - 1u32) / cb
+			if !IsValidCluster(EnsureHandleCluster(h, gapLastIdx, true)) {
+				return abi.LIN_PAL_ERR_OTHER
+			}
+		}
+
+		var remain = len
+		var written: U64 = 0u64
+		for remain > 0u64 {
+			let clusIdx = (*h).pos / cb
+			let inClus = (*h).pos % cb
+			let clus = EnsureHandleCluster(h, clusIdx, true)
+			if !IsValidCluster(clus) {
+				if written > 0u64 { break }
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			let secInClus = inClus / SECTOR_SIZE
+			let secOff = inClus % SECTOR_SIZE
+			let lba = ClusterToLba(clus) + (secInClus as U64)
+			var take = (SECTOR_SIZE - secOff) as U64
+			if take > remain {
+				take = remain
+			}
+			if take < (SECTOR_SIZE as U64) {
+				if !ReadSectorsRaw(lba, 1u32, &gWorkBuf[0]) {
+					if written > 0u64 { break }
+					return abi.LIN_PAL_ERR_OTHER
+				}
+				CopyBytes((&gWorkBuf[0]) + (secOff as I64), src + (written as I64), take)
+				if !WriteSectorsRaw(lba, 1u32, &gWorkBuf[0]) {
+					if written > 0u64 { break }
+					return abi.LIN_PAL_ERR_OTHER
+				}
+			} else {
+				if !WriteSectorsRaw(lba, 1u32, src + (written as I64)) {
+					if written > 0u64 { break }
+					return abi.LIN_PAL_ERR_OTHER
+				}
+			}
+			(*h).pos += take as U32
+			if (*h).pos > (*h).fileSize {
+				(*h).fileSize = (*h).pos
+			}
+			(*h).dirty = true
+			written += take
+			remain -= take
+		}
+		_ = FlushHandle(h)
+		written as I64
+	}
+}
+
+pub fun FsClose(handle: I64) -> I32 {
+	let h = GetHandle(handle)
+	if (h as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	_ = FlushHandle(h)
+	unsafe {
+		(*h).active = false
+		(*h).dirty = false
+	}
+	0i32
+}
+
+pub fun FsStat(path: *U8, pathLen: U64, followLinks: I32, outSize: *I64, outKind: *I64) -> I32 {
+	_ = followLinks
+	var ent: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var clus: U32 = 0u32
+	let rc = ResolvePath(path, pathLen, &ent, &clus)
+	if rc != 0 {
+		return rc as I32
+	}
+	unsafe {
+		if (outSize as U64) != 0u64 {
+			*outSize = if ent.isDir { 0 } else { ent.fileSize as I64 }
+		}
+		if (outKind as U64) != 0u64 {
+			*outKind = if ent.isDir { abi.LIN_PAL_FS_KIND_DIR } else { abi.LIN_PAL_FS_KIND_FILE }
+		}
+	}
+	0i32
+}
+
+pub fun FsReaddir(path: *U8, pathLen: U64, buf: *U8, bufCap: U64) -> I64 {
+	var ent: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var dirClus: U32 = 0u32
+	let rc = ResolvePath(path, pathLen, &ent, &dirClus)
+	if rc != 0 {
+		return rc
+	}
+	if !ent.isDir {
+		return abi.LIN_PAL_ERR_NOT_DIR
+	}
+
+	var lfnActive = false
+	var lfnChecksum: U8 = 0u8
+	var lfnMaxOrd: I64 = 0
+	var needed: U64 = 0u64
+	var cur = dirClus
+	var steps: U32 = 0u32
+	let maxSteps = unsafe gClusterCount + 1u32
+
+	// Single pass: accumulate total required size; copy into buf while it fits.
+	for IsValidCluster(cur) && steps < maxSteps {
+		let baseLba = ClusterToLba(cur)
+		var sec: U32 = 0u32
+		for sec < (unsafe gSecPerClus) {
+			if !ReadSectorsRaw(baseLba + (sec as U64), 1u32, unsafe &gMetaBuf[0]) {
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			var off: I64 = 0
+			for off < 512 {
+				let e = unsafe (&gMetaBuf[0]) + off
+				let first = unsafe *e
+				if first == 0x00u8 {
+					return needed as I64
+				}
+				if first == 0xE5u8 {
+					lfnActive = false
+					off += 32
+					continue
+				}
+				let attr = unsafe *(e + 11)
+				if attr == ATTR_LFN {
+					let seq = first
+					let ord = (seq & 0x1Fu8) as I64
+					let csum = unsafe *(e + 13)
+					if (seq & 0x40u8) != 0u8 {
+						unsafe mem.Zero(&gLfnScanBuf[0] as *U8, SizeOf[Array[U16, 260]]())
+						lfnActive = true
+						lfnChecksum = csum
+						lfnMaxOrd = ord
+						StoreLfnChunk(e, ord, unsafe &gLfnScanBuf[0])
+					} else if lfnActive && csum == lfnChecksum && ord >= 1 && ord < lfnMaxOrd {
+						StoreLfnChunk(e, ord, unsafe &gLfnScanBuf[0])
+						lfnMaxOrd = ord
+					} else {
+						lfnActive = false
+					}
+					off += 32
+					continue
+				}
+				if (attr & ATTR_VOLUME_ID) != 0u8 {
+					lfnActive = false
+					off += 32
+					continue
+				}
+
+				var nameLen: U64 = 0u64
+				if lfnActive && SfnChecksum(e) == lfnChecksum {
+					nameLen = Utf16ToUtf8(unsafe &gLfnScanBuf[0], MAX_LFN_UTF16, unsafe &gNameScratch[0], MAX_NAME_LEN)
+				} else {
+					nameLen = DecodeSfnName(e, unsafe &gNameScratch[0])
+				}
+				lfnActive = false
+
+				let b0 = unsafe gNameScratch[0]
+				let b1 = unsafe gNameScratch[1]
+				let isDot = (nameLen == 1u64 && b0 == 46u8)
+				let isDotDot = (nameLen == 2u64 && b0 == 46u8 && b1 == 46u8)
+				if !isDot && !isDotDot && nameLen > 0u64 {
+					let entryBytes = nameLen + 1u64
+					if (buf as U64) != 0u64 && (needed + entryBytes) <= bufCap {
+						CopyBytes(unsafe (buf + (needed as I64)), unsafe &gNameScratch[0], nameLen)
+						unsafe { *(buf + ((needed + nameLen) as I64)) = 0u8 }
+					}
+					needed += entryBytes
+				}
+				off += 32
+			}
+			sec += 1u32
+		}
+		let next = ReadFatEntry(cur)
+		if IsEoc(next) { break }
+		cur = next
+		steps += 1u32
+	}
+	needed as I64
+}
+
+pub fun FsMkdir(path: *U8, pathLen: U64) -> I32 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	var existing: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var existingClus: U32 = 0u32
+	let checkRc = ResolvePath(path, pathLen, &existing, &existingClus)
+	if checkRc == 0 {
+		return abi.LIN_PAL_ERR_EXISTS as I32
+	}
+
+	var pLen: U64 = 0u64
+	var bPtr: *U8 = 0 as I64 as *U8
+	var bLen: U64 = 0u64
+	if !SplitParentAndBase(path, pathLen, &pLen, &bPtr, &bLen) || bLen == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	var parentClus: U32 = unsafe gRootCluster
+	if pLen > 0u64 {
+		var pEnt: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+		let prc = ResolvePath(path, pLen, &pEnt, &parentClus)
+		if prc != 0 {
+			return prc as I32
+		}
+		if !pEnt.isDir {
+			return abi.LIN_PAL_ERR_NOT_DIR as I32
+		}
+	}
+
+	let newClus = AllocCluster(0u32, true)
+	if newClus == 0u32 {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+
+	// Write "." and ".." entries in new directory cluster.
+	var dot: Array[U8, 32] = Array.Zero()
+	var k: I64 = 0
+	for k < 11 {
+		dot[k] = 32u8
+		k += 1
+	}
+	dot[0] = 46u8 // '.'
+	dot[11] = ATTR_DIRECTORY
+	WriteU16Le(unsafe &dot[0], 20, ((newClus >> 16u32) & 0xFFFFu32) as U16)
+	WriteU16Le(unsafe &dot[0], 26, (newClus & 0xFFFFu32) as U16)
+	if !WriteDirSlot(newClus, 0u32, unsafe &dot[0]) {
+		_ = FreeClusterChain(newClus)
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+
+	// Per FAT32 spec, ".." pointing to the root directory stores cluster 0.
+	let pp = if parentClus == (unsafe gRootCluster) { 0u32 } else { parentClus }
+	dot[1] = 46u8 // '..'
+	WriteU16Le(unsafe &dot[0], 20, ((pp >> 16u32) & 0xFFFFu32) as U16)
+	WriteU16Le(unsafe &dot[0], 26, (pp & 0xFFFFu32) as U16)
+	if !WriteDirSlot(newClus, 32u32, unsafe &dot[0]) {
+		_ = FreeClusterChain(newClus)
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+
+	var sfnOff: U32 = 0u32
+	if !CreateDirEntry(parentClus, bPtr, bLen, ATTR_DIRECTORY, newClus, 0u32, &sfnOff) {
+		_ = FreeClusterChain(newClus)
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	_ = FlushFatCache()
+	_ = FlushFsInfo()
+	0i32
+}
+
+pub fun FsRemove(path: *U8, pathLen: U64) -> I32 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	var ent: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var clus: U32 = 0u32
+	let rc = ResolvePath(path, pathLen, &ent, &clus)
+	if rc != 0 {
+		return rc as I32
+	}
+	if ent.isDir && ent.firstCluster == (unsafe gRootCluster) {
+		return abi.LIN_PAL_ERR_PERM as I32
+	}
+	if ent.isDir && !IsDirEmpty(ent.firstCluster) {
+		return abi.LIN_PAL_ERR_NOT_EMPTY as I32
+	}
+	if ent.firstCluster >= 2u32 {
+		_ = FreeClusterChain(ent.firstCluster)
+	}
+	if !MarkEntryDeleted(&ent) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	_ = FlushFatCache()
+	_ = FlushFsInfo()
+	0i32
+}
+
+pub fun FsRename(from: *U8, fromLen: U64, to: *U8, toLen: U64) -> I32 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	var srcEnt: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var srcClus: U32 = 0u32
+	let srcRc = ResolvePath(from, fromLen, &srcEnt, &srcClus)
+	if srcRc != 0 {
+		return srcRc as I32
+	}
+	if srcEnt.isDir && srcEnt.firstCluster == (unsafe gRootCluster) {
+		return abi.LIN_PAL_ERR_PERM as I32
+	}
+
+	var dstParentLen: U64 = 0u64
+	var dstBasePtr: *U8 = 0 as I64 as *U8
+	var dstBaseLen: U64 = 0u64
+	if !SplitParentAndBase(to, toLen, &dstParentLen, &dstBasePtr, &dstBaseLen) || dstBaseLen == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	var dstParentClus: U32 = unsafe gRootCluster
+	if dstParentLen > 0u64 {
+		var pEnt: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+		let prc = ResolvePath(to, dstParentLen, &pEnt, &dstParentClus)
+		if prc != 0 {
+			return prc as I32
+		}
+		if !pEnt.isDir {
+			return abi.LIN_PAL_ERR_NOT_DIR as I32
+		}
+	}
+
+	var dstEnt: DirEntryInfo = mem.Uninit[DirEntryInfo]()
+	var dstClus: U32 = 0u32
+	let dstRc = ResolvePath(to, toLen, &dstEnt, &dstClus)
+	if dstRc == 0 {
+		// Same directory entry? No-op!
+		if dstEnt.dirCluster == srcEnt.dirCluster && dstEnt.sfnOff == srcEnt.sfnOff {
+			return 0i32
+		}
+		if srcEnt.isDir && !dstEnt.isDir {
+			return abi.LIN_PAL_ERR_NOT_DIR as I32
+		}
+		if !srcEnt.isDir && dstEnt.isDir {
+			return abi.LIN_PAL_ERR_IS_DIR as I32
+		}
+		if dstEnt.isDir && !IsDirEmpty(dstEnt.firstCluster) {
+			return abi.LIN_PAL_ERR_NOT_EMPTY as I32
+		}
+		if dstEnt.firstCluster >= 2u32 {
+			_ = FreeClusterChain(dstEnt.firstCluster)
+		}
+		if !MarkEntryDeleted(&dstEnt) {
+			return abi.LIN_PAL_ERR_OTHER as I32
+		}
+	}
+
+	var newSfnOff: U32 = 0u32
+	if !CreateDirEntry(dstParentClus, dstBasePtr, dstBaseLen, srcEnt.attr, srcEnt.firstCluster, srcEnt.fileSize, &newSfnOff) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	if !MarkEntryDeleted(&srcEnt) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	// If renaming a directory across parents, update its ".." entry.
+	if srcEnt.isDir && dstParentClus != srcEnt.dirCluster && IsValidCluster(srcEnt.firstCluster) {
+		let pp = if dstParentClus == (unsafe gRootCluster) { 0u32 } else { dstParentClus }
+		_ = UpdateDirEntryMeta(srcEnt.firstCluster, 32u32, pp, 0u32)
+	}
+	_ = FlushFatCache()
+	_ = FlushFsInfo()
+	0i32
+}
+
+pub fun FsSeek(handle: I64, offset: I64, whence: I32) -> I64 {
+	let h = GetHandle(handle)
+	if (h as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		var target: I64 = 0
+		if whence == abi.LIN_PAL_SEEK_SET {
+			target = offset
+		} else if whence == abi.LIN_PAL_SEEK_CUR {
+			target = ((*h).pos as I64) + offset
+		} else if whence == abi.LIN_PAL_SEEK_END {
+			target = ((*h).fileSize as I64) + offset
+		} else {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		if target < 0 || target > 0xFFFFFFFF {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		(*h).pos = target as U32
+		// Reset sequential cluster hint cleanly on backward/arbitrary seek.
+		(*h).curCluster = (*h).firstCluster
+		(*h).curClusIdx = 0u32
+		target
+	}
+}
+
+pub fun FsSync(handle: I64) -> I32 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	if handle > 0 {
+		let h = GetHandle(handle)
+		if (h as U64) == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		if !FlushHandle(h) {
+			return abi.LIN_PAL_ERR_OTHER as I32
+		}
+		return 0i32
+	}
+	if !FlushFatCache() || !FlushFsInfo() {
+		return abi.LIN_PAL_ERR_OTHER as I32
+	}
+	0i32
+}

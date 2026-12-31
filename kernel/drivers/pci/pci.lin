@@ -1,0 +1,211 @@
+@file:Bare
+
+// Legacy PCI configuration space access (Mechanism #1: 0xCF8 / 0xCFC)
+// and Bus 0 device discovery for VirtIO-blk.
+
+const PCI_CFG_ADDR: U16 = 0xCF8u16
+const PCI_CFG_DATA: U16 = 0xCFCu16
+
+pub const PCI_VENDOR_VIRTIO: U16 = 0x1AF4u16
+pub const PCI_DEV_VIRTIO_BLK_LEGACY: U16 = 0x1001u16
+pub const PCI_DEV_VIRTIO_BLK_MODERN: U16 = 0x1042u16
+
+@ReprC
+pub struct PciDevice {
+	pub bus: U8
+	pub slot: U8
+	pub func: U8
+	pub pad: U8
+	pub vendorId: U16
+	pub deviceId: U16
+	pub classCode: U8
+	pub subclass: U8
+	pub progIf: U8
+	pub headerType: U8
+	pub bar0: U32
+	pub irqLine: U8
+	pub pad1: U8
+	pub pad2: U16
+}
+
+@NoGc
+fun IoOut32(port: U16, val: U32) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, eax
+		}
+	}
+}
+
+@NoGc
+fun IoIn32(port: U16) -> U32 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in eax, dx
+			mov ${res}, rax
+		}
+	}
+	res as U32
+}
+
+@NoGc
+fun MakeCfgAddr(bus: U8, slot: U8, func: U8, offset: U8) -> U32 {
+	0x80000000u32 | ((bus as U32) << 16u32) | (((slot & 0x1Fu8) as U32) << 11u32) | (((func & 0x07u8) as U32) << 8u32) | ((offset & 0xFCu8) as U32)
+}
+
+@NoGc
+pub fun PciCfgRead32(bus: U8, slot: U8, func: U8, offset: U8) -> U32 {
+	IoOut32(PCI_CFG_ADDR, MakeCfgAddr(bus, slot, func, offset))
+	IoIn32(PCI_CFG_DATA)
+}
+
+@NoGc
+pub fun PciCfgWrite32(bus: U8, slot: U8, func: U8, offset: U8, val: U32) {
+	IoOut32(PCI_CFG_ADDR, MakeCfgAddr(bus, slot, func, offset))
+	IoOut32(PCI_CFG_DATA, val)
+}
+
+@NoGc
+pub fun PciCfgRead16(bus: U8, slot: U8, func: U8, offset: U8) -> U16 {
+	let dword = PciCfgRead32(bus, slot, func, offset)
+	let shift = ((offset & 0x02u8) as U32) * 8u32
+	((dword >> shift) & 0xFFFFu32) as U16
+}
+
+@NoGc
+pub fun PciCfgWrite16(bus: U8, slot: U8, func: U8, offset: U8, val: U16) {
+	let aligned = offset & 0xFCu8
+	let dword = PciCfgRead32(bus, slot, func, aligned)
+	let shift = ((offset & 0x02u8) as U32) * 8u32
+	let mask = 0xFFFFu32 << shift
+	let next = (dword & ~mask) | ((val as U32) << shift)
+	PciCfgWrite32(bus, slot, func, aligned, next)
+}
+
+@NoGc
+pub fun PciCfgRead8(bus: U8, slot: U8, func: U8, offset: U8) -> U8 {
+	let dword = PciCfgRead32(bus, slot, func, offset)
+	let shift = ((offset & 0x03u8) as U32) * 8u32
+	((dword >> shift) & 0xFFu32) as U8
+}
+
+@NoGc
+fun FillPciDevice(bus: U8, slot: U8, func: U8, idReg: U32, out: *PciDevice) {
+	let classReg = PciCfgRead32(bus, slot, func, 0x08u8)
+	let hdrType = PciCfgRead8(bus, slot, func, 0x0Eu8)
+	let bar0 = PciCfgRead32(bus, slot, func, 0x10u8)
+	let irq = PciCfgRead8(bus, slot, func, 0x3Cu8)
+	unsafe {
+		(*out).bus = bus
+		(*out).slot = slot
+		(*out).func = func
+		(*out).pad = 0u8
+		(*out).vendorId = (idReg & 0xFFFFu32) as U16
+		(*out).deviceId = ((idReg >> 16u32) & 0xFFFFu32) as U16
+		(*out).progIf = ((classReg >> 8u32) & 0xFFu32) as U8
+		(*out).subclass = ((classReg >> 16u32) & 0xFFu32) as U8
+		(*out).classCode = ((classReg >> 24u32) & 0xFFu32) as U8
+		(*out).headerType = hdrType
+		(*out).bar0 = bar0
+		(*out).irqLine = irq
+		(*out).pad1 = 0u8
+		(*out).pad2 = 0u16
+	}
+}
+
+@NoGc
+pub fun PciFindDevice(vendor: U16, device: U16, out: *PciDevice) -> Bool {
+	if (out as U64) == 0u64 {
+		return false
+	}
+	var slot: U8 = 0u8
+	for slot < 32u8 {
+		let id0 = PciCfgRead32(0u8, slot, 0u8, 0x00u8)
+		let v0 = (id0 & 0xFFFFu32) as U16
+		if v0 != 0xFFFFu16 {
+			let hdr0 = PciCfgRead8(0u8, slot, 0u8, 0x0Eu8)
+			let maxFunc: U8 = if (hdr0 & 0x80u8) != 0u8 { 8u8 } else { 1u8 }
+			var func: U8 = 0u8
+			for func < maxFunc {
+				let id = if func == 0u8 { id0 } else { PciCfgRead32(0u8, slot, func, 0x00u8) }
+				let v = (id & 0xFFFFu32) as U16
+				let d = ((id >> 16u32) & 0xFFFFu32) as U16
+				if v == vendor && d == device {
+					FillPciDevice(0u8, slot, func, id, out)
+					return true
+				}
+				func += 1u8
+			}
+		}
+		slot += 1u8
+	}
+	false
+}
+
+@NoGc
+pub fun PciFindVirtioBlk(out: *PciDevice) -> Bool {
+	if (out as U64) == 0u64 {
+		return false
+	}
+	var slot: U8 = 0u8
+	for slot < 32u8 {
+		let id0 = PciCfgRead32(0u8, slot, 0u8, 0x00u8)
+		let v0 = (id0 & 0xFFFFu32) as U16
+		if v0 != 0xFFFFu16 {
+			let hdr0 = PciCfgRead8(0u8, slot, 0u8, 0x0Eu8)
+			let maxFunc: U8 = if (hdr0 & 0x80u8) != 0u8 { 8u8 } else { 1u8 }
+			var func: U8 = 0u8
+			for func < maxFunc {
+				let id = if func == 0u8 { id0 } else { PciCfgRead32(0u8, slot, func, 0x00u8) }
+				let v = (id & 0xFFFFu32) as U16
+				let d = ((id >> 16u32) & 0xFFFFu32) as U16
+				if v == PCI_VENDOR_VIRTIO && (d == PCI_DEV_VIRTIO_BLK_LEGACY || d == PCI_DEV_VIRTIO_BLK_MODERN) {
+					let bar0 = PciCfgRead32(0u8, slot, func, 0x10u8)
+					// Legacy VirtIO I/O BAR0 has bit 0 set.
+					if (bar0 & 1u32) != 0u32 && (bar0 & 0xFFFFFFFCu32) != 0u32 {
+						FillPciDevice(0u8, slot, func, id, out)
+						return true
+					}
+				}
+				func += 1u8
+			}
+		}
+		slot += 1u8
+	}
+	false
+}
+
+@NoGc
+pub fun PciReadBar0IoBase(dev: *PciDevice) -> U16 {
+	if (dev as U64) == 0u64 {
+		return 0u16
+	}
+	let bar0 = unsafe (*dev).bar0
+	if (bar0 & 1u32) == 0u32 {
+		return 0u16
+	}
+	(bar0 & 0xFFFFFFFCu32) as U16
+}
+
+@NoGc
+pub fun PciEnableBusMasterIo(dev: *PciDevice) {
+	if (dev as U64) == 0u64 {
+		return
+	}
+	unsafe {
+		let bus = (*dev).bus
+		let slot = (*dev).slot
+		let func = (*dev).func
+		let cmd = PciCfgRead16(bus, slot, func, 0x04u8)
+		// Bit 0 = I/O Space Enable, Bit 2 = Bus Master Enable.
+		PciCfgWrite16(bus, slot, func, 0x04u8, cmd | 0x0005u16)
+	}
+}

@@ -1,0 +1,427 @@
+@file:Bare
+
+// Legacy PCI VirtIO-blk block device driver (polling mode, I/O BAR0).
+// Uses caller-supplied page-aligned physical virtqueue (>= 16 KiB) and
+// scratch/bounce buffers (>= 8 KiB) with zero dependency on kernel/mm.
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import kernel.boot
+import kernel.drivers.pci
+
+// Legacy VirtIO PCI I/O register offsets
+const VIO_REG_DEV_FEATURES: U16 = 0x00u16
+const VIO_REG_GUEST_FEATURES: U16 = 0x04u16
+const VIO_REG_QUEUE_PFN: U16 = 0x08u16
+const VIO_REG_QUEUE_SIZE: U16 = 0x0Cu16
+const VIO_REG_QUEUE_SELECT: U16 = 0x0Eu16
+const VIO_REG_QUEUE_NOTIFY: U16 = 0x10u16
+const VIO_REG_STATUS: U16 = 0x12u16
+const VIO_REG_ISR: U16 = 0x13u16
+const VIO_REG_BLK_CAP_LO: U16 = 0x14u16
+const VIO_REG_BLK_CAP_HI: U16 = 0x18u16
+
+// VirtIO device status flags
+const VIO_STATUS_ACK: U8 = 0x01u8
+const VIO_STATUS_DRIVER: U8 = 0x02u8
+const VIO_STATUS_DRIVER_OK: U8 = 0x04u8
+const VIO_STATUS_FAILED: U8 = 0x80u8
+
+// VirtIO feature bits to disable for simple polling virtqueue
+const VIO_RING_F_INDIRECT_DESC: U32 = 1u32 << 28u32
+const VIO_RING_F_EVENT_IDX: U32 = 1u32 << 29u32
+
+// VirtIO-blk request types
+const VIO_BLK_T_IN: U32 = 0u32
+const VIO_BLK_T_OUT: U32 = 1u32
+
+// VirtIO-blk status codes
+const VIO_BLK_S_OK: U8 = 0u8
+
+// Virtqueue descriptor flags
+const VRING_DESC_F_NEXT: U16 = 1u16
+const VRING_DESC_F_WRITE: U16 = 2u16
+
+// Scratch layout: +0 header (16B), +16 status (1B), +4096 bounce buffer (4 KiB = 8 sectors)
+const SCRATCH_HDR_OFF: U64 = 0u64
+const SCRATCH_STATUS_OFF: U64 = 16u64
+const SCRATCH_DATA_OFF: U64 = 4096u64
+const MAX_CHUNK_SECTORS: U32 = 8u32
+const SECTOR_BYTES: U64 = 512u64
+const MAX_POLL_SPINS: U64 = 100000000u64
+
+@ReprC
+struct VringDesc {
+	addr: U64
+	len: U32
+	flags: U16
+	next: U16
+}
+
+@ReprC
+struct VirtioBlkReqHdr {
+	reqType: U32
+	reserved: U32
+	sector: U64
+}
+
+unsafe var gReady: Bool = false
+unsafe var gIoBase: U16 = 0u16
+unsafe var gCapacitySectors: U64 = 0u64
+unsafe var gQueueSize: U16 = 0u16
+unsafe var gVqPhys: U64 = 0u64
+unsafe var gAvailAddr: U64 = 0u64
+unsafe var gUsedAddr: U64 = 0u64
+unsafe var gScratchPhys: U64 = 0u64
+unsafe var gAvailIdx: U16 = 0u16
+unsafe var gLastUsedIdx: U16 = 0u16
+
+@NoGc
+fun IoOut16(port: U16, val: U16) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, ax
+		}
+	}
+}
+
+@NoGc
+fun IoIn16(port: U16) -> U16 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in ax, dx
+			mov ${res}, rax
+		}
+	}
+	res as U16
+}
+
+@NoGc
+fun IoOut32(port: U16, val: U32) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, eax
+		}
+	}
+}
+
+@NoGc
+fun IoIn32(port: U16) -> U32 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in eax, dx
+			mov ${res}, rax
+		}
+	}
+	res as U32
+}
+
+@NoGc
+fun Mfence() {
+	unsafe {
+		asm {
+			mfence
+		}
+	}
+}
+
+@NoGc
+fun CpuPause() {
+	unsafe {
+		asm {
+			pause
+		}
+	}
+}
+
+@NoGc
+fun AlignUp4K(val: U64) -> U64 {
+	(val + 4095u64) & ~4095u64
+}
+
+@NoGc
+fun CopyBytes(dst: *U8, src: *U8, len: U64) {
+	if len == 0u64 {
+		return
+	}
+	var i: U64 = 0u64
+	unsafe {
+		let qEnd = len & ~7u64
+		for i < qEnd {
+			*((dst + (i as I64)) as *U64) = *((src + (i as I64)) as *U64)
+			i += 8u64
+		}
+		for i < len {
+			*(dst + (i as I64)) = *(src + (i as I64))
+			i += 1u64
+		}
+	}
+}
+
+@NoGc
+pub fun VirtioBlkInit(vqPhys: U64, scratchPhys: U64) -> Bool {
+	unsafe {
+		gReady = false
+	}
+	if vqPhys == 0u64 || scratchPhys == 0u64 || (vqPhys & 4095u64) != 0u64 {
+		return false
+	}
+
+	var dev: pci.PciDevice = mem.Uninit[pci.PciDevice]()
+	if !pci.PciFindVirtioBlk(&dev) {
+		return false
+	}
+	pci.PciEnableBusMasterIo(&dev)
+	let ioBase = pci.PciReadBar0IoBase(&dev)
+	if ioBase == 0u16 {
+		return false
+	}
+
+	// Reset device, then ACKNOWLEDGE | DRIVER.
+	boot.IoOut8(ioBase + VIO_REG_STATUS, 0u8)
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK)
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK | VIO_STATUS_DRIVER)
+
+	// Negotiate features: clear EVENT_IDX and INDIRECT_DESC.
+	let devFeat = IoIn32(ioBase + VIO_REG_DEV_FEATURES)
+	let guestFeat = devFeat & ~(VIO_RING_F_EVENT_IDX | VIO_RING_F_INDIRECT_DESC)
+	IoOut32(ioBase + VIO_REG_GUEST_FEATURES, guestFeat)
+
+	// Select queue 0 and inspect size.
+	IoOut16(ioBase + VIO_REG_QUEUE_SELECT, 0u16)
+	let qSize = IoIn16(ioBase + VIO_REG_QUEUE_SIZE)
+	if qSize < 4u16 || qSize > 256u16 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+
+	let qsz = qSize as U64
+	let descBytes = qsz * 16u64
+	let availBytes = 6u64 + qsz * 2u64
+	let usedOff = AlignUp4K(descBytes + availBytes)
+	let totalNeed = usedOff + 6u64 + qsz * 8u64
+	if totalNeed > 16384u64 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+
+	// Zero virtqueue (16 KiB) and scratch (8 KiB).
+	unsafe {
+		mem.Zero(vqPhys as *U8, 16384)
+		mem.Zero(scratchPhys as *U8, 8192)
+	}
+
+	// Register queue physical page frame number (PFN = phys >> 12).
+	IoOut32(ioBase + VIO_REG_QUEUE_PFN, (vqPhys >> 12u64) as U32)
+
+	// Read 64-bit sector capacity.
+	let capLo = IoIn32(ioBase + VIO_REG_BLK_CAP_LO) as U64
+	let capHi = IoIn32(ioBase + VIO_REG_BLK_CAP_HI) as U64
+	let capSectors = capLo | (capHi << 32u64)
+	if capSectors == 0u64 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+
+	// Signal DRIVER_OK.
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK | VIO_STATUS_DRIVER | VIO_STATUS_DRIVER_OK)
+
+	unsafe {
+		gIoBase = ioBase
+		gCapacitySectors = capSectors
+		gQueueSize = qSize
+		gVqPhys = vqPhys
+		gAvailAddr = vqPhys + descBytes
+		gUsedAddr = vqPhys + usedOff
+		gScratchPhys = scratchPhys
+		gAvailIdx = 0u16
+		gLastUsedIdx = 0u16
+		gReady = true
+	}
+	true
+}
+
+@NoGc
+fun SubmitChunk(lba: U64, chunkSectors: U32, isRead: Bool) -> I32 {
+	unsafe {
+		let dataBytes = (chunkSectors as U64) * SECTOR_BYTES
+		let hdr = (gScratchPhys + SCRATCH_HDR_OFF) as *VirtioBlkReqHdr
+		(*hdr).reqType = if isRead { VIO_BLK_T_IN } else { VIO_BLK_T_OUT }
+		(*hdr).reserved = 0u32
+		(*hdr).sector = lba
+
+		let statusPtr = (gScratchPhys + SCRATCH_STATUS_OFF) as *U8
+		mem.VolatileWrite(statusPtr, 0xFFu8)
+
+		let descs = gVqPhys as *VringDesc
+		// Desc 0: request header (device reads)
+		(*descs).addr = gScratchPhys + SCRATCH_HDR_OFF
+		(*descs).len = 16u32
+		(*descs).flags = VRING_DESC_F_NEXT
+		(*descs).next = 1u16
+
+		// Desc 1: data bounce buffer
+		let d1 = descs + 1
+		(*d1).addr = gScratchPhys + SCRATCH_DATA_OFF
+		(*d1).len = dataBytes as U32
+		(*d1).flags = if isRead { VRING_DESC_F_NEXT | VRING_DESC_F_WRITE } else { VRING_DESC_F_NEXT }
+		(*d1).next = 2u16
+
+		// Desc 2: status byte (device writes)
+		let d2 = descs + 2
+		(*d2).addr = gScratchPhys + SCRATCH_STATUS_OFF
+		(*d2).len = 1u32
+		(*d2).flags = VRING_DESC_F_WRITE
+		(*d2).next = 0u16
+
+		// Put head descriptor 0 into avail.ring[availIdx % qSize].
+		let ringSlot = (gAvailIdx % gQueueSize) as U64
+		let ringEntry = (gAvailAddr + 4u64 + ringSlot * 2u64) as *U16
+		mem.VolatileWrite(ringEntry, 0u16)
+		Mfence()
+
+		let nextAvail = gAvailIdx + 1u16
+		mem.VolatileWrite((gAvailAddr + 2u64) as *U16, nextAvail)
+		gAvailIdx = nextAvail
+		Mfence()
+
+		// Notify queue 0.
+		IoOut16(gIoBase + VIO_REG_QUEUE_NOTIFY, 0u16)
+
+		// Poll used.idx until device advances it.
+		let usedIdxPtr = (gUsedAddr + 2u64) as *U16
+		var spin: U64 = 0u64
+		var completed = false
+		for spin < MAX_POLL_SPINS {
+			let curUsed = mem.VolatileRead(usedIdxPtr)
+			if curUsed != gLastUsedIdx {
+				gLastUsedIdx = curUsed
+				completed = true
+				break
+			}
+			CpuPause()
+			spin += 1u64
+		}
+
+		// Clear ISR status bit.
+		_ = boot.IoIn8(gIoBase + VIO_REG_ISR)
+
+		if !completed {
+			return -12i32 // LIN_PAL_ERR_TIMED_OUT
+		}
+		let st = mem.VolatileRead(statusPtr)
+		if st != VIO_BLK_S_OK {
+			return -9i32 // LIN_PAL_ERR_OTHER
+		}
+		0i32
+	}
+}
+
+@NoGc
+pub fun VirtioBlkReadSectors(ctx: *CVoid, lba: U64, count: U32, dst: *U8) -> I32 {
+	_ = ctx
+	if !(unsafe gReady) || (dst as U64) == 0u64 {
+		return -7i32 // LIN_PAL_ERR_INVALID
+	}
+	if count == 0u32 {
+		return 0i32
+	}
+	let cap = unsafe gCapacitySectors
+	if lba >= cap || (count as U64) > (cap - lba) {
+		return -7i32
+	}
+
+	var curLba = lba
+	var rem = count
+	var dstOff: U64 = 0u64
+	let bounce = (unsafe gScratchPhys + SCRATCH_DATA_OFF) as *U8
+
+	for rem > 0u32 {
+		let chunk = if rem > MAX_CHUNK_SECTORS { MAX_CHUNK_SECTORS } else { rem }
+		let rc = SubmitChunk(curLba, chunk, true)
+		if rc != 0i32 {
+			return rc
+		}
+		let bytes = (chunk as U64) * SECTOR_BYTES
+		CopyBytes(unsafe (dst + (dstOff as I64)), bounce, bytes)
+		curLba = curLba + (chunk as U64)
+		dstOff = dstOff + bytes
+		rem = rem - chunk
+	}
+	0i32
+}
+
+@NoGc
+pub fun VirtioBlkWriteSectors(ctx: *CVoid, lba: U64, count: U32, src: *U8) -> I32 {
+	_ = ctx
+	if !(unsafe gReady) || (src as U64) == 0u64 {
+		return -7i32 // LIN_PAL_ERR_INVALID
+	}
+	if count == 0u32 {
+		return 0i32
+	}
+	let cap = unsafe gCapacitySectors
+	if lba >= cap || (count as U64) > (cap - lba) {
+		return -7i32
+	}
+
+	var curLba = lba
+	var rem = count
+	var srcOff: U64 = 0u64
+	let bounce = (unsafe gScratchPhys + SCRATCH_DATA_OFF) as *U8
+
+	for rem > 0u32 {
+		let chunk = if rem > MAX_CHUNK_SECTORS { MAX_CHUNK_SECTORS } else { rem }
+		let bytes = (chunk as U64) * SECTOR_BYTES
+		CopyBytes(bounce, unsafe (src + (srcOff as I64)), bytes)
+		let rc = SubmitChunk(curLba, chunk, false)
+		if rc != 0i32 {
+			return rc
+		}
+		curLba = curLba + (chunk as U64)
+		srcOff = srcOff + bytes
+		rem = rem - chunk
+	}
+	0i32
+}
+
+@NoGc
+pub fun VirtioBlkIsReady() -> Bool {
+	unsafe gReady
+}
+
+@NoGc
+pub fun VirtioBlkCapacitySectors() -> U64 {
+	unsafe gCapacitySectors
+}
+
+@NoGc
+pub fun VirtioBlkGetOps(out: *abi.DiskBlockOps) -> Bool {
+	if (out as U64) == 0u64 || !(unsafe gReady) {
+		return false
+	}
+	unsafe {
+		(*out).ctx = 0 as I64 as *CVoid
+		(*out).totalSectors = gCapacitySectors
+		(*out).readSectors = .Some(CFunc.Of(VirtioBlkReadSectors))
+		(*out).writeSectors = .Some(CFunc.Of(VirtioBlkWriteSectors))
+	}
+	true
+}

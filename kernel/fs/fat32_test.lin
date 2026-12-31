@@ -1,0 +1,394 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import std.testing
+
+const TEST_SECTORS: U64 = 1024u64
+const TEST_IMG_BYTES: I64 = 1024 * 512 // 512 KiB in-memory RAM disk
+
+unsafe var gRamDisk: Array[U8, 524288] = Array.Zero()
+
+@NoGc
+fun RamRead(ctx: *CVoid, lba: U64, count: U32, dst: *U8) -> I32 {
+	_ = ctx
+	if lba >= TEST_SECTORS || (count as U64) > (TEST_SECTORS - lba) {
+		return -7i32
+	}
+	let off = (lba * 512u64) as I64
+	let bytes = (count as I64) * 512
+	var i: I64 = 0
+	unsafe {
+		for i < bytes {
+			*(dst + i) = gRamDisk[off + i]
+			i += 1
+		}
+	}
+	0i32
+}
+
+@NoGc
+fun RamWrite(ctx: *CVoid, lba: U64, count: U32, src: *U8) -> I32 {
+	_ = ctx
+	if lba >= TEST_SECTORS || (count as U64) > (TEST_SECTORS - lba) {
+		return -7i32
+	}
+	let off = (lba * 512u64) as I64
+	let bytes = (count as I64) * 512
+	var i: I64 = 0
+	unsafe {
+		for i < bytes {
+			gRamDisk[off + i] = *(src + i)
+			i += 1
+		}
+	}
+	0i32
+}
+
+fun PutU16(base: *U8, off: I64, v: U16) {
+	unsafe {
+		*(base + off) = (v & 0xFFu16) as U8
+		*(base + off + 1) = ((v >> 8u16) & 0xFFu16) as U8
+	}
+}
+
+fun PutU32(base: *U8, off: I64, v: U32) {
+	unsafe {
+		*(base + off) = (v & 0xFFu32) as U8
+		*(base + off + 1) = ((v >> 8u32) & 0xFFu32) as U8
+		*(base + off + 2) = ((v >> 16u32) & 0xFFu32) as U8
+		*(base + off + 3) = ((v >> 24u32) & 0xFFu32) as U8
+	}
+}
+
+// Formats a FAT32 volume starting at `partLba` with `partSectors` sectors
+// (2 sectors/cluster = 1 KiB clusters, 2 FATs, FSInfo at sector 1).
+fun FormatRamFat32(partLba: U64, partSectors: U32, secPerClus: U32) {
+	unsafe {
+		mem.Zero(&gRamDisk[0] as *U8, TEST_IMG_BYTES)
+		let base = (&gRamDisk[0]) + ((partLba * 512u64) as I64)
+
+		let reservedSec: U32 = 8u32
+		let numFats: U32 = 2u32
+		let fatSizeSec: U32 = 4u32
+		let rootCluster: U32 = 2u32
+
+		// If MBR layout (partLba > 0), write MBR partition entry 0 with type 0x0C.
+		if partLba > 0u64 {
+			let mbr = &gRamDisk[0]
+			*(mbr + 446 + 4) = 0x0Cu8
+			PutU32(mbr, 446 + 8, partLba as U32)
+			PutU32(mbr, 446 + 12, partSectors)
+			*(mbr + 510) = 0x55u8
+			*(mbr + 511) = 0xAAu8
+		}
+
+		// VBR / BPB
+		*(base + 0) = 0xEBu8
+		*(base + 1) = 0x58u8
+		*(base + 2) = 0x90u8
+		PutU16(base, 11, 512u16)
+		*(base + 13) = secPerClus as U8
+		PutU16(base, 14, reservedSec as U16)
+		*(base + 16) = numFats as U8
+		PutU16(base, 17, 0u16)
+		PutU16(base, 19, 0u16)
+		*(base + 21) = 0xF8u8
+		PutU16(base, 22, 0u16)
+		PutU32(base, 32, partSectors)
+		PutU32(base, 36, fatSizeSec)
+		PutU32(base, 44, rootCluster)
+		PutU16(base, 48, 1u16) // FSInfo sector
+		PutU16(base, 50, 6u16) // Backup boot sector
+		*(base + 510) = 0x55u8
+		*(base + 511) = 0xAAu8
+
+		// FSInfo sector (partLba + 1)
+		let fsi = base + 512
+		PutU32(fsi, 0, 0x41615252u32)
+		PutU32(fsi, 484, 0x61417272u32)
+		let dataSec = partSectors - reservedSec - (numFats * fatSizeSec)
+		let totalClus = dataSec / secPerClus
+		PutU32(fsi, 488, totalClus - 1u32)
+		PutU32(fsi, 492, 3u32)
+		PutU32(fsi, 508, 0xAA550000u32)
+
+		// Initialize both FAT copies: FAT[0]=media, FAT[1]=EOC, FAT[2]=root EOC.
+		var fi: U32 = 0u32
+		for fi < numFats {
+			let fat = base + (((reservedSec + fi * fatSizeSec) as I64) * 512)
+			PutU32(fat, 0, 0x0FFFFFF8u32)
+			PutU32(fat, 4, 0x0FFFFFFFu32)
+			PutU32(fat, 8, 0x0FFFFFFFu32)
+			fi += 1u32
+		}
+	}
+}
+
+fun MakeOps() -> abi.DiskBlockOps {
+	abi.DiskBlockOps {
+		ctx: 0 as I64 as *CVoid
+		totalSectors: TEST_SECTORS
+		readSectors: .Some(CFunc.Of(RamRead))
+		writeSectors: .Some(CFunc.Of(RamWrite))
+	}
+}
+
+fun CopyStr(s: String, dst: *U8) -> U64 {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i = 0
+	unsafe {
+		for i < n {
+			*(dst + i) = bs[i]
+			i += 1
+		}
+	}
+	n as U64
+}
+
+fun MakePath(s: String, buf: *Array[U8, 256]) -> U64 {
+	CopyStr(s, unsafe &(*buf)[0])
+}
+
+@Test
+fun TestFat32MountSuperfloppyAndMbr(t: ^testing.Test) {
+	var ops = MakeOps()
+
+	// Superfloppy at LBA 0
+	FormatRamFat32(0u64, TEST_SECTORS as U32, 2u32)
+	t.Assert(FsMount(&ops), "superfloppy FAT32 should mount")
+	t.Assert(FsIsMounted())
+	var cb: U32 = 0u32
+	var cc: U32 = 0u32
+	FsGetVolumeInfo(&cb, &cc)
+	t.Equal(cb, 1024u32)
+	t.Assert(cc > 400u32)
+
+	// MBR partition at LBA 64
+	FormatRamFat32(64u64, (TEST_SECTORS - 64u64) as U32, 2u32)
+	t.Assert(FsMount(&ops), "MBR FAT32 should mount")
+	t.Assert(FsIsMounted())
+}
+
+@Test
+fun TestFat32FullReadWriteLfnAndOps(t: ^testing.Test) {
+	FormatRamFat32(0u64, TEST_SECTORS as U32, 2u32)
+	var ops = MakeOps()
+	t.Assert(FsMount(&ops))
+
+	var p1: Array[U8, 256] = Array.Zero()
+	var p2: Array[U8, 256] = Array.Zero()
+
+	// 1. Nested mkdir with mixed-case LFN directory name.
+	let nA = MakePath("/tmp", &p1)
+	t.Equal(FsMkdir(&p1[0], nA), 0i32)
+	// Duplicate mkdir must fail with EXISTS.
+	t.Equal(FsMkdir(&p1[0], nA) as I64, abi.LIN_PAL_ERR_EXISTS)
+
+	let nSub = MakePath("/tmp/My Long SubDir Name", &p1)
+	t.Equal(FsMkdir(&p1[0], nSub), 0i32)
+
+	// Stat dir (case-insensitive lookup!).
+	let nSubLower = MakePath("/TMP/my long subdir name", &p2)
+	var sz: I64 = -1
+	var kind: I64 = -1
+	t.Equal(FsStat(&p2[0], nSubLower, 0i32, &sz, &kind), 0i32)
+	t.Equal(kind, abi.LIN_PAL_FS_KIND_DIR)
+
+	// 2. Removing non-empty directory must return NOT_EMPTY.
+	let nTmp = MakePath("/tmp", &p1)
+	t.Equal(FsRemove(&p1[0], nTmp) as I64, abi.LIN_PAL_ERR_NOT_EMPTY)
+
+	// 3. Create & write a multi-cluster (> 8 KiB) LFN file.
+	let nBig = MakePath("/tmp/My Long SubDir Name/MultiClusterTestFile.bin", &p1)
+	let rwFlags = abi.LIN_PAL_FS_READ | abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_CREATE | abi.LIN_PAL_FS_TRUNC
+	let h = FsOpen(&p1[0], nBig, rwFlags)
+	t.Assert(h >= 1 && h < 10000, "handle must be in 1..9999")
+
+	var bigWrite: Array[U8, 10240] = Array.Zero()
+	var i = 0
+	for i < 10240 {
+		bigWrite[i] = ((i * 37 + 13) & 0xFF) as U8
+		i += 1
+	}
+	t.Equal(FsWrite(h, &bigWrite[0], 10240u64), 10240)
+	t.Equal(FsSync(h), 0i32)
+
+	// Seek SET / CUR / END checks.
+	t.Equal(FsSeek(h, 0, abi.LIN_PAL_SEEK_SET), 0)
+	var readBack: Array[U8, 10240] = Array.Zero()
+	t.Equal(FsRead(h, &readBack[0], 10240u64), 10240)
+	var matchOk = true
+	i = 0
+	for i < 10240 {
+		if readBack[i] != bigWrite[i] {
+			matchOk = false
+			break
+		}
+		i += 1
+	}
+	t.Assert(matchOk, "multi-cluster readback must match byte-for-byte")
+
+	t.Equal(FsSeek(h, -10, abi.LIN_PAL_SEEK_END), 10230)
+	var tail: Array[U8, 16] = Array.Zero()
+	t.Equal(FsRead(h, &tail[0], 16u64), 10)
+	t.Equal(tail[0], bigWrite[10230])
+	t.Equal(tail[9], bigWrite[10239])
+	t.Equal(FsSeek(h, -100, abi.LIN_PAL_SEEK_SET), abi.LIN_PAL_ERR_INVALID)
+	t.Equal(FsClose(h), 0i32)
+
+	// 4. Verify stat size & case-insensitive re-open + append + trunc.
+	let nBigCI = MakePath("/tmp/my long subdir name/multiclustertestfile.bin", &p2)
+	t.Equal(FsStat(&p2[0], nBigCI, 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 10240)
+	t.Equal(kind, abi.LIN_PAL_FS_KIND_FILE)
+
+	let hApp = FsOpen(&p1[0], nBig, abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_APPEND)
+	t.Assert(hApp >= 1)
+	var extra: Array[U8, 4] = [65u8, 66u8, 67u8, 68u8]
+	t.Equal(FsWrite(hApp, &extra[0], 4u64), 4)
+	t.Equal(FsClose(hApp), 0i32)
+	t.Equal(FsStat(&p1[0], nBig, 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 10244)
+
+	// Truncate check.
+	let hTr = FsOpen(&p1[0], nBig, abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_TRUNC)
+	t.Assert(hTr >= 1)
+	var small: Array[U8, 5] = [104u8, 101u8, 108u8, 108u8, 111u8] // "hello"
+	t.Equal(FsWrite(hTr, &small[0], 5u64), 5)
+	t.Equal(FsClose(hTr), 0i32)
+	t.Equal(FsStat(&p1[0], nBig, 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 5)
+
+	// 5. Readdir small-buffer retry & exact NUL-delimited output preserving original case.
+	let nDir = MakePath("/tmp/My Long SubDir Name", &p1)
+	let req = FsReaddir(&p1[0], nDir, 0 as I64 as *U8, 0u64)
+	// "MultiClusterTestFile.bin\0" => 25 bytes
+	t.Equal(req, 25)
+	var tinyBuf: Array[U8, 4] = Array.Zero()
+	t.Equal(FsReaddir(&p1[0], nDir, &tinyBuf[0], 4u64), 25)
+	var dirBuf: Array[U8, 64] = Array.Zero()
+	t.Equal(FsReaddir(&p1[0], nDir, &dirBuf[0], 64u64), 25)
+	t.Equal(dirBuf[0], 77u8) // 'M' (original case preserved!)
+	t.Equal(dirBuf[24], 0u8)
+
+	// 6. Rename across directories & overwrite existing file.
+	let nBigReload = MakePath("/tmp/My Long SubDir Name/MultiClusterTestFile.bin", &p1)
+	let nDst = MakePath("/tmp/Renamed.txt", &p2)
+	t.Equal(FsRename(&p1[0], nBigReload, &p2[0], nDst), 0i32)
+	t.Equal(FsStat(&p1[0], nBigReload, 0i32, &sz, &kind) as I64, abi.LIN_PAL_ERR_NOT_FOUND)
+	t.Equal(FsStat(&p2[0], nDst, 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 5)
+
+	// Remove empty subdir now succeeds.
+	let nDirRem = MakePath("/tmp/My Long SubDir Name", &p1)
+	t.Equal(FsRemove(&p1[0], nDirRem), 0i32)
+
+	// Overwrite rename test.
+	let nOther = MakePath("/tmp/other.txt", &p1)
+	let hO = FsOpen(&p1[0], nOther, rwFlags)
+	t.Assert(hO >= 1)
+	var oData: Array[U8, 2] = [88u8, 89u8]
+	t.Equal(FsWrite(hO, &oData[0], 2u64), 2)
+	t.Equal(FsClose(hO), 0i32)
+	t.Equal(FsRename(&p1[0], nOther, &p2[0], nDst), 0i32)
+	t.Equal(FsStat(&p2[0], nDst, 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 2)
+
+	// 7. Verify dual FAT copies match byte-for-byte after all writes!
+	t.Equal(FsSync(0), 0i32)
+	var fatMatch = true
+	let fat1Off: I64 = 8 * 512
+	let fat2Off: I64 = 12 * 512
+	let fatBytes: I64 = 4 * 512
+	i = 0
+	unsafe {
+		for i < fatBytes {
+			if gRamDisk[fat1Off + i] != gRamDisk[fat2Off + i] {
+				fatMatch = false
+				break
+			}
+			i += 1
+		}
+	}
+	t.Assert(fatMatch, "FAT1 and FAT2 must remain identical after mutations")
+
+	// Clean up remaining file & dir.
+	t.Equal(FsRemove(&p2[0], nDst), 0i32)
+	t.Equal(FsRemove(&p1[0], MakePath("/tmp", &p1)), 0i32)
+}
+
+@Test
+fun TestFat32LfnCollisionsAndDirRenameDotDot(t: ^testing.Test) {
+	FormatRamFat32(0u64, TEST_SECTORS as U32, 1u32) // 512B clusters (matches mkfat32 < 260 MiB)
+	var ops = MakeOps()
+	t.Assert(FsMount(&ops))
+
+	var p1: Array[U8, 256] = Array.Zero()
+	var p2: Array[U8, 256] = Array.Zero()
+	let cw = abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_CREATE | abi.LIN_PAL_FS_TRUNC
+
+	// Create 3 files with identical 8.3 prefix to test ~1 / ~2 numeric tails.
+	let f1 = FsOpen(&p1[0], MakePath("/VeryLongSharedPrefixOne.txt", &p1), cw)
+	t.Assert(f1 >= 1)
+	var b1: Array[U8, 1] = [49u8]
+	t.Equal(FsWrite(f1, &b1[0], 1u64), 1)
+	t.Equal(FsClose(f1), 0i32)
+
+	let f2 = FsOpen(&p1[0], MakePath("/VeryLongSharedPrefixTwo.txt", &p1), cw)
+	t.Assert(f2 >= 1)
+	var b2: Array[U8, 1] = [50u8]
+	t.Equal(FsWrite(f2, &b2[0], 1u64), 1)
+	t.Equal(FsClose(f2), 0i32)
+
+	let f3 = FsOpen(&p1[0], MakePath("/VeryLongSharedPrefixThree.txt", &p1), cw)
+	t.Assert(f3 >= 1)
+	var b3: Array[U8, 1] = [51u8]
+	t.Equal(FsWrite(f3, &b3[0], 1u64), 1)
+	t.Equal(FsClose(f3), 0i32)
+
+	// Verify distinct reads.
+	var r: Array[U8, 4] = Array.Zero()
+	let rf2 = FsOpen(&p1[0], MakePath("/verylongsharedprefixtwo.txt", &p1), abi.LIN_PAL_FS_READ)
+	t.Assert(rf2 >= 1)
+	t.Equal(FsRead(rf2, &r[0], 4u64), 1)
+	t.Equal(r[0], 50u8)
+	t.Equal(FsClose(rf2), 0i32)
+
+	// Cross-dir rename of a directory updates ".." traversal!
+	t.Equal(FsMkdir(&p1[0], MakePath("/dirA", &p1)), 0i32)
+	t.Equal(FsMkdir(&p1[0], MakePath("/dirB", &p1)), 0i32)
+	t.Equal(FsMkdir(&p1[0], MakePath("/dirA/child", &p1)), 0i32)
+	let rf = FsOpen(&p1[0], MakePath("/dirB/marker.txt", &p1), cw)
+	t.Assert(rf >= 1)
+	t.Equal(FsWrite(rf, &b3[0], 1u64), 1)
+	t.Equal(FsClose(rf), 0i32)
+
+	t.Equal(FsRename(&p1[0], MakePath("/dirA/child", &p1), &p2[0], MakePath("/dirB/child", &p2)), 0i32)
+	// Walking /dirB/child/../marker.txt must find /dirB/marker.txt!
+	var sz: I64 = -1
+	var kind: I64 = -1
+	t.Equal(FsStat(&p1[0], MakePath("/dirB/child/../marker.txt", &p1), 0i32, &sz, &kind), 0i32)
+	t.Equal(sz, 1)
+	t.Equal(kind, abi.LIN_PAL_FS_KIND_FILE)
+
+	// Also verify gap write past EOF zero-fills cleanly (512B cluster!).
+	let gf = FsOpen(&p1[0], MakePath("/gap.bin", &p1), abi.LIN_PAL_FS_READ | cw)
+	t.Assert(gf >= 1)
+	t.Equal(FsSeek(gf, 1200, abi.LIN_PAL_SEEK_SET), 1200)
+	t.Equal(FsWrite(gf, &b1[0], 1u64), 1)
+	t.Equal(FsSeek(gf, 0, abi.LIN_PAL_SEEK_SET), 0)
+	var gapBuf: Array[U8, 1201] = Array.Zero()
+	t.Equal(FsRead(gf, &gapBuf[0], 1201u64), 1201)
+	var zerosOk = true
+	var gi = 0
+	for gi < 1200 {
+		if gapBuf[gi] != 0u8 { zerosOk = false }
+		gi += 1
+	}
+	t.Assert(zerosOk, "seek-past-EOF gap must be zero-filled")
+	t.Equal(gapBuf[1200], 49u8)
+	t.Equal(FsClose(gf), 0i32)
+}
