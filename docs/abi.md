@@ -9,13 +9,20 @@
 
 | Owner | Exclusive Directories / Files |
 |---|---|
-| **Coordinator** | `kernel/main.lin`, `kernel/lin.toml`, `kernel/abi/`, `kernel/boot/`, `docs/abi.md`, `justfile`, `.gitignore` |
+| **Coordinator** | `kernel/main.lin`, `kernel/lin.toml`, `kernel/abi/`, `kernel/boot/`, `docs/`, `justfile`, `.gitignore` |
 | **`arch-mm`** | `kernel/arch/`, `kernel/mm/`, `kernel/proc/` |
-| **`gfx-wm`** | `kernel/gfx/`, `kernel/wm/`, `kernel/drivers/input/`, `kernel/drivers/timer/` |
-| **`loader-pal`** | `kernel/loader/`, `user/pal/`, `apps/hello/`, `apps/fault_test/` |
+| **`gfx-wm`** | M1: `kernel/gfx/`, `kernel/wm/`, `kernel/drivers/input/`, `kernel/drivers/timer/`; M2: `kernel/drivers/pci/`, `kernel/drivers/virtio/`, `kernel/fs/` |
+| **`loader-pal`** | M1: `kernel/loader/`, `user/pal/`, `apps/hello/`, `apps/fault_test/`; M2: `tools/mkfat32/`, `apps/fs_test/`, `apps/proc_test/` |
 | **`verifier`** | Read-only across all paths |
 
 **Hard rule**: No worker may edit files outside its assigned directories. Cross-subsystem calls go through `kernel/abi/types.lin` (`KernelHooks` function pointers) wired in `kernel/main.lin`.
+
+### Wave 2 (M2) Extensions
+- **FS / Process ABI constants** (`kernel/abi/types.lin`): `LIN_PAL_FS_{READ,WRITE,CREATE,TRUNC,APPEND}`, `LIN_PAL_FS_KIND_{FILE,DIR,SYMLINK,OTHER}`, `LIN_PAL_SEEK_{SET,CUR,END}`, `LIN_PAL_STDIO_{INHERIT,PIPED,NULL}` + shift/mask constants.
+- **`DiskBlockOps`**: `{ ctx, totalSectors, readSectors, writeSectors }` bridges `kernel/drivers/virtio` and `kernel/fs/fat32.lin` with zero cross-dependency.
+- **`KernelHooks` Wave 2 fields**: `fsOpen`, `fsRead`, `fsWrite`, `fsClose`, `fsStat`, `fsReaddir`, `fsMkdir`, `fsRemove`, `fsRename`, `fsSeek`, `fsSync`, and `loadAppFromPath(path, pathLen, outPhys, outPages, outInitRip, outEntryRip, outShutdownRip) -> I32`.
+- **Virtual pipe handles**: handles `>= 10000` are reserved by `kernel/proc` for anonymous stdio pipes; FAT32 handles are strictly `< 10000`.
+- **PAL coverage**: M2 lights up `pal_fs` (11 syscalls: `10..20`) and `pal_process` (9 syscalls: `21..29`), reaching **30 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
 
 ---
 

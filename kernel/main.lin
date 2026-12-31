@@ -508,6 +508,18 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 			winSetTitle: .Some(CFunc.Of(wm.WmWinSetTitle))
 			winDestroy: .Some(CFunc.Of(wm.WmWinDestroy))
 			winGetScreenInfo: .Some(CFunc.Of(wm.WmWinGetScreenInfo))
+			fsOpen: .None
+			fsRead: .None
+			fsWrite: .None
+			fsClose: .None
+			fsStat: .None
+			fsReaddir: .None
+			fsMkdir: .None
+			fsRemove: .None
+			fsRename: .None
+			fsSeek: .None
+			fsSync: .None
+			loadAppFromPath: .None
 		}
 		arch.ArchInit(&gBootInfo, &gHooks)
 		proc.ProcInit()

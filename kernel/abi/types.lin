@@ -38,6 +38,31 @@ pub const LIN_PAL_STDERR: I32 = 2i32
 pub const LIN_PAL_CLOCK_MONOTONIC: I32 = 0i32
 pub const LIN_PAL_CLOCK_WALL: I32 = 1i32
 
+// --- PAL Filesystem Flags, Kinds & Seek Origins ---
+pub const LIN_PAL_FS_READ: U32 = 0x01u32
+pub const LIN_PAL_FS_WRITE: U32 = 0x02u32
+pub const LIN_PAL_FS_CREATE: U32 = 0x04u32
+pub const LIN_PAL_FS_TRUNC: U32 = 0x08u32
+pub const LIN_PAL_FS_APPEND: U32 = 0x10u32
+
+pub const LIN_PAL_FS_KIND_FILE: I64 = 1
+pub const LIN_PAL_FS_KIND_DIR: I64 = 2
+pub const LIN_PAL_FS_KIND_SYMLINK: I64 = 3
+pub const LIN_PAL_FS_KIND_OTHER: I64 = 4
+
+pub const LIN_PAL_SEEK_SET: I32 = 0i32
+pub const LIN_PAL_SEEK_CUR: I32 = 1i32
+pub const LIN_PAL_SEEK_END: I32 = 2i32
+
+// --- PAL Process Stdio Flags ---
+pub const LIN_PAL_STDIO_INHERIT: U32 = 0u32
+pub const LIN_PAL_STDIO_PIPED: U32 = 1u32
+pub const LIN_PAL_STDIO_NULL: U32 = 2u32
+pub const LIN_PAL_STDIO_STDIN_SHIFT: U32 = 0u32
+pub const LIN_PAL_STDIO_STDOUT_SHIFT: U32 = 2u32
+pub const LIN_PAL_STDIO_STDERR_SHIFT: U32 = 4u32
+pub const LIN_PAL_STDIO_MASK: U32 = 0x3u32
+
 // --- PAL Error Codes ---
 pub const LIN_PAL_ERR_NOT_FOUND: I64 = -1
 pub const LIN_PAL_ERR_PERM: I64 = -2
@@ -232,6 +257,15 @@ pub struct ProcRunResult {
 	pub faultCr2: U64
 }
 
+// --- Block Device Ops (PCI/VirtIO-blk <-> FAT32) ---
+@ReprC
+pub struct DiskBlockOps {
+	pub ctx: *CVoid
+	pub totalSectors: U64
+	pub readSectors: ?CFunc[(*CVoid, U64, U32, *U8) -> I32]
+	pub writeSectors: ?CFunc[(*CVoid, U64, U32, *U8) -> I32]
+}
+
 // --- Cross-module Hook Table (wired by kernel/main.lin) ---
 @ReprC
 pub struct KernelHooks {
@@ -249,4 +283,17 @@ pub struct KernelHooks {
 	pub winSetTitle: ?CFunc[(I64, *U8, U64) -> I32]
 	pub winDestroy: ?CFunc[(I64) -> I32]
 	pub winGetScreenInfo: ?CFunc[(*ScreenInfo) -> I32]
+	// Wave 2: Tier 1 FS PAL backend + dynamic app loader
+	pub fsOpen: ?CFunc[(*U8, U64, U32) -> I64]
+	pub fsRead: ?CFunc[(I64, *U8, U64) -> I64]
+	pub fsWrite: ?CFunc[(I64, *U8, U64) -> I64]
+	pub fsClose: ?CFunc[(I64) -> I32]
+	pub fsStat: ?CFunc[(*U8, U64, I32, *I64, *I64) -> I32]
+	pub fsReaddir: ?CFunc[(*U8, U64, *U8, U64) -> I64]
+	pub fsMkdir: ?CFunc[(*U8, U64) -> I32]
+	pub fsRemove: ?CFunc[(*U8, U64) -> I32]
+	pub fsRename: ?CFunc[(*U8, U64, *U8, U64) -> I32]
+	pub fsSeek: ?CFunc[(I64, I64, I32) -> I64]
+	pub fsSync: ?CFunc[(I64) -> I32]
+	pub loadAppFromPath: ?CFunc[(*U8, U64, *U64, *U64, *U64, *U64, *U64) -> I32]
 }
