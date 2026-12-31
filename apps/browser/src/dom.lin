@@ -1,0 +1,550 @@
+// Pure-Lin HTML5-subset DOM tree parser for LinOS Browser (M4.2).
+// Reuses DecodeEntity, AppendUtf8, AsciiLowerByte, StrTrim, StrEqCI, StrContainsCI from package `browser`.
+
+pub const NODE_DOCUMENT: I32 = 0i32
+pub const NODE_ELEMENT: I32 = 1i32
+pub const NODE_TEXT: I32 = 2i32
+
+pub struct DomAttr {
+	pub name: String
+	pub value: String
+}
+
+pub struct DomNode {
+	pub id: I64
+	pub kind: I32
+	pub tag: String
+	pub htmlId: String
+	pub classes: List[String]
+	pub attrs: List[DomAttr]
+	pub text: String
+	pub parent: I64
+	pub children: List[I64]
+}
+
+pub struct DomDocument {
+	pub nodes: List[DomNode]
+	pub rootId: I64
+	pub bodyId: I64
+	pub title: String
+	pub stylesheetHrefs: List[String]
+	pub inlineStyles: List[String]
+}
+
+pub fun DomGetAttr(node: DomNode, name: String) -> ?String {
+	var i: I64 = 0
+	for i < node.attrs.Len() {
+		if StrEqCI(node.attrs[i].name, name) {
+			return .Some(node.attrs[i].value)
+		}
+		i += 1
+	}
+	.None
+}
+
+pub fun DomHasAttr(node: DomNode, name: String) -> Bool {
+	match DomGetAttr(node, name) {
+		.Some(_) => true
+		.None => false
+	}
+}
+
+pub fun DomHasClass(node: DomNode, cls: String) -> Bool {
+	var i: I64 = 0
+	for i < node.classes.Len() {
+		if node.classes[i] == cls {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun DomIsWs(b: U8) -> Bool {
+	b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8
+}
+
+fun DomIsNameChar(b: U8) -> Bool {
+	(b >= 0x61u8 && b <= 0x7Au8) ||
+		(b >= 0x41u8 && b <= 0x5Au8) ||
+		(b >= 0x30u8 && b <= 0x39u8) ||
+		b == 0x2Du8 || b == 0x5Fu8 || b == 0x3Au8
+}
+
+fun DomIsVoidTag(tag: String) -> Bool {
+	tag == "area" || tag == "base" || tag == "br" || tag == "col" ||
+		tag == "embed" || tag == "hr" || tag == "img" || tag == "input" ||
+		tag == "link" || tag == "meta" || tag == "param" || tag == "source" ||
+		tag == "track" || tag == "wbr"
+}
+
+fun DomIsBlockForPClose(tag: String) -> Bool {
+	tag == "p" || tag == "div" || tag == "section" || tag == "article" ||
+		tag == "header" || tag == "footer" || tag == "nav" || tag == "main" ||
+		tag == "aside" || tag == "h1" || tag == "h2" || tag == "h3" ||
+		tag == "h4" || tag == "h5" || tag == "h6" || tag == "ul" ||
+		tag == "ol" || tag == "pre" || tag == "blockquote" || tag == "hr" ||
+		tag == "table" || tag == "form" || tag == "figure" || tag == "details"
+}
+
+fun DomLowerSlice(raw: Slice[U8], start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	var out: List[U8] = []
+	var i = start
+	for i < end {
+		out.Push(AsciiLowerByte(raw[i]))
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun DomDecodeSliceEntities(raw: Slice[U8], start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	var out: List[U8] = []
+	var i = start
+	for i < end {
+		if raw[i] == 0x26u8 { // '&'
+			let dec = DecodeEntity(raw[0..end], i)
+			let cp = dec.0
+			let next = dec.1
+			if next > i {
+				AppendUtf8(var out, cp)
+				i = next
+				continue
+			}
+		}
+		out.Push(raw[i])
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun DomMatchLitCI(raw: Slice[U8], pos: I64, lit: String) -> Bool {
+	let bs = lit.Bytes()
+	if pos + bs.Len() > raw.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		if AsciiLowerByte(raw[pos + i]) != AsciiLowerByte(bs[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun DomSplitClasses(val: String) -> List[String] {
+	var out: List[String] = []
+	let bs = val.Bytes()
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		for i < n && DomIsWs(bs[i]) {
+			i += 1
+		}
+		let start = i
+		for i < n && !DomIsWs(bs[i]) {
+			i += 1
+		}
+		if i > start {
+			out.Push(String.FromBytes(bs[start..i]))
+		}
+	}
+	out
+}
+
+fun DomNewNode(id: I64, kind: I32, tag: String, parent: I64) -> DomNode {
+	DomNode{
+		id: id
+		kind: kind
+		tag: tag
+		htmlId: ""
+		classes: []
+		attrs: []
+		text: ""
+		parent: parent
+		children: []
+	}
+}
+
+fun DomAppendText(var doc: DomDocument, parentId: I64, text: String) {
+	if text.Len() == 0 {
+		return
+	}
+	// Coalesce with immediately preceding text child if present.
+	let cLen = doc.nodes[parentId].children.Len()
+	if cLen > 0 {
+		let lastId = doc.nodes[parentId].children[cLen - 1]
+		if doc.nodes[lastId].kind == NODE_TEXT {
+			doc.nodes[lastId].text = doc.nodes[lastId].text + text
+			return
+		}
+	}
+	let id = doc.nodes.Len()
+	var tn = DomNewNode(id, NODE_TEXT, "", parentId)
+	tn.text = text
+	doc.nodes.Push(tn)
+	doc.nodes[parentId].children.Push(id)
+}
+
+fun DomFindCloseTag(raw: Slice[U8], start: I64, tag: String) -> struct(I64, I64) {
+	// Returns (contentEnd, afterCloseTag); if not found returns (raw.Len(), raw.Len()).
+	let n = raw.Len()
+	let needle = "</" + tag
+	var i = start
+	for i < n {
+		if raw[i] == 0x3Cu8 && DomMatchLitCI(raw, i, needle) {
+			var p = i + needle.Bytes().Len()
+			if p < n && (DomIsWs(raw[p]) || raw[p] == 0x3Eu8 || raw[p] == 0x2Fu8) {
+				for p < n && raw[p] != 0x3Eu8 {
+					p += 1
+				}
+				if p < n {
+					return .(i, p + 1)
+				}
+				return .(i, n)
+			}
+		}
+		i += 1
+	}
+	.(n, n)
+}
+
+fun DomSkipSvgInner(raw: Slice[U8], start: I64) -> I64 {
+	let n = raw.Len()
+	var depth: I64 = 1
+	var i = start
+	for i < n && depth > 0 {
+		if raw[i] == 0x3Cu8 {
+			if DomMatchLitCI(raw, i, "</svg") {
+				var p = i + 5
+				if p < n && (DomIsWs(raw[p]) || raw[p] == 0x3Eu8 || raw[p] == 0x2Fu8) {
+					for p < n && raw[p] != 0x3Eu8 {
+						p += 1
+					}
+					depth -= 1
+					i = if p < n { p + 1 } else { n }
+					continue
+				}
+			} else if DomMatchLitCI(raw, i, "<svg") {
+				var p = i + 4
+				if p < n && (DomIsWs(raw[p]) || raw[p] == 0x3Eu8 || raw[p] == 0x2Fu8) {
+					var selfClose = false
+					for p < n && raw[p] != 0x3Eu8 {
+						if raw[p] == 0x2Fu8 && p + 1 < n && raw[p + 1] == 0x3Eu8 {
+							selfClose = true
+						}
+						p += 1
+					}
+					if !selfClose {
+						depth += 1
+					}
+					i = if p < n { p + 1 } else { n }
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	i
+}
+
+fun DomWordEqCI(s: String, word: String) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && DomIsWs(bs[i]) {
+			i += 1
+		}
+		let start = i
+		for i < n && !DomIsWs(bs[i]) {
+			i += 1
+		}
+		if i > start && StrEqCI(String.FromBytes(bs[start..i]), word) {
+			return true
+		}
+	}
+	false
+}
+
+pub fun ParseHtmlDom(raw: Slice[U8]) -> DomDocument {
+	var doc = DomDocument{
+		nodes: []
+		rootId: 0
+		bodyId: -1
+		title: ""
+		stylesheetHrefs: []
+		inlineStyles: []
+	}
+	doc.nodes.Push(DomNewNode(0, NODE_DOCUMENT, "#document", -1))
+
+	var stack: List[I64] = [0]
+	var textStart: I64 = 0
+	var i: I64 = 0
+	let n = raw.Len()
+
+	for i < n {
+		if raw[i] != 0x3Cu8 { // '<'
+			i += 1
+			continue
+		}
+
+		// Flush pending text before tag.
+		if i > textStart {
+			let parentId = stack[stack.Len() - 1]
+			DomAppendText(var doc, parentId, DomDecodeSliceEntities(raw, textStart, i))
+		}
+
+		// HTML comment <!-- ... -->
+		if i + 3 < n && raw[i + 1] == 0x21u8 && raw[i + 2] == 0x2Du8 && raw[i + 3] == 0x2Du8 {
+			var p = i + 4
+			for p + 2 < n {
+				if raw[p] == 0x2Du8 && raw[p + 1] == 0x2Du8 && raw[p + 2] == 0x3Eu8 {
+					p += 3
+					break
+				}
+				p += 1
+			}
+			if p + 2 >= n { p = n }
+			i = p
+			textStart = i
+			continue
+		}
+
+		// <!DOCTYPE ...>, <!...>, <?...?>
+		if i + 1 < n && (raw[i + 1] == 0x21u8 || raw[i + 1] == 0x3Fu8) {
+			var p = i + 2
+			for p < n && raw[p] != 0x3Eu8 {
+				p += 1
+			}
+			i = if p < n { p + 1 } else { n }
+			textStart = i
+			continue
+		}
+
+		// Closing tag </tag>
+		if i + 1 < n && raw[i + 1] == 0x2Fu8 {
+			var p = i + 2
+			for p < n && DomIsWs(raw[p]) {
+				p += 1
+			}
+			let nameStart = p
+			for p < n && DomIsNameChar(raw[p]) {
+				p += 1
+			}
+			let closeTag = DomLowerSlice(raw, nameStart, p)
+			for p < n && raw[p] != 0x3Eu8 {
+				p += 1
+			}
+			i = if p < n { p + 1 } else { n }
+			textStart = i
+
+			if closeTag.Len() > 0 {
+				var depthChecked: I64 = 0
+				var si = stack.Len() - 1
+				for si >= 1 && depthChecked < 64 {
+					let nid = stack[si]
+					if doc.nodes[nid].tag == closeTag {
+						for stack.Len() > si {
+							_ = stack.Pop()
+						}
+						break
+					}
+					si -= 1
+					depthChecked += 1
+				}
+			}
+			continue
+		}
+
+		// Opening tag <tag attr="val" ...>
+		var p = i + 1
+		if p >= n || !DomIsNameChar(raw[p]) {
+			// Literal '<' not starting a valid tag
+			let parentId = stack[stack.Len() - 1]
+			DomAppendText(var doc, parentId, "<")
+			i += 1
+			textStart = i
+			continue
+		}
+		let tagStart = p
+		for p < n && DomIsNameChar(raw[p]) {
+			p += 1
+		}
+		let tagName = DomLowerSlice(raw, tagStart, p)
+
+		// Parse attributes
+		var attrs: List[DomAttr] = []
+		var htmlId = ""
+		var classes: List[String] = []
+		var selfClose = false
+
+		for p < n {
+			for p < n && DomIsWs(raw[p]) {
+				p += 1
+			}
+			if p >= n {
+				break
+			}
+			if raw[p] == 0x3Eu8 { // '>'
+				p += 1
+				break
+			}
+			if raw[p] == 0x2Fu8 && p + 1 < n && raw[p + 1] == 0x3Eu8 { // '/>'
+				selfClose = true
+				p += 2
+				break
+			}
+			if raw[p] == 0x2Fu8 {
+				p += 1
+				continue
+			}
+			let aNameStart = p
+			for p < n && !DomIsWs(raw[p]) && raw[p] != 0x3Du8 && raw[p] != 0x3Eu8 && raw[p] != 0x2Fu8 {
+				p += 1
+			}
+			let aName = DomLowerSlice(raw, aNameStart, p)
+			for p < n && DomIsWs(raw[p]) {
+				p += 1
+			}
+			var aVal = ""
+			if p < n && raw[p] == 0x3Du8 { // '='
+				p += 1
+				for p < n && DomIsWs(raw[p]) {
+					p += 1
+				}
+				if p < n && (raw[p] == 0x22u8 || raw[p] == 0x27u8) {
+					let q = raw[p]
+					p += 1
+					let vStart = p
+					for p < n && raw[p] != q {
+						p += 1
+					}
+					aVal = DomDecodeSliceEntities(raw, vStart, p)
+					if p < n {
+						p += 1
+					}
+				} else {
+					let vStart = p
+					for p < n && !DomIsWs(raw[p]) && raw[p] != 0x3Eu8 {
+						p += 1
+					}
+					aVal = DomDecodeSliceEntities(raw, vStart, p)
+				}
+			}
+			if aName.Len() > 0 {
+				attrs.Push(DomAttr{ name: aName; value: aVal })
+				if aName == "id" {
+					htmlId = aVal
+				} else if aName == "class" {
+					classes = DomSplitClasses(aVal)
+				}
+			}
+		}
+
+		i = p
+		textStart = i
+
+		// Handle raw-text tags before creating DOM nodes (except svg which keeps its node).
+		if tagName == "script" {
+			if !selfClose {
+				let res = DomFindCloseTag(raw, i, "script")
+				i = res.1
+				textStart = i
+			}
+			continue
+		}
+		if tagName == "style" {
+			if !selfClose {
+				let res = DomFindCloseTag(raw, i, "style")
+				if res.0 > i {
+					doc.inlineStyles.Push(String.FromBytes(raw[i..res.0]))
+				}
+				i = res.1
+				textStart = i
+			}
+			continue
+		}
+		if tagName == "title" {
+			if !selfClose {
+				let res = DomFindCloseTag(raw, i, "title")
+				let rawTitle = StrTrim(DomDecodeSliceEntities(raw, i, res.0))
+				if rawTitle.Len() > 0 {
+					doc.title = rawTitle
+				}
+				i = res.1
+				textStart = i
+			}
+			continue
+		}
+
+		// Auto-close rules for <p> and <li>
+		if stack.Len() > 1 {
+			let topId = stack[stack.Len() - 1]
+			let topTag = doc.nodes[topId].tag
+			if topTag == "p" && DomIsBlockForPClose(tagName) {
+				_ = stack.Pop()
+			} else if topTag == "li" && tagName == "li" {
+				_ = stack.Pop()
+			}
+		}
+
+		let parentId = stack[stack.Len() - 1]
+		let id = doc.nodes.Len()
+		var elem = DomNewNode(id, NODE_ELEMENT, tagName, parentId)
+		elem.htmlId = htmlId
+		elem.classes = classes
+		elem.attrs = attrs
+		doc.nodes.Push(elem)
+		doc.nodes[parentId].children.Push(id)
+
+		if tagName == "body" && doc.bodyId < 0 {
+			doc.bodyId = id
+		}
+
+		if tagName == "link" {
+			var relVal = ""
+			var hrefVal = ""
+			match DomGetAttr(elem, "rel") {
+				.Some(r) => { relVal = r }
+				.None => {}
+			}
+			match DomGetAttr(elem, "href") {
+				.Some(h) => { hrefVal = StrTrim(h) }
+				.None => {}
+			}
+			if hrefVal.Len() > 0 && DomWordEqCI(relVal, "stylesheet") {
+				doc.stylesheetHrefs.Push(hrefVal)
+			}
+		}
+
+		if tagName == "svg" {
+			if !selfClose {
+				i = DomSkipSvgInner(raw, i)
+				textStart = i
+			}
+			continue
+		}
+
+		if !selfClose && !DomIsVoidTag(tagName) {
+			stack.Push(id)
+		}
+	}
+
+	// Trailing text after last tag.
+	if n > textStart {
+		let parentId = stack[stack.Len() - 1]
+		DomAppendText(var doc, parentId, DomDecodeSliceEntities(raw, textStart, n))
+	}
+
+	if doc.bodyId < 0 {
+		doc.bodyId = doc.rootId
+	}
+	doc
+}
