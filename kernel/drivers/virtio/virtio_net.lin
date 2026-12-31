@@ -54,7 +54,6 @@ unsafe var gTxLastUsedIdx: U16 = 0u16
 
 unsafe var gBufPoolPhys: U64 = 0u64
 
-@NoGc
 fun NetIoOut16(port: U16, val: U16) {
 	let p = port as U64
 	let v = val as U64
@@ -67,7 +66,6 @@ fun NetIoOut16(port: U16, val: U16) {
 	}
 }
 
-@NoGc
 fun NetIoIn16(port: U16) -> U16 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -82,7 +80,6 @@ fun NetIoIn16(port: U16) -> U16 {
 	res as U16
 }
 
-@NoGc
 fun NetIoOut32(port: U16, val: U32) {
 	let p = port as U64
 	let v = val as U64
@@ -95,7 +92,6 @@ fun NetIoOut32(port: U16, val: U32) {
 	}
 }
 
-@NoGc
 fun NetIoIn32(port: U16) -> U32 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -110,7 +106,6 @@ fun NetIoIn32(port: U16) -> U32 {
 	res as U32
 }
 
-@NoGc
 fun NetMfence() {
 	unsafe {
 		asm {
@@ -119,7 +114,6 @@ fun NetMfence() {
 	}
 }
 
-@NoGc
 fun NetCpuPause() {
 	unsafe {
 		asm {
@@ -128,12 +122,10 @@ fun NetCpuPause() {
 	}
 }
 
-@NoGc
 fun NetAlignUp4K(val: U64) -> U64 {
 	(val + 4095u64) & ~4095u64
 }
 
-@NoGc
 fun NetCopyBytes(dst: *U8, src: *U8, len: U64) {
 	if len == 0u64 {
 		return
@@ -155,7 +147,6 @@ fun NetCopyBytes(dst: *U8, src: *U8, len: U64) {
 // Initialize legacy PCI VirtIO-net.
 // rxVqPhys & txVqPhys must each be 4 KiB-aligned and >= 16 KiB.
 // bufPoolPhys must be 4 KiB-aligned and >= 128 KiB.
-@NoGc
 pub fun VirtioNetInit(rxVqPhys: U64, txVqPhys: U64, bufPoolPhys: U64) -> Bool {
 	unsafe {
 		gNetReady = false
@@ -292,7 +283,6 @@ pub fun VirtioNetInit(rxVqPhys: U64, txVqPhys: U64, bufPoolPhys: U64) -> Bool {
 
 // Poll for one received Ethernet II frame (without 10-byte virtio_net_hdr).
 // Returns frame length (> 0), 0 if no frame pending, or negative on error.
-@NoGc
 pub fun VirtioNetRecvFrame(ctx: *CVoid, dst: *U8, cap: U64) -> I64 {
 	_ = ctx
 	if !(unsafe gNetReady) || (dst as U64) == 0u64 || cap == 0u64 {
@@ -336,7 +326,6 @@ pub fun VirtioNetRecvFrame(ctx: *CVoid, dst: *U8, cap: U64) -> I64 {
 
 // Transmit one Ethernet II frame (prepends zeroed 10-byte legacy virtio_net_hdr).
 // Returns 0 on success or negative LIN_PAL_ERR_* on error.
-@NoGc
 pub fun VirtioNetSendFrame(ctx: *CVoid, src: *U8, len: U64) -> I32 {
 	_ = ctx
 	if !(unsafe gNetReady) || (src as U64) == 0u64 || len == 0u64 || len > MAX_FRAME_LEN {
@@ -383,12 +372,10 @@ pub fun VirtioNetSendFrame(ctx: *CVoid, src: *U8, len: U64) -> I32 {
 	}
 }
 
-@NoGc
 pub fun VirtioNetIsReady() -> Bool {
 	unsafe gNetReady
 }
 
-@NoGc
 pub fun VirtioNetGetOps(out: *abi.NetDeviceOps) -> Bool {
 	if (out as U64) == 0u64 || !(unsafe gNetReady) {
 		return false

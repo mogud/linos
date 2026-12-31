@@ -2,7 +2,6 @@
 
 pub const COM1_PORT: U16 = 0x3F8u16
 
-@NoGc
 pub fun IoOut8(port: U16, val: U8) {
 	let p = port as U64
 	let v = val as U64
@@ -15,7 +14,6 @@ pub fun IoOut8(port: U16, val: U8) {
 	}
 }
 
-@NoGc
 pub fun IoIn8(port: U16) -> U8 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -30,7 +28,6 @@ pub fun IoIn8(port: U16) -> U8 {
 	res as U8
 }
 
-@NoGc
 pub fun SerialInit() {
 	IoOut8(COM1_PORT + 1u16, 0x00u8) // Disable interrupts
 	IoOut8(COM1_PORT + 3u16, 0x80u8) // Enable DLAB
@@ -41,7 +38,6 @@ pub fun SerialInit() {
 	IoOut8(COM1_PORT + 4u16, 0x0Bu8) // IRQs enabled, RTS/DSR set
 }
 
-@NoGc
 pub fun SerialWriteByte(b: U8) {
 	var spin = 0
 	for spin < 100000 {
@@ -53,7 +49,6 @@ pub fun SerialWriteByte(b: U8) {
 	IoOut8(COM1_PORT, b)
 }
 
-@NoGc
 pub fun SerialWriteBytes(ptr: *U8, len: U64) {
 	if (ptr as U64) == 0u64 || len == 0u64 {
 		return
@@ -71,7 +66,6 @@ pub fun SerialWriteBytes(ptr: *U8, len: U64) {
 	}
 }
 
-@NoGc
 pub fun SerialWriteStr(s: String) {
 	let bs = s.Bytes()
 	let n = bs.Len()
@@ -86,14 +80,12 @@ pub fun SerialWriteStr(s: String) {
 	}
 }
 
-@NoGc
 pub fun SerialWriteLine(s: String) {
 	SerialWriteStr(s)
 	SerialWriteByte(13u8)
 	SerialWriteByte(10u8)
 }
 
-@NoGc
 pub fun SerialWriteHex64(val: U64) {
 	SerialWriteStr("0x")
 	let hex = b"0123456789ABCDEF"
@@ -105,7 +97,6 @@ pub fun SerialWriteHex64(val: U64) {
 	}
 }
 
-@NoGc
 pub fun SerialWriteU64(val: U64) {
 	if val == 0u64 {
 		SerialWriteByte(48u8)

@@ -60,7 +60,6 @@ struct VmmouseRegs {
 
 unsafe var gVmmouseEnabled: Bool = false
 
-@NoGc
 fun VmmouseCall(cmd: U64, arg: U64, out: *VmmouseRegs) {
 	unsafe {
 		(*out).eax = VMMOUSE_MAGIC
@@ -82,7 +81,6 @@ fun VmmouseCall(cmd: U64, arg: U64, out: *VmmouseRegs) {
 	}
 }
 
-@NoGc
 fun VmmouseEnableLocked() -> Bool {
 	var r = VmmouseRegs{ eax: 0u64; ebx: 0u64; ecx: 0u64; edx: 0u64 }
 	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_DISABLE, &r)
@@ -100,7 +98,6 @@ fun VmmouseEnableLocked() -> Bool {
 	true
 }
 
-@NoGc
 fun VmmouseInit() -> Bool {
 	var r = VmmouseRegs{ eax: 0u64; ebx: 0u64; ecx: 0u64; edx: 0u64 }
 	VmmouseCall(VMMOUSE_CMD_GETVERSION, 0u64, &r)
@@ -117,7 +114,6 @@ fun VmmouseInit() -> Bool {
 	true
 }
 
-@NoGc
 fun VmmousePollLocked() {
 	unsafe {
 		if !gVmmouseEnabled {
@@ -214,7 +210,6 @@ fun VmmousePollLocked() {
 	}
 }
 
-@NoGc
 fun IrqSaveDisable() -> U64 {
 	var flags: U64 = 0u64
 	unsafe {
@@ -228,7 +223,6 @@ fun IrqSaveDisable() -> U64 {
 	flags
 }
 
-@NoGc
 fun IrqRestore(flags: U64) {
 	if (flags & 0x200u64) != 0u64 {
 		unsafe {
@@ -239,7 +233,6 @@ fun IrqRestore(flags: U64) {
 	}
 }
 
-@NoGc
 fun Ps2WaitWrite() -> Bool {
 	var spin = 0
 	for spin < 100000 {
@@ -251,7 +244,6 @@ fun Ps2WaitWrite() -> Bool {
 	false
 }
 
-@NoGc
 fun Ps2WaitRead() -> Bool {
 	var spin = 0
 	for spin < 100000 {
@@ -263,7 +255,6 @@ fun Ps2WaitRead() -> Bool {
 	false
 }
 
-@NoGc
 fun Ps2Flush() {
 	var i = 0
 	for i < 64 {
@@ -275,7 +266,6 @@ fun Ps2Flush() {
 	}
 }
 
-@NoGc
 fun Ps2WriteCmd(cmd: U8) -> Bool {
 	if !Ps2WaitWrite() {
 		return false
@@ -284,7 +274,6 @@ fun Ps2WriteCmd(cmd: U8) -> Bool {
 	true
 }
 
-@NoGc
 fun Ps2WriteData(val: U8) -> Bool {
 	if !Ps2WaitWrite() {
 		return false
@@ -293,7 +282,6 @@ fun Ps2WriteData(val: U8) -> Bool {
 	true
 }
 
-@NoGc
 fun Ps2MouseSend(val: U8) -> Bool {
 	if !Ps2WriteCmd(0xD4u8) {
 		return false
@@ -308,7 +296,6 @@ fun Ps2MouseSend(val: U8) -> Bool {
 	false
 }
 
-@NoGc
 fun PushEventLocked(ev: abi.WinEvent) {
 	unsafe {
 		let nextTail = (gEvtTail + 1) % EVT_QUEUE_CAP
@@ -321,7 +308,6 @@ fun PushEventLocked(ev: abi.WinEvent) {
 	}
 }
 
-@NoGc
 fun TranslateSet1Ascii(make: U8, shift: Bool, caps: Bool) -> U8 {
 	let upper = shift != caps
 	match make {
@@ -381,7 +367,6 @@ fun TranslateSet1Ascii(make: U8, shift: Bool, caps: Bool) -> U8 {
 	}
 }
 
-@NoGc
 fun ProcessKeyByteLocked(sc: U8) {
 	unsafe {
 		if sc == 0xE0u8 {
@@ -448,7 +433,6 @@ fun ProcessKeyByteLocked(sc: U8) {
 	}
 }
 
-@NoGc
 fun ProcessMouseByteLocked(b: U8) {
 	unsafe {
 		if gMousePhase == 0i32 {
@@ -544,7 +528,6 @@ fun ProcessMouseByteLocked(b: U8) {
 	}
 }
 
-@NoGc
 pub fun InputSetBounds(width: I32, height: I32) {
 	if width <= 0i32 || height <= 0i32 {
 		return
@@ -569,7 +552,6 @@ pub fun InputSetBounds(width: I32, height: I32) {
 	IrqRestore(flags)
 }
 
-@NoGc
 pub fun InputInit() {
 	let flags = IrqSaveDisable()
 	unsafe {
@@ -615,12 +597,10 @@ pub fun InputInit() {
 	IrqRestore(flags)
 }
 
-@NoGc
 pub fun InputIsVmmouseActive() -> Bool {
 	unsafe gVmmouseEnabled
 }
 
-@NoGc
 pub fun InputOnKeyIrq() {
 	let flags = IrqSaveDisable()
 	var i = 0
@@ -645,7 +625,6 @@ pub fun InputOnKeyIrq() {
 	IrqRestore(flags)
 }
 
-@NoGc
 pub fun InputOnMouseIrq() {
 	let flags = IrqSaveDisable()
 	var i = 0
@@ -670,7 +649,6 @@ pub fun InputOnMouseIrq() {
 	IrqRestore(flags)
 }
 
-@NoGc
 pub fun InputPoll() {
 	let flags = IrqSaveDisable()
 	var i = 0
@@ -695,7 +673,6 @@ pub fun InputPoll() {
 	IrqRestore(flags)
 }
 
-@NoGc
 pub fun InputPopEvent(out: *abi.WinEvent) -> Bool {
 	if (out as U64) == 0u64 {
 		return false
@@ -713,17 +690,14 @@ pub fun InputPopEvent(out: *abi.WinEvent) -> Bool {
 	ok
 }
 
-@NoGc
 pub fun InputGetMouseX() -> I32 {
 	unsafe gMouseX
 }
 
-@NoGc
 pub fun InputGetMouseY() -> I32 {
 	unsafe gMouseY
 }
 
-@NoGc
 pub fun InputGetMouseButtons() -> U32 {
 	unsafe gMouseButtons
 }

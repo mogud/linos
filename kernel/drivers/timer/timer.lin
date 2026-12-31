@@ -28,7 +28,6 @@ unsafe var gLastMonoNs: I64 = 0i64
 unsafe var gPumpHookAddr: U64 = 0u64
 unsafe var gInitialized: Bool = false
 
-@NoGc
 fun ReadTsc() -> U64 {
 	var lo: U64 = 0u64
 	var hi: U64 = 0u64
@@ -42,7 +41,6 @@ fun ReadTsc() -> U64 {
 	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
 }
 
-@NoGc
 fun ReadRflags() -> U64 {
 	var flags: U64 = 0u64
 	unsafe {
@@ -55,7 +53,6 @@ fun ReadRflags() -> U64 {
 	flags
 }
 
-@NoGc
 fun CpuPause() {
 	unsafe {
 		asm {
@@ -64,7 +61,6 @@ fun CpuPause() {
 	}
 }
 
-@NoGc
 fun CpuHlt() {
 	unsafe {
 		asm {
@@ -73,7 +69,6 @@ fun CpuHlt() {
 	}
 }
 
-@NoGc
 fun CalibrateTscWithPitCh2() -> U64 {
 	// Disable speaker and gate ch2 low first.
 	let prev = boot.IoIn8(PIT_PORT_B)
@@ -116,7 +111,6 @@ fun CalibrateTscWithPitCh2() -> U64 {
 	freq
 }
 
-@NoGc
 fun TscDeltaToNs(delta: U64, freqHz: U64) -> U64 {
 	if freqHz == 0u64 {
 		return 0u64
@@ -136,7 +130,6 @@ fun TscDeltaToNs(delta: U64, freqHz: U64) -> U64 {
 	(secs * NS_PER_SEC) + subNs
 }
 
-@NoGc
 pub fun TimerInit() {
 	unsafe {
 		gTicks = 0u64
@@ -155,7 +148,6 @@ pub fun TimerInit() {
 	}
 }
 
-@NoGc
 pub fun TimerSetPumpHook(hook: ?CFunc[() -> Unit]) {
 	unsafe {
 		match hook {
@@ -165,14 +157,12 @@ pub fun TimerSetPumpHook(hook: ?CFunc[() -> Unit]) {
 	}
 }
 
-@NoGc
 pub fun TimerSetPumpHookAddr(addr: U64) {
 	unsafe {
 		gPumpHookAddr = addr
 	}
 }
 
-@NoGc
 pub fun TimerOnIrq() {
 	unsafe {
 		let ticks = gTicks + 1u64
@@ -189,22 +179,18 @@ pub fun TimerOnIrq() {
 	}
 }
 
-@NoGc
 pub fun TimerGetTicks() -> U64 {
 	unsafe gTicks
 }
 
-@NoGc
 pub fun TimerGetSeconds() -> U64 {
 	unsafe gTicks / 1000u64
 }
 
-@NoGc
 pub fun TimerGetTscFreqHz() -> U64 {
 	unsafe gTscFreqHz
 }
 
-@NoGc
 pub fun TimerClockNs(kind: I32) -> I64 {
 	unsafe {
 		var monoU64: U64 = 0u64
@@ -230,7 +216,6 @@ pub fun TimerClockNs(kind: I32) -> I64 {
 	}
 }
 
-@NoGc
 pub fun TimerSleepNs(ns: I64) {
 	if ns <= 0i64 {
 		return

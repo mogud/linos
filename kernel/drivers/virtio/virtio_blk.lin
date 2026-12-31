@@ -75,7 +75,6 @@ unsafe var gScratchPhys: U64 = 0u64
 unsafe var gAvailIdx: U16 = 0u16
 unsafe var gLastUsedIdx: U16 = 0u16
 
-@NoGc
 fun IoOut16(port: U16, val: U16) {
 	let p = port as U64
 	let v = val as U64
@@ -88,7 +87,6 @@ fun IoOut16(port: U16, val: U16) {
 	}
 }
 
-@NoGc
 fun IoIn16(port: U16) -> U16 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -103,7 +101,6 @@ fun IoIn16(port: U16) -> U16 {
 	res as U16
 }
 
-@NoGc
 fun IoOut32(port: U16, val: U32) {
 	let p = port as U64
 	let v = val as U64
@@ -116,7 +113,6 @@ fun IoOut32(port: U16, val: U32) {
 	}
 }
 
-@NoGc
 fun IoIn32(port: U16) -> U32 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -131,7 +127,6 @@ fun IoIn32(port: U16) -> U32 {
 	res as U32
 }
 
-@NoGc
 fun Mfence() {
 	unsafe {
 		asm {
@@ -140,7 +135,6 @@ fun Mfence() {
 	}
 }
 
-@NoGc
 fun CpuPause() {
 	unsafe {
 		asm {
@@ -149,12 +143,10 @@ fun CpuPause() {
 	}
 }
 
-@NoGc
 fun AlignUp4K(val: U64) -> U64 {
 	(val + 4095u64) & ~4095u64
 }
 
-@NoGc
 fun CopyBytes(dst: *U8, src: *U8, len: U64) {
 	if len == 0u64 {
 		return
@@ -173,7 +165,6 @@ fun CopyBytes(dst: *U8, src: *U8, len: U64) {
 	}
 }
 
-@NoGc
 pub fun VirtioBlkInit(vqPhys: U64, scratchPhys: U64) -> Bool {
 	unsafe {
 		gReady = false
@@ -256,7 +247,6 @@ pub fun VirtioBlkInit(vqPhys: U64, scratchPhys: U64) -> Bool {
 	true
 }
 
-@NoGc
 fun SubmitChunk(lba: U64, chunkSectors: U32, isRead: Bool) -> I32 {
 	unsafe {
 		let dataBytes = (chunkSectors as U64) * SECTOR_BYTES
@@ -332,7 +322,6 @@ fun SubmitChunk(lba: U64, chunkSectors: U32, isRead: Bool) -> I32 {
 	}
 }
 
-@NoGc
 pub fun VirtioBlkReadSectors(ctx: *CVoid, lba: U64, count: U32, dst: *U8) -> I32 {
 	_ = ctx
 	if !(unsafe gReady) || (dst as U64) == 0u64 {
@@ -366,7 +355,6 @@ pub fun VirtioBlkReadSectors(ctx: *CVoid, lba: U64, count: U32, dst: *U8) -> I32
 	0i32
 }
 
-@NoGc
 pub fun VirtioBlkWriteSectors(ctx: *CVoid, lba: U64, count: U32, src: *U8) -> I32 {
 	_ = ctx
 	if !(unsafe gReady) || (src as U64) == 0u64 {
@@ -400,17 +388,14 @@ pub fun VirtioBlkWriteSectors(ctx: *CVoid, lba: U64, count: U32, src: *U8) -> I3
 	0i32
 }
 
-@NoGc
 pub fun VirtioBlkIsReady() -> Bool {
 	unsafe gReady
 }
 
-@NoGc
 pub fun VirtioBlkCapacitySectors() -> U64 {
 	unsafe gCapacitySectors
 }
 
-@NoGc
 pub fun VirtioBlkGetOps(out: *abi.DiskBlockOps) -> Bool {
 	if (out as U64) == 0u64 || !(unsafe gReady) {
 		return false

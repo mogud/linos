@@ -292,7 +292,6 @@ const FONT_DATA: Array[U8, 1520] = [
 	0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
 ]
 
-@NoGc
 pub fun FontGlyphRow(ch: U8, row: I32) -> U8 {
 	if row < 0i32 || row >= FONT_H {
 		return 0u8

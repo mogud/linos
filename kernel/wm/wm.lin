@@ -120,12 +120,10 @@ unsafe var gInRender: Bool = false
 
 // --- Small Utilities ---
 
-@NoGc
 fun AlignUp4K(val: U64) -> U64 {
 	(val + 4095u64) & ~4095u64
 }
 
-@NoGc
 fun CopyBytes(dst: *U8, src: *U8, len: U64) {
 	if (dst as U64) == 0u64 || (src as U64) == 0u64 || len == 0u64 {
 		return
@@ -139,7 +137,6 @@ fun CopyBytes(dst: *U8, src: *U8, len: U64) {
 	}
 }
 
-@NoGc
 fun CopyPixels32(dst: U64, src: U64, count: I32) {
 	if count <= 0i32 || dst == 0u64 || src == 0u64 {
 		return
@@ -159,7 +156,6 @@ fun CopyPixels32(dst: U64, src: U64, count: I32) {
 	}
 }
 
-@NoGc
 fun ClampWinPos(x: I32, y: I32, w: I32, h: I32, outX: *I32, outY: *I32) {
 	let sw = unsafe gScreenW
 	let sh = unsafe gScreenH
@@ -189,7 +185,6 @@ fun ClampWinPos(x: I32, y: I32, w: I32, h: I32, outX: *I32, outY: *I32) {
 
 // --- Window Slot / Pool Helpers ---
 
-@NoGc
 fun FindWinSlotById(winId: I64) -> I64 {
 	if winId <= 0 {
 		return -1
@@ -206,7 +201,6 @@ fun FindWinSlotById(winId: I64) -> I64 {
 	-1
 }
 
-@NoGc
 fun PoolRangeOverlaps(start: U64, end: U64) -> Bool {
 	var i: I64 = 0
 	unsafe {
@@ -224,7 +218,6 @@ fun PoolRangeOverlaps(start: U64, end: U64) -> Bool {
 	false
 }
 
-@NoGc
 fun PoolAlloc(bytes: U64, outOff: *U64) -> Bool {
 	let need = AlignUp4K(bytes)
 	unsafe {
@@ -252,7 +245,6 @@ fun PoolAlloc(bytes: U64, outOff: *U64) -> Bool {
 	false
 }
 
-@NoGc
 fun PushWinEvent(slot: I64, ev: abi.WinEvent) {
 	if slot < 0 || slot >= MAX_WINDOWS {
 		return
@@ -272,7 +264,6 @@ fun PushWinEvent(slot: I64, ev: abi.WinEvent) {
 
 // --- Z-Order Helpers ---
 
-@NoGc
 fun RaiseZ(zId: I32) {
 	unsafe {
 		var idx: I32 = -1i32
@@ -302,7 +293,6 @@ fun RaiseZ(zId: I32) {
 	}
 }
 
-@NoGc
 fun RemoveZ(zId: I32) {
 	unsafe {
 		var idx: I32 = -1i32
@@ -333,7 +323,6 @@ fun RemoveZ(zId: I32) {
 	}
 }
 
-@NoGc
 fun GetWinRect(zId: I32, outX: *I32, outY: *I32, outW: *I32, outH: *I32) -> Bool {
 	unsafe {
 		if zId == 0i32 {
@@ -355,7 +344,6 @@ fun GetWinRect(zId: I32, outX: *I32, outY: *I32, outW: *I32, outH: *I32) -> Bool
 	false
 }
 
-@NoGc
 fun HitCloseButton(zId: I32, mx: I32, my: I32) -> Bool {
 	var wx: I32 = 0i32
 	var wy: I32 = 0i32
@@ -369,7 +357,6 @@ fun HitCloseButton(zId: I32, mx: I32, my: I32) -> Bool {
 	mx >= bx && mx < bx + CLOSE_BTN_W && my >= by && my < by + CLOSE_BTN_H
 }
 
-@NoGc
 fun HitTitleBar(zId: I32, mx: I32, my: I32) -> Bool {
 	var wx: I32 = 0i32
 	var wy: I32 = 0i32
@@ -381,7 +368,6 @@ fun HitTitleBar(zId: I32, mx: I32, my: I32) -> Bool {
 	mx >= wx - 1i32 && mx < wx + ww + 1i32 && my >= wy - TITLE_H - 1i32 && my < wy
 }
 
-@NoGc
 fun HitWindowAny(zId: I32, mx: I32, my: I32) -> Bool {
 	var wx: I32 = 0i32
 	var wy: I32 = 0i32
@@ -393,7 +379,6 @@ fun HitWindowAny(zId: I32, mx: I32, my: I32) -> Bool {
 	mx >= wx - 1i32 && mx < wx + ww + 1i32 && my >= wy - TITLE_H - 1i32 && my < wy + wh + 1i32
 }
 
-@NoGc
 fun HitTopWindow(mx: I32, my: I32) -> I32 {
 	unsafe {
 		var i = gZCount - 1i32
@@ -410,7 +395,6 @@ fun HitTopWindow(mx: I32, my: I32) -> I32 {
 
 // --- Terminal Buffer Helpers ---
 
-@NoGc
 fun TermNewLine(tag: U8) {
 	unsafe {
 		gTermWriteIdx = (gTermWriteIdx + 1i32) % TERM_MAX_LINES
@@ -422,7 +406,6 @@ fun TermNewLine(tag: U8) {
 	}
 }
 
-@NoGc
 fun TermMaxCols() -> I32 {
 	let cols = (unsafe gTermW - 16i32) / gfx.FONT_W
 	if cols < 16i32 {
@@ -434,7 +417,6 @@ fun TermMaxCols() -> I32 {
 	cols
 }
 
-@NoGc
 fun TermPutByte(b: U8, tag: U8) {
 	unsafe {
 		let maxCols = TermMaxCols()
@@ -480,7 +462,6 @@ fun TermPutByte(b: U8, tag: U8) {
 	}
 }
 
-@NoGc
 pub fun WmConsoleWrite(stream: I32, data: *U8, len: U64) -> I64 {
 	if (data as U64) == 0u64 || len == 0u64 {
 		return 0
@@ -508,7 +489,6 @@ pub fun WmConsoleWrite(stream: I32, data: *U8, len: U64) -> I64 {
 	len as I64
 }
 
-@NoGc
 pub fun WmConsoleWriteStr(s: String) {
 	let bs = s.Bytes()
 	let n = bs.Len()
@@ -528,7 +508,6 @@ pub fun WmConsoleWriteStr(s: String) {
 	}
 }
 
-@NoGc
 pub fun WmClearTerminal() {
 	unsafe {
 		mem.Zero(&gTermBuf[0] as *U8, SizeOf[Array[U8, 8192]]())
@@ -541,7 +520,6 @@ pub fun WmClearTerminal() {
 	}
 }
 
-@NoGc
 pub fun WmPollTerminalCommand(outBuf: *U8, cap: U64) -> U64 {
 	if (outBuf as U64) == 0u64 || cap == 0u64 {
 		return 0u64
@@ -561,7 +539,6 @@ pub fun WmPollTerminalCommand(outBuf: *U8, cap: U64) -> U64 {
 	}
 }
 
-@NoGc
 fun TermHandleKey(ev: abi.WinEvent) {
 	if ev.kind != abi.WIN_EVT_KEY_DOWN {
 		return
@@ -613,7 +590,6 @@ fun TermHandleKey(ev: abi.WinEvent) {
 
 // --- Rendering ---
 
-@NoGc
 fun DrawDesktopBackground() {
 	let sw = unsafe gScreenW
 	let sh = unsafe gScreenH
@@ -630,7 +606,6 @@ fun DrawDesktopBackground() {
 	}
 }
 
-@NoGc
 fun FormatUptime(secs: U64, out: *U8) {
 	let s = secs % 60u64
 	let m = (secs / 60u64) % 60u64
@@ -647,7 +622,6 @@ fun FormatUptime(secs: U64, out: *U8) {
 	}
 }
 
-@NoGc
 fun ComputePillSpan(zId: I32, startX: I32) -> I32 {
 	var chars: I32 = 8i32 // "Terminal"
 	if zId > 0i32 {
@@ -661,7 +635,6 @@ fun ComputePillSpan(zId: I32, startX: I32) -> I32 {
 	chars * gfx.FONT_W + 18i32
 }
 
-@NoGc
 fun DrawTopBar() {
 	let sw = unsafe gScreenW
 	gfx.GfxFillRect(0i32, 0i32, sw, TOP_BAR_H, COL_TOPBAR_BG)
@@ -706,7 +679,6 @@ fun DrawTopBar() {
 	gfx.GfxDrawTextPtr(sw - 74i32, 6i32, &upBuf[0], 8u64, COL_TEXT_DIM, COL_TOPBAR_BG, false)
 }
 
-@NoGc
 fun HitTopBarPill(mx: I32, my: I32) -> I32 {
 	if my < 0i32 || my >= TOP_BAR_H {
 		return -1i32
@@ -731,7 +703,6 @@ fun HitTopBarPill(mx: I32, my: I32) -> I32 {
 	-1i32
 }
 
-@NoGc
 fun DrawWindowChrome(zId: I32, x: I32, y: I32, w: I32, h: I32, titlePtr: *U8, titleLen: U64, isFocused: Bool) {
 	let frameX = x - 1i32
 	let frameY = y - TITLE_H - 1i32
@@ -770,7 +741,6 @@ fun DrawWindowChrome(zId: I32, x: I32, y: I32, w: I32, h: I32, titlePtr: *U8, ti
 	gfx.GfxDrawChar(bx + 6i32, by + 1i32, 120u8, COL_TEXT_BRIGHT, btnBg, false) // 'x'
 }
 
-@NoGc
 fun DrawTerminalWindow(isFocused: Bool) {
 	unsafe {
 		let tx = gTermX
@@ -855,7 +825,6 @@ fun DrawTerminalWindow(isFocused: Bool) {
 	}
 }
 
-@NoGc
 fun DrawAppWindow(slot: I64, isFocused: Bool) {
 	unsafe {
 		if slot < 0 || slot >= MAX_WINDOWS || !gWindows[slot].active {
@@ -887,7 +856,6 @@ fun DrawAppWindow(slot: I64, isFocused: Bool) {
 	}
 }
 
-@NoGc
 pub fun WmRenderFrame() {
 	unsafe {
 		if !gWmReady || gInRender {
@@ -929,7 +897,6 @@ pub fun WmRenderFrame() {
 
 // --- Input Event Routing ---
 
-@NoGc
 fun RouteEvent(ev: abi.WinEvent) {
 	unsafe {
 		if ev.kind == abi.WIN_EVT_KEY_DOWN || ev.kind == abi.WIN_EVT_KEY_UP {
@@ -1091,7 +1058,6 @@ fun RouteEvent(ev: abi.WinEvent) {
 	}
 }
 
-@NoGc
 pub fun WmTick() {
 	if !(unsafe gWmReady) {
 		return
@@ -1118,14 +1084,12 @@ pub fun WmTick() {
 	}
 }
 
-@NoGc
 pub fun WmPump() {
 	WmTick()
 }
 
 // --- Initialization ---
 
-@NoGc
 pub fun WmInit(bootInfo: *abi.BootInfo, backBufPhys: U64, winPoolPhys: U64, winPoolBytes: U64) -> Bool {
 	if !gfx.GfxInit(bootInfo, backBufPhys) {
 		return false
@@ -1194,7 +1158,6 @@ pub fun WmInit(bootInfo: *abi.BootInfo, backBufPhys: U64, winPoolPhys: U64, winP
 
 // --- OS Window ABI Backend (syscalls 64..69) ---
 
-@NoGc
 pub fun WmWinCreate(title: *U8, titleLen: U64, width: I32, height: I32) -> I64 {
 	if !(unsafe gWmReady) {
 		return abi.LIN_PAL_ERR_OTHER
@@ -1264,7 +1227,6 @@ pub fun WmWinCreate(title: *U8, titleLen: U64, width: I32, height: I32) -> I64 {
 	}
 }
 
-@NoGc
 pub fun WmWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stridePixels: I32) -> I32 {
 	if (pixels as U64) == 0u64 || width <= 0i32 || height <= 0i32 || stridePixels < width {
 		return abi.LIN_PAL_ERR_INVALID as I32
@@ -1294,7 +1256,6 @@ pub fun WmWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stri
 	0i32
 }
 
-@NoGc
 pub fun WmWinPollEvent(winId: I64, outEvent: *abi.WinEvent) -> I32 {
 	if (outEvent as U64) == 0u64 {
 		return abi.LIN_PAL_ERR_INVALID as I32
@@ -1314,7 +1275,6 @@ pub fun WmWinPollEvent(winId: I64, outEvent: *abi.WinEvent) -> I32 {
 	}
 }
 
-@NoGc
 pub fun WmWinSetTitle(winId: I64, title: *U8, titleLen: U64) -> I32 {
 	let slot = FindWinSlotById(winId)
 	if slot < 0 {
@@ -1333,7 +1293,6 @@ pub fun WmWinSetTitle(winId: I64, title: *U8, titleLen: U64) -> I32 {
 	0i32
 }
 
-@NoGc
 pub fun WmWinDestroy(winId: I64) -> I32 {
 	let slot = FindWinSlotById(winId)
 	if slot < 0 {
@@ -1358,7 +1317,6 @@ pub fun WmWinDestroy(winId: I64) -> I32 {
 	0i32
 }
 
-@NoGc
 pub fun WmWinGetScreenInfo(outInfo: *abi.ScreenInfo) -> I32 {
 	if (outInfo as U64) == 0u64 || !(unsafe gWmReady) {
 		return abi.LIN_PAL_ERR_INVALID as I32

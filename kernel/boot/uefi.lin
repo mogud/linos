@@ -20,27 +20,22 @@ const EFI_ACPI_RECLAIM_MEMORY: U32 = 9u32
 const EFI_MEMORY_MAPPED_IO: U32 = 11u32
 const EFI_MEMORY_MAPPED_IO_PORT_SPACE: U32 = 12u32
 
-@NoGc
 fun ReadU64(addr: U64) -> U64 {
 	unsafe mem.VolatileRead(addr as *U64)
 }
 
-@NoGc
 fun ReadU32(addr: U64) -> U32 {
 	unsafe mem.VolatileRead(addr as *U32)
 }
 
-@NoGc
 fun ReadU16(addr: U64) -> U16 {
 	unsafe mem.VolatileRead(addr as *U16)
 }
 
-@NoGc
 fun ReadU8(addr: U64) -> U8 {
 	unsafe mem.VolatileRead(addr as *U8)
 }
 
-@NoGc
 fun WriteGuid(dst: *U8, d1: U32, d2: U16, d3: U16, d4_0: U8, d4_1: U8, d4_2: U8, d4_3: U8, d4_4: U8, d4_5: U8, d4_6: U8, d4_7: U8) {
 	unsafe {
 		*(dst as *U32) = d1
@@ -57,7 +52,6 @@ fun WriteGuid(dst: *U8, d1: U32, d2: U16, d3: U16, d4_0: U8, d4_1: U8, d4_2: U8,
 	}
 }
 
-@NoGc
 fun GuidEqual(a: *U8, b: *U8) -> Bool {
 	unsafe {
 		let a0 = *(a as *U64)
@@ -68,7 +62,6 @@ fun GuidEqual(a: *U8, b: *U8) -> Bool {
 	}
 }
 
-@NoGc
 fun AllocEfiPages(bsAddr: U64, pages: USize) -> U64 {
 	let allocFn = ReadU64(bsAddr + 40u64) as CFunc[(U32, U32, USize, *U64) -> USize]
 	var addr: U64 = 0u64
@@ -79,7 +72,6 @@ fun AllocEfiPages(bsAddr: U64, pages: USize) -> U64 {
 	addr
 }
 
-@NoGc
 fun FreeEfiPages(bsAddr: U64, addr: U64, pages: USize) {
 	if addr == 0u64 || pages == 0usize {
 		return
@@ -88,7 +80,6 @@ fun FreeEfiPages(bsAddr: U64, addr: U64, pages: USize) {
 	_ = unsafe freeFn(addr, pages)
 }
 
-@NoGc
 fun LocateGop(bsAddr: U64, info: *abi.BootInfo) -> Bool {
 	var guid: Array[U8, 16] = Array.Zero()
 	// 9042a9de-23dc-4a38-96fb-7aded080516a
@@ -131,7 +122,6 @@ fun LocateGop(bsAddr: U64, info: *abi.BootInfo) -> Bool {
 	fbBase != 0u64 && width > 0u32 && height > 0u32
 }
 
-@NoGc
 fun FindRsdp(stAddr: U64) -> U64 {
 	let count = ReadU64(stAddr + 104u64)
 	let tablePtr = ReadU64(stAddr + 112u64)
@@ -171,7 +161,6 @@ fun FindRsdp(stAddr: U64) -> U64 {
 	acpi1Rsdp
 }
 
-@NoGc
 fun CopyAsciiToBlobName(dst: *U8, s: String) {
 	let bs = s.Bytes()
 	var i = 0
@@ -186,7 +175,6 @@ fun CopyAsciiToBlobName(dst: *U8, s: String) {
 	}
 }
 
-@NoGc
 fun TryLoadEspFile(bsAddr: U64, rootDir: U64, pathUtf16: *U16, shortName: String, info: *abi.BootInfo) -> Bool {
 	let openFn = ReadU64(rootDir + 8u64) as CFunc[(*CVoid, **CVoid, *U16, U64, U64) -> USize]
 	var filePtr: *CVoid = 0 as I64 as *CVoid
@@ -248,7 +236,6 @@ fun TryLoadEspFile(bsAddr: U64, rootDir: U64, pathUtf16: *U16, shortName: String
 	true
 }
 
-@NoGc
 fun PreloadEspApps(imageHandle: *CVoid, bsAddr: U64, info: *abi.BootInfo) {
 	let handleProtoFn = ReadU64(bsAddr + 152u64) as CFunc[(*CVoid, *U8, **CVoid) -> USize]
 
@@ -310,7 +297,6 @@ fun PreloadEspApps(imageHandle: *CVoid, bsAddr: U64, info: *abi.BootInfo) {
 	_ = unsafe closeRoot(rootPtr)
 }
 
-@NoGc
 fun RecordMemRegions(mapBuf: U64, mapSize: USize, descSize: USize, info: *abi.BootInfo) {
 	unsafe {
 		(*info).memRegionCount = 0u32
@@ -359,7 +345,6 @@ fun RecordMemRegions(mapBuf: U64, mapSize: USize, descSize: USize, info: *abi.Bo
 	}
 }
 
-@NoGc
 pub fun UefiBootCollectAndExit(imageHandle: *CVoid, systemTable: *CVoid, info: *abi.BootInfo) -> Bool {
 	let stAddr = systemTable as U64
 	if stAddr == 0u64 {

@@ -47,7 +47,6 @@ const VIRTIO_SCRATCH_PAGES: U64 = 2u64 // 8 KiB req header + status + 4 KiB boun
 const VIRTIO_NET_VQ_PAGES: U64 = 4u64 // 16 KiB per RX/TX virtqueue
 const VIRTIO_NET_POOL_PAGES: U64 = 32u64 // 128 KiB RX/TX frame buffers
 
-@NoGc
 @PanicHandler
 fun KernelPanic(msg: String) {
 	boot.SerialWriteStr("LINOS_PANIC: ")
@@ -66,7 +65,6 @@ fun KernelPanic(msg: String) {
 	}
 }
 
-@NoGc
 @Export("lin_list_check_bounds")
 pub fun LinListCheckBounds(idx: I64, len: I64) {
 	if idx < 0 || idx >= len {
@@ -74,7 +72,6 @@ pub fun LinListCheckBounds(idx: I64, len: I64) {
 	}
 }
 
-@NoGc
 fun HaltForever() {
 	for true {
 		unsafe {
@@ -85,13 +82,11 @@ fun HaltForever() {
 	}
 }
 
-@NoGc
 fun LogLine(s: String) {
 	wm.WmConsoleWriteStr(s)
 	wm.WmConsoleWriteStr("\n")
 }
 
-@NoGc
 fun LogU64(val: U64) {
 	if val == 0u64 {
 		wm.WmConsoleWriteStr("0")
@@ -116,7 +111,6 @@ fun LogU64(val: U64) {
 	}
 }
 
-@NoGc
 fun LogHex64(val: U64) {
 	let hex = b"0123456789ABCDEF"
 	var out: Array[U8, 18] = Array.Zero()
@@ -134,7 +128,6 @@ fun LogHex64(val: U64) {
 	}
 }
 
-@NoGc
 fun LogI64(val: I64) {
 	if val < 0 {
 		wm.WmConsoleWriteStr("-")
@@ -144,7 +137,6 @@ fun LogI64(val: I64) {
 	}
 }
 
-@NoGc
 fun FindBootApp(name: String) -> ?*abi.BootAppBlob {
 	let bs = name.Bytes()
 	let nLen = bs.Len()
@@ -172,7 +164,6 @@ fun FindBootApp(name: String) -> ?*abi.BootAppBlob {
 	.None
 }
 
-@NoGc
 fun ResolvePalSym(name: *U8, nameLen: U64, ctx: *CVoid) -> U64 {
 	_ = ctx
 	unsafe {
@@ -183,7 +174,6 @@ fun ResolvePalSym(name: *U8, nameLen: U64, ctx: *CVoid) -> U64 {
 	}
 }
 
-@NoGc
 fun BytesEqLit(ptr: *U8, len: U64, lit: String) -> Bool {
 	let bs = lit.Bytes()
 	if (bs.Len() as U64) != len {
@@ -201,7 +191,6 @@ fun BytesEqLit(ptr: *U8, len: U64, lit: String) -> Bool {
 	true
 }
 
-@NoGc
 fun SkipSpaces(ptr: *U8, len: U64, start: U64) -> U64 {
 	var i = start
 	unsafe {
@@ -212,7 +201,6 @@ fun SkipSpaces(ptr: *U8, len: U64, start: U64) -> U64 {
 	i
 }
 
-@NoGc
 fun NextTokenEnd(ptr: *U8, len: U64, start: U64) -> U64 {
 	var i = start
 	unsafe {
@@ -223,7 +211,6 @@ fun NextTokenEnd(ptr: *U8, len: U64, start: U64) -> U64 {
 	i
 }
 
-@NoGc
 fun ShellNormalizePath(inPtr: *U8, inLen: U64, outPtr: *U8, outCap: U64) -> U64 {
 	if outCap < 2u64 {
 		return 0u64
@@ -312,7 +299,6 @@ fun ShellNormalizePath(inPtr: *U8, inLen: U64, outPtr: *U8, outCap: U64) -> U64 
 	}
 }
 
-@NoGc
 fun LoadSharedPal() -> Bool {
 	match FindBootApp("PAL.A") {
 		.None => {
@@ -365,7 +351,6 @@ fun LoadSharedPal() -> Bool {
 	}
 }
 
-@NoGc
 fun LoadAppFromDisk(
 	path: *U8,
 	pathLen: U64,
@@ -455,7 +440,6 @@ fun LoadAppFromDisk(
 	}
 }
 
-@NoGc
 fun SetProcEnvLit(p: *proc.Process, entry: String) {
 	let bs = entry.Bytes()
 	let n = bs.Len()
@@ -475,7 +459,6 @@ fun SetProcEnvLit(p: *proc.Process, entry: String) {
 	}
 }
 
-@NoGc
 fun RunLoadedAppWithEnv(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, initRip: U64, entryRip: U64, shutdownRip: U64, argvPtr: *U8, argvLen: U64, envLit: String) -> abi.ProcRunResult {
 	var failRes = abi.ProcRunResult{
 		status: abi.PROC_EXIT_ABORT
@@ -535,12 +518,10 @@ fun RunLoadedAppWithEnv(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U6
 	}
 }
 
-@NoGc
 fun RunLoadedApp(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, initRip: U64, entryRip: U64, shutdownRip: U64, argvPtr: *U8, argvLen: U64) -> abi.ProcRunResult {
 	RunLoadedAppWithEnv(labelPtr, labelLen, appPhys, appPages, initRip, entryRip, shutdownRip, argvPtr, argvLen, "")
 }
 
-@NoGc
 fun RunAppFromDiskOrEsp(diskPath: String, espFallback: String, argvPtr: *U8, argvLen: U64) -> abi.ProcRunResult {
 	let dbs = diskPath.Bytes()
 	unsafe {
@@ -610,7 +591,6 @@ fun RunAppFromDiskOrEsp(diskPath: String, espFallback: String, argvPtr: *U8, arg
 	}
 }
 
-@NoGc
 fun ReportFault(name: String, res: abi.ProcRunResult) {
 	wm.WmConsoleWriteStr("[fault] app=")
 	wm.WmConsoleWriteStr(name)
@@ -625,7 +605,6 @@ fun ReportFault(name: String, res: abi.ProcRunResult) {
 	wm.WmConsoleWriteStr("\n")
 }
 
-@NoGc
 fun PrintMemInfo() {
 	let freeMiB = (mm.PmmFreePagesCount() * abi.PAGE_SIZE) / (1024u64 * 1024u64)
 	let totalMiB = (mm.PmmTotalPagesCount() * abi.PAGE_SIZE) / (1024u64 * 1024u64)
@@ -636,7 +615,6 @@ fun PrintMemInfo() {
 	wm.WmConsoleWriteStr(" MiB total\n")
 }
 
-@NoGc
 fun CmdLs(argPtr: *U8, argLen: U64) {
 	unsafe {
 		if !gDiskReady {
@@ -704,7 +682,6 @@ fun CmdLs(argPtr: *U8, argLen: U64) {
 	}
 }
 
-@NoGc
 fun CmdCat(argPtr: *U8, argLen: U64) {
 	unsafe {
 		if !gDiskReady || argLen == 0u64 {
@@ -737,7 +714,6 @@ fun CmdCat(argPtr: *U8, argLen: U64) {
 	}
 }
 
-@NoGc
 fun CmdCd(argPtr: *U8, argLen: U64) {
 	unsafe {
 		if !gDiskReady {
@@ -767,7 +743,6 @@ fun CmdCd(argPtr: *U8, argLen: U64) {
 	}
 }
 
-@NoGc
 fun CmdWrite(restPtr: *U8, restLen: U64) {
 	unsafe {
 		if !gDiskReady {
@@ -799,7 +774,6 @@ fun CmdWrite(restPtr: *U8, restLen: U64) {
 	}
 }
 
-@NoGc
 fun CmdRun(restPtr: *U8, restLen: U64) {
 	unsafe {
 		let a0Start = SkipSpaces(restPtr, restLen, 0u64)
@@ -884,7 +858,6 @@ fun CmdRun(restPtr: *U8, restLen: U64) {
 	}
 }
 
-@NoGc
 fun RunNamedAppWithArgs(appPath: String, argv0: String, restPtr: *U8, restLen: U64) {
 	unsafe {
 		let a0 = argv0.Bytes()
@@ -953,7 +926,6 @@ fun RunNamedAppWithArgs(appPath: String, argv0: String, restPtr: *U8, restLen: U
 	}
 }
 
-@NoGc
 fun PrintIpInfo() {
 	if unsafe !gNetReady {
 		LogLine("net: not mounted")
@@ -985,7 +957,6 @@ fun PrintIpInfo() {
 	wm.WmConsoleWriteStr("\n")
 }
 
-@NoGc
 fun HandleCommand(ptr: *U8, len: U64) {
 	let cStart = SkipSpaces(ptr, len, 0u64)
 	if cStart >= len {
@@ -1161,7 +1132,6 @@ fun HandleCommand(ptr: *U8, len: U64) {
 	}
 }
 
-@NoGc
 fun PrintBootSummary(info: *abi.BootInfo) {
 	unsafe {
 		boot.SerialWriteStr("GOP: ")
@@ -1195,7 +1165,6 @@ fun PrintBootSummary(info: *abi.BootInfo) {
 	}
 }
 
-@NoGc
 @Export("efi_main")
 pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 	boot.SerialInit()

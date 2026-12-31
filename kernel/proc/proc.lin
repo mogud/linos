@@ -151,18 +151,15 @@ unsafe var gSharedPalSize: U64 = 0u64
 unsafe var gNextPid: U64 = 2u64
 unsafe var gNextTid: U64 = 1u64
 
-@NoGc
 fun AlignUpPage(val: U64) -> U64 {
 	let mask = abi.PAGE_SIZE - 1u64
 	(val + mask) & (0u64 - abi.PAGE_SIZE)
 }
 
-@NoGc
 fun AlignDownPage(val: U64) -> U64 {
 	val & (0u64 - abi.PAGE_SIZE)
 }
 
-@NoGc
 fun CopyRawBytes(dst: *U8, src: *U8, len: U64) {
 	var i: U64 = 0u64
 	unsafe {
@@ -173,7 +170,6 @@ fun CopyRawBytes(dst: *U8, src: *U8, len: U64) {
 	}
 }
 
-@NoGc
 fun BytesEqual(a: *U8, b: *U8, len: U64) -> Bool {
 	var i: U64 = 0u64
 	unsafe {
@@ -187,7 +183,6 @@ fun BytesEqual(a: *U8, b: *U8, len: U64) -> Bool {
 	true
 }
 
-@NoGc
 fun FxPtr(t: *Thread) -> *U8 {
 	unsafe {
 		let raw = &((*t).fxsaveBuf[0]) as U64
@@ -195,7 +190,6 @@ fun FxPtr(t: *Thread) -> *U8 {
 	}
 }
 
-@NoGc
 fun InitDefaultFxState(t: *Thread) {
 	unsafe {
 		mem.Zero(&((*t).fxsaveBuf[0]) as *U8, 528)
@@ -205,7 +199,6 @@ fun InitDefaultFxState(t: *Thread) {
 	}
 }
 
-@NoGc
 fun NowNs() -> I64 {
 	unsafe {
 		let hooks = arch.ArchGetHooks()
@@ -218,7 +211,6 @@ fun NowNs() -> I64 {
 
 // Resolves `raw[0..rawLen)` against `cwd[0..cwdLen)` and folds `.` / `..`.
 // Always produces an absolute path starting with `/` and without trailing `/` (except root `/`).
-@NoGc
 fun NormalizePath(cwd: *U8, cwdLen: U64, raw: *U8, rawLen: U64, out: *U8, outCap: U64) -> I64 {
 	if outCap < 2u64 {
 		return abi.LIN_PAL_ERR_INVALID
@@ -305,7 +297,6 @@ fun NormalizePath(cwd: *U8, cwdLen: U64, raw: *U8, rawLen: U64, out: *U8, outCap
 	outLen as I64
 }
 
-@NoGc
 fun NormalizeForCurrent(rawPtr: U64, rawLen: U64, out: *U8, outCap: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -319,7 +310,6 @@ fun NormalizeForCurrent(rawPtr: U64, rawLen: U64, out: *U8, outCap: U64) -> I64 
 
 // --- Virtual Anonymous Pipe Pool (handles 10000..10031) ---
 
-@NoGc
 fun PipeAlloc(outRead: *I64, outWrite: *I64) -> Bool {
 	unsafe {
 		var s = 0
@@ -350,7 +340,6 @@ fun PipeAlloc(outRead: *I64, outWrite: *I64) -> Bool {
 	false
 }
 
-@NoGc
 fun PipeWrite(handle: I64, src: *U8, len: U64) -> I64 {
 	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
 		return abi.LIN_PAL_ERR_INVALID
@@ -389,7 +378,6 @@ fun PipeWrite(handle: I64, src: *U8, len: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun PipeRead(handle: I64, dst: *U8, cap: U64) -> I64 {
 	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
 		return abi.LIN_PAL_ERR_INVALID
@@ -425,7 +413,6 @@ fun PipeRead(handle: I64, dst: *U8, cap: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun PipeClose(handle: I64) -> I32 {
 	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
 		return abi.LIN_PAL_ERR_INVALID as I32
@@ -464,7 +451,6 @@ fun PipeClose(handle: I64) -> I32 {
 
 // --- Ring 3 Entry / Exit / Cooperative Kernel Switch Trampolines ---
 
-@NoGc
 @Naked
 fun EnterUserTrampoline(ctx: *ProcContext) {
 	// Win64 ABI: rcx = ctx
@@ -509,7 +495,6 @@ fun EnterUserTrampoline(ctx: *ProcContext) {
 	}
 }
 
-@NoGc
 @Naked
 fun EnterWorkerUserTrampoline(stubRip: U64, userRsp: U64, entry: U64, arg: U64) {
 	// Win64 ABI: rcx = stubRip, rdx = userRsp, r8 = entry, r9 = arg
@@ -543,7 +528,6 @@ fun EnterWorkerUserTrampoline(stubRip: U64, userRsp: U64, entry: U64, arg: U64) 
 	}
 }
 
-@NoGc
 @Naked
 fun ReturnToKernelTrampoline(ctx: *ProcContext) {
 	// Win64 ABI: rcx = ctx
@@ -563,7 +547,6 @@ fun ReturnToKernelTrampoline(ctx: *ProcContext) {
 	}
 }
 
-@NoGc
 @Naked
 fun SwitchKernelContext(oldRspPtr: *U64, newRsp: U64) {
 	// Win64 ABI: rcx = oldRspPtr, rdx = newRsp
@@ -590,7 +573,6 @@ fun SwitchKernelContext(oldRspPtr: *U64, newRsp: U64) {
 
 // --- Cooperative Thread Scheduler (Single-CPU, Process-Scoped) ---
 
-@NoGc
 fun FreeWorkerThread(t: *Thread) {
 	unsafe {
 		if (t as U64) == 0u64 || (*t).isMain || (*t).state == THREAD_FREE {
@@ -614,7 +596,6 @@ fun FreeWorkerThread(t: *Thread) {
 	}
 }
 
-@NoGc
 fun ReapProcessWorkers(proc: *Process) {
 	unsafe {
 		if (proc as U64) == 0u64 {
@@ -630,7 +611,6 @@ fun ReapProcessWorkers(proc: *Process) {
 	}
 }
 
-@NoGc
 fun WakeJoiners(proc: *Process, targetTid: U64) {
 	unsafe {
 		var i: I64 = 0
@@ -645,7 +625,6 @@ fun WakeJoiners(proc: *Process, targetTid: U64) {
 	}
 }
 
-@NoGc
 fun FindThreadByTid(proc: *Process, tid: U64) -> *Thread {
 	unsafe {
 		var i: I64 = 0
@@ -659,7 +638,6 @@ fun FindThreadByTid(proc: *Process, tid: U64) -> *Thread {
 	0 as I64 as *Thread
 }
 
-@NoGc
 fun SwitchToThread(nextIdx: I64) {
 	unsafe {
 		let prev = gCurrentThread
@@ -693,7 +671,6 @@ fun SwitchToThread(nextIdx: I64) {
 	}
 }
 
-@NoGc
 fun ScheduleNext() {
 	unsafe {
 		let curProc = gCurrentProc
@@ -767,7 +744,6 @@ fun ScheduleNext() {
 	}
 }
 
-@NoGc
 fun WorkerKernelStart() {
 	unsafe {
 		let t = gCurrentThread
@@ -784,7 +760,6 @@ fun WorkerKernelStart() {
 	}
 }
 
-@NoGc
 fun FinishCurrentProcess(status: I32, exitCode: I32, vec: U64, err: U64, rip: U64, cr2: U64) {
 	arch.ArchDisableInterrupts()
 	unsafe {
@@ -808,7 +783,6 @@ fun FinishCurrentProcess(status: I32, exitCode: I32, vec: U64, err: U64, rip: U6
 	}
 }
 
-@NoGc
 fun OnUserExit(code: I32) {
 	unsafe {
 		let t = gCurrentThread
@@ -827,7 +801,6 @@ fun OnUserExit(code: I32) {
 	FinishCurrentProcess(abi.PROC_EXIT_CLEAN, code, 0u64, 0u64, 0u64, 0u64)
 }
 
-@NoGc
 fun OnUserAbort() {
 	unsafe {
 		let t = gCurrentThread
@@ -845,14 +818,12 @@ fun OnUserAbort() {
 	FinishCurrentProcess(abi.PROC_EXIT_ABORT, -1i32, 0u64, 0u64, 0u64, 0u64)
 }
 
-@NoGc
 fun OnUserFault(vec: U64, errCode: U64, rip: U64, cr2: U64) {
 	FinishCurrentProcess(abi.PROC_EXIT_FAULT, -1i32, vec, errCode, rip, cr2)
 }
 
 // --- User Heap Allocation ---
 
-@NoGc
 fun AllocUserPagesForCurrent(bytes: U64, align: U64) -> U64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -907,7 +878,6 @@ fun AllocUserPagesForCurrent(bytes: U64, align: U64) -> U64 {
 	}
 }
 
-@NoGc
 fun FreeUserPagesForCurrent(ptr: U64, bytes: U64) {
 	unsafe {
 		let proc = gCurrentProc
@@ -938,7 +908,6 @@ fun FreeUserPagesForCurrent(ptr: U64, bytes: U64) {
 
 // --- Thread / Sync / TLS / Stack Bounds Callbacks (7, 8, 9, 30..36) ---
 
-@NoGc
 fun StackBoundsForCurrent(outLowPtr: U64, outHighPtr: U64) -> I32 {
 	unsafe {
 		let t = gCurrentThread
@@ -953,7 +922,6 @@ fun StackBoundsForCurrent(outLowPtr: U64, outHighPtr: U64) -> I32 {
 	0i32
 }
 
-@NoGc
 fun HasOtherProcessThreads(proc: *Process) -> Bool {
 	unsafe {
 		var i: I64 = 0
@@ -970,7 +938,6 @@ fun HasOtherProcessThreads(proc: *Process) -> Bool {
 	false
 }
 
-@NoGc
 fun YieldForCurrent() {
 	arch.ArchNetTick()
 	unsafe {
@@ -987,7 +954,6 @@ fun YieldForCurrent() {
 	}
 }
 
-@NoGc
 fun SleepNsForCurrent(ns: I64) {
 	if ns <= 0 {
 		YieldForCurrent()
@@ -1012,7 +978,6 @@ fun SleepNsForCurrent(ns: I64) {
 	}
 }
 
-@NoGc
 fun ThreadSpawnForCurrent(entry: U64, arg: U64, stackBytes: U64) -> I64 {
 	_ = stackBytes
 	unsafe {
@@ -1109,7 +1074,6 @@ fun ThreadSpawnForCurrent(entry: U64, arg: U64, stackBytes: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ThreadJoinForCurrent(targetTid: U64) -> I32 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1134,7 +1098,6 @@ fun ThreadJoinForCurrent(targetTid: U64) -> I32 {
 	0i32
 }
 
-@NoGc
 fun FutexWaitForCurrent(addr: U64, expected: I64, timeoutNs: I64) -> I32 {
 	unsafe {
 		let curVal = *(addr as *I64)
@@ -1167,7 +1130,6 @@ fun FutexWaitForCurrent(addr: U64, expected: I64, timeoutNs: I64) -> I32 {
 	0i32
 }
 
-@NoGc
 fun FutexWakeForCurrent(addr: U64, count: I32) -> I32 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1194,7 +1156,6 @@ fun FutexWakeForCurrent(addr: U64, count: I32) -> I32 {
 	}
 }
 
-@NoGc
 fun TlsGetForCurrent(slot: U32) -> U64 {
 	if slot >= (TLS_SLOTS as U32) {
 		return 0u64
@@ -1208,7 +1169,6 @@ fun TlsGetForCurrent(slot: U32) -> U64 {
 	}
 }
 
-@NoGc
 fun TlsSetForCurrent(slot: U32, val: U64) {
 	if slot >= (TLS_SLOTS as U32) {
 		return
@@ -1224,7 +1184,6 @@ fun TlsSetForCurrent(slot: U32, val: U64) {
 
 // --- Stdio Stream Routing (pipes vs null vs console) ---
 
-@NoGc
 fun WriteStreamForCurrent(stream: I32, ptr: U64, len: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1253,7 +1212,6 @@ fun WriteStreamForCurrent(stream: I32, ptr: U64, len: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ReadStdinForCurrent(dst: U64, cap: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1269,7 +1227,6 @@ fun ReadStdinForCurrent(dst: U64, cap: U64) -> I64 {
 
 // --- Tier 1 FS PAL Syscall Callbacks (10..20) ---
 
-@NoGc
 fun FsOpenForCurrent(pathPtr: U64, pathLen: U64, flags: U32) -> I64 {
 	var norm: Array[U8, 256] = Array.Zero()
 	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
@@ -1285,7 +1242,6 @@ fun FsOpenForCurrent(pathPtr: U64, pathLen: U64, flags: U32) -> I64 {
 	}
 }
 
-@NoGc
 fun FsReadForCurrent(handle: I64, dstPtr: U64, cap: U64) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeRead(handle, dstPtr as *U8, cap)
@@ -1302,7 +1258,6 @@ fun FsReadForCurrent(handle: I64, dstPtr: U64, cap: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun FsWriteForCurrent(handle: I64, srcPtr: U64, len: U64) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeWrite(handle, srcPtr as *U8, len)
@@ -1319,7 +1274,6 @@ fun FsWriteForCurrent(handle: I64, srcPtr: U64, len: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun FsCloseForCurrent(handle: I64) -> I32 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeClose(handle)
@@ -1336,7 +1290,6 @@ fun FsCloseForCurrent(handle: I64) -> I32 {
 	}
 }
 
-@NoGc
 fun FsStatForCurrent(pathPtr: U64, pathLen: U64, followLinks: I32, outSizePtr: U64, outKindPtr: U64) -> I32 {
 	var norm: Array[U8, 256] = Array.Zero()
 	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
@@ -1352,7 +1305,6 @@ fun FsStatForCurrent(pathPtr: U64, pathLen: U64, followLinks: I32, outSizePtr: U
 	}
 }
 
-@NoGc
 fun FsReaddirForCurrent(pathPtr: U64, pathLen: U64, bufPtr: U64, bufCap: U64) -> I64 {
 	var norm: Array[U8, 256] = Array.Zero()
 	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
@@ -1368,7 +1320,6 @@ fun FsReaddirForCurrent(pathPtr: U64, pathLen: U64, bufPtr: U64, bufCap: U64) ->
 	}
 }
 
-@NoGc
 fun FsMkdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	var norm: Array[U8, 256] = Array.Zero()
 	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
@@ -1384,7 +1335,6 @@ fun FsMkdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	}
 }
 
-@NoGc
 fun FsRemoveForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	var norm: Array[U8, 256] = Array.Zero()
 	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
@@ -1400,7 +1350,6 @@ fun FsRemoveForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	}
 }
 
-@NoGc
 fun FsRenameForCurrent(fromPtr: U64, fromLen: U64, toPtr: U64, toLen: U64) -> I32 {
 	var normFrom: Array[U8, 256] = Array.Zero()
 	let fromNormLen = unsafe NormalizeForCurrent(fromPtr, fromLen, &normFrom[0] as *U8, PROC_CWD_MAX)
@@ -1421,7 +1370,6 @@ fun FsRenameForCurrent(fromPtr: U64, fromLen: U64, toPtr: U64, toLen: U64) -> I3
 	}
 }
 
-@NoGc
 fun FsSeekForCurrent(handle: I64, offset: I64, whence: I32) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return abi.LIN_PAL_ERR_PIPE
@@ -1438,7 +1386,6 @@ fun FsSeekForCurrent(handle: I64, offset: I64, whence: I32) -> I64 {
 	}
 }
 
-@NoGc
 fun FsSyncForCurrent(handle: I64) -> I32 {
 	if handle >= PIPE_HANDLE_BASE {
 		if handle < PIPE_HANDLE_END {
@@ -1460,7 +1407,6 @@ fun FsSyncForCurrent(handle: I64) -> I32 {
 
 // --- Tier 1 Process PAL Syscall Callbacks (21..29) ---
 
-@NoGc
 fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1476,7 +1422,6 @@ fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ProcEnvForCurrent(keyPtr: U64, keyLen: U64, dstPtr: U64, cap: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1523,7 +1468,6 @@ fun ProcEnvForCurrent(keyPtr: U64, keyLen: U64, dstPtr: U64, cap: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ProcGetcwdForCurrent(dstPtr: U64, cap: U64) -> I64 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1543,7 +1487,6 @@ fun ProcGetcwdForCurrent(dstPtr: U64, cap: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ProcChdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	unsafe {
 		let proc = gCurrentProc
@@ -1579,7 +1522,6 @@ fun ProcChdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
 	}
 }
 
-@NoGc
 fun EnvRemoveKey(env: *U8, envLen: U64, key: *U8, keyLen: U64) -> U64 {
 	var off: U64 = 0u64
 	var curLen = envLen
@@ -1610,7 +1552,6 @@ fun EnvRemoveKey(env: *U8, envLen: U64, key: *U8, keyLen: U64) -> U64 {
 	curLen
 }
 
-@NoGc
 fun ProcSetenvForCurrent(keyPtr: U64, keyLen: U64, valPtr: U64, valLen: U64) -> I32 {
 	if keyPtr == 0u64 || keyLen == 0u64 {
 		return abi.LIN_PAL_ERR_INVALID as I32
@@ -1661,7 +1602,6 @@ fun ProcSetenvForCurrent(keyPtr: U64, keyLen: U64, valPtr: U64, valLen: U64) -> 
 	}
 }
 
-@NoGc
 fun HasDotASuffix(s: *U8, len: U64) -> Bool {
 	if len < 2u64 {
 		return false
@@ -1673,7 +1613,6 @@ fun HasDotASuffix(s: *U8, len: U64) -> Bool {
 	}
 }
 
-@NoGc
 fun TryLoadApp(
 	path: *U8,
 	pathLen: U64,
@@ -1692,7 +1631,6 @@ fun TryLoadApp(
 	}
 }
 
-@NoGc
 fun ResolveAndLoadApp(
 	childCwd: *U8,
 	childCwdLen: U64,
@@ -1750,7 +1688,6 @@ fun ResolveAndLoadApp(
 	abi.LIN_PAL_ERR_NOT_FOUND as I32
 }
 
-@NoGc
 fun AllocChildRecord() -> I64 {
 	unsafe {
 		var i = 0
@@ -1771,7 +1708,6 @@ fun AllocChildRecord() -> I64 {
 	-1
 }
 
-@NoGc
 fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
 	unsafe {
 		let parent = gCurrentProc
@@ -1995,7 +1931,6 @@ fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun ProcWaitForCurrent(handle: I64, nonblock: I32, outExitCodePtr: U64) -> I32 {
 	_ = nonblock
 	if handle < 0 || handle >= MAX_CHILDREN {
@@ -2013,7 +1948,6 @@ fun ProcWaitForCurrent(handle: I64, nonblock: I32, outExitCodePtr: U64) -> I32 {
 	0i32
 }
 
-@NoGc
 fun ProcKillForCurrent(handle: I64) -> I32 {
 	if handle < 0 || handle >= MAX_CHILDREN {
 		return abi.LIN_PAL_ERR_INVALID as I32
@@ -2029,7 +1963,6 @@ fun ProcKillForCurrent(handle: I64) -> I32 {
 
 // --- User Entry Stubs (Main at +0x00, Worker at +0x40) ---
 
-@NoGc
 fun WriteUserEntryStub(stubPhys: U64) {
 	// Main thread stub at USER_STUB_BASE + 0x00:
 	//   test r12, r12        ; 4D 85 E4
@@ -2093,7 +2026,6 @@ fun WriteUserEntryStub(stubPhys: U64) {
 
 // --- Public Process API ---
 
-@NoGc
 pub fun ProcSetSharedPal(palPhys: U64, palSize: U64) {
 	unsafe {
 		gSharedPalPhys = palPhys
@@ -2101,7 +2033,6 @@ pub fun ProcSetSharedPal(palPhys: U64, palSize: U64) {
 	}
 }
 
-@NoGc
 pub fun ProcSetArgv(proc: *Process, ptr: *U8, len: U64) {
 	unsafe {
 		if (proc as U64) == 0u64 {
@@ -2118,7 +2049,6 @@ pub fun ProcSetArgv(proc: *Process, ptr: *U8, len: U64) {
 	}
 }
 
-@NoGc
 pub fun ProcSetCwd(proc: *Process, ptr: *U8, len: U64) {
 	unsafe {
 		if (proc as U64) == 0u64 {
@@ -2141,7 +2071,6 @@ pub fun ProcSetCwd(proc: *Process, ptr: *U8, len: U64) {
 	}
 }
 
-@NoGc
 pub fun ProcInit() {
 	unsafe {
 		mem.Zero(&gProcs[0] as *U8, SizeOf[Array[Process, 16]]())
@@ -2194,12 +2123,10 @@ pub fun ProcInit() {
 	arch.ArchSetProcSyscallCallbacks(&cbs)
 }
 
-@NoGc
 pub fun ProcGetCurrent() -> *Process {
 	unsafe gCurrentProc
 }
 
-@NoGc
 pub fun ProcCreate(pid: U64) -> *Process {
 	unsafe {
 		if !gProcInitialized {
@@ -2260,7 +2187,6 @@ pub fun ProcCreate(pid: U64) -> *Process {
 	}
 }
 
-@NoGc
 pub fun ProcMapUserRegion(proc: *Process, virt: U64, phys: U64, size: U64, writable: Bool) -> Bool {
 	unsafe {
 		if (proc as U64) == 0u64 || !(*proc).active || size == 0u64 {
@@ -2282,12 +2208,10 @@ pub fun ProcMapUserRegion(proc: *Process, virt: U64, phys: U64, size: U64, writa
 	}
 }
 
-@NoGc
 pub fun ProcMapSharedPal(proc: *Process, palPhys: U64, palSize: U64) -> Bool {
 	ProcMapUserRegion(proc, abi.USER_PAL_BASE, palPhys, palSize, true)
 }
 
-@NoGc
 pub fun ProcAllocUserStack(proc: *Process) -> Bool {
 	unsafe {
 		if (proc as U64) == 0u64 || !(*proc).active {
@@ -2334,7 +2258,6 @@ pub fun ProcAllocUserStack(proc: *Process) -> Bool {
 	}
 }
 
-@NoGc
 pub fun ProcRun(proc: *Process, initRip: U64, entryRip: U64, shutdownRip: U64) -> abi.ProcRunResult {
 	unsafe {
 		if (proc as U64) == 0u64 || !(*proc).active || entryRip == 0u64 {
@@ -2466,7 +2389,6 @@ pub fun ProcRun(proc: *Process, initRip: U64, entryRip: U64, shutdownRip: U64) -
 	}
 }
 
-@NoGc
 pub fun ProcDestroy(proc: *Process) {
 	unsafe {
 		if (proc as U64) == 0u64 || !(*proc).active {

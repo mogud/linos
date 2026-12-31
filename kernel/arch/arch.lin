@@ -7,7 +7,6 @@ import kernel.mm
 unsafe var gArchHooks: abi.KernelHooks = mem.Uninit[abi.KernelHooks]()
 unsafe var gArchKernelStack: Array[U8, 16384] = Array.Zero()
 
-@NoGc
 pub fun ArchEnableInterrupts() {
 	unsafe {
 		asm {
@@ -16,7 +15,6 @@ pub fun ArchEnableInterrupts() {
 	}
 }
 
-@NoGc
 pub fun ArchDisableInterrupts() {
 	unsafe {
 		asm {
@@ -25,7 +23,6 @@ pub fun ArchDisableInterrupts() {
 	}
 }
 
-@NoGc
 pub fun ArchReadFlags() -> U64 {
 	var flags: U64 = 0u64
 	unsafe {
@@ -38,7 +35,6 @@ pub fun ArchReadFlags() -> U64 {
 	flags
 }
 
-@NoGc
 pub fun ArchSetHooks(hooks: *abi.KernelHooks) {
 	unsafe {
 		if (hooks as U64) == 0u64 {
@@ -49,14 +45,12 @@ pub fun ArchSetHooks(hooks: *abi.KernelHooks) {
 	}
 }
 
-@NoGc
 pub fun ArchGetHooks() -> *abi.KernelHooks {
 	unsafe {
 		&gArchHooks
 	}
 }
 
-@NoGc
 pub fun ArchNetTick() {
 	unsafe {
 		match gArchHooks.netTick {
@@ -66,7 +60,6 @@ pub fun ArchNetTick() {
 	}
 }
 
-@NoGc
 pub fun ArchEnableSse() {
 	// CR0: clear EM (bit 2) and TS (bit 3), set MP (bit 1)
 	// CR4: set OSFXSR (bit 9) and OSXMMEXCPT (bit 10)
@@ -84,7 +77,6 @@ pub fun ArchEnableSse() {
 	}
 }
 
-@NoGc
 pub fun ArchFxSave(buf16: *U8) {
 	let addr = buf16 as U64
 	unsafe {
@@ -95,7 +87,6 @@ pub fun ArchFxSave(buf16: *U8) {
 	}
 }
 
-@NoGc
 pub fun ArchFxRstor(buf16: *U8) {
 	let addr = buf16 as U64
 	unsafe {
@@ -106,7 +97,6 @@ pub fun ArchFxRstor(buf16: *U8) {
 	}
 }
 
-@NoGc
 pub fun ArchInit(bootInfo: *abi.BootInfo, hooks: *abi.KernelHooks) {
 	_ = bootInfo
 	ArchDisableInterrupts()

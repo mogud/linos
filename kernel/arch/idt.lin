@@ -16,14 +16,12 @@ unsafe var gIdtrBytes: Array[U8, 10] = Array.Zero()
 // Callback invoked on Ring 3 CPU fault: (vec, errCode, rip, cr2) -> noreturn
 unsafe var gOnUserFault: ?CFunc[(U64, U64, U64, U64) -> Unit] = .None
 
-@NoGc
 pub fun ArchSetUserFaultHandler(handler: ?CFunc[(U64, U64, U64, U64) -> Unit]) {
 	unsafe {
 		gOnUserFault = handler
 	}
 }
 
-@NoGc
 fun ReadCr2() -> U64 {
 	var cr2: U64 = 0u64
 	unsafe {
@@ -35,7 +33,6 @@ fun ReadCr2() -> U64 {
 	cr2
 }
 
-@NoGc
 fun HaltForever() {
 	unsafe {
 		asm {
@@ -51,7 +48,6 @@ fun HaltForever() {
 	}
 }
 
-@NoGc
 fun HandleException(vec: U64, errCode: U64, frame: *U64) {
 	// Per x64_lower.lin @Interrupt lowering: frame points to RIP for both error-code
 	// and non-error-code vectors. frame[0]=RIP, frame[1]=CS, frame[2]=RFLAGS, frame[3]=RSP.
@@ -91,107 +87,107 @@ fun HandleException(vec: U64, errCode: U64, frame: *U64) {
 	HaltForever()
 }
 
-@NoGc @Interrupt("DE")
+@Interrupt("DE")
 fun Isr0(frame: *U64) {
 	HandleException(0u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("DB")
+@Interrupt("DB")
 fun Isr1(frame: *U64) {
 	HandleException(1u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("NMI")
+@Interrupt("NMI")
 fun Isr2(frame: *U64) {
 	HandleException(2u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("BP")
+@Interrupt("BP")
 fun Isr3(frame: *U64) {
 	HandleException(3u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("OF")
+@Interrupt("OF")
 fun Isr4(frame: *U64) {
 	HandleException(4u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("BR")
+@Interrupt("BR")
 fun Isr5(frame: *U64) {
 	HandleException(5u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("UD")
+@Interrupt("UD")
 fun Isr6(frame: *U64) {
 	HandleException(6u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("NM")
+@Interrupt("NM")
 fun Isr7(frame: *U64) {
 	HandleException(7u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("DF")
+@Interrupt("DF")
 fun Isr8(frame: *U64, errCode: U64) {
 	HandleException(8u64, errCode, frame)
 }
 
-@NoGc @Interrupt("TS")
+@Interrupt("TS")
 fun Isr10(frame: *U64, errCode: U64) {
 	HandleException(10u64, errCode, frame)
 }
 
-@NoGc @Interrupt("NP")
+@Interrupt("NP")
 fun Isr11(frame: *U64, errCode: U64) {
 	HandleException(11u64, errCode, frame)
 }
 
-@NoGc @Interrupt("SS")
+@Interrupt("SS")
 fun Isr12(frame: *U64, errCode: U64) {
 	HandleException(12u64, errCode, frame)
 }
 
-@NoGc @Interrupt("GP")
+@Interrupt("GP")
 fun Isr13(frame: *U64, errCode: U64) {
 	HandleException(13u64, errCode, frame)
 }
 
-@NoGc @Interrupt("PF")
+@Interrupt("PF")
 fun Isr14(frame: *U64, errCode: U64) {
 	HandleException(14u64, errCode, frame)
 }
 
-@NoGc @Interrupt("MF")
+@Interrupt("MF")
 fun Isr16(frame: *U64) {
 	HandleException(16u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("AC")
+@Interrupt("AC")
 fun Isr17(frame: *U64, errCode: U64) {
 	HandleException(17u64, errCode, frame)
 }
 
-@NoGc @Interrupt("irq")
+@Interrupt("irq")
 fun Isr18(frame: *U64) {
 	HandleException(18u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("XM")
+@Interrupt("XM")
 fun Isr19(frame: *U64) {
 	HandleException(19u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("VE")
+@Interrupt("VE")
 fun Isr20(frame: *U64) {
 	HandleException(20u64, 0u64, frame)
 }
 
-@NoGc @Interrupt("CP")
+@Interrupt("CP")
 fun Isr21(frame: *U64, errCode: U64) {
 	HandleException(21u64, errCode, frame)
 }
 
-@NoGc @Interrupt("irq")
+@Interrupt("irq")
 fun IsrIrq0(frame: *U64) {
 	_ = frame
 	unsafe {
@@ -203,7 +199,7 @@ fun IsrIrq0(frame: *U64) {
 	PicSendEoi(0u8)
 }
 
-@NoGc @Interrupt("irq")
+@Interrupt("irq")
 fun IsrIrq1(frame: *U64) {
 	_ = frame
 	unsafe {
@@ -215,7 +211,7 @@ fun IsrIrq1(frame: *U64) {
 	PicSendEoi(1u8)
 }
 
-@NoGc @Interrupt("irq")
+@Interrupt("irq")
 fun IsrIrq12(frame: *U64) {
 	_ = frame
 	unsafe {
@@ -227,12 +223,11 @@ fun IsrIrq12(frame: *U64) {
 	PicSendEoi(12u8)
 }
 
-@NoGc @Interrupt("irq")
+@Interrupt("irq")
 fun IsrSpurious(frame: *U64) {
 	_ = frame
 }
 
-@NoGc
 fun IdtSetGate(vec: U8, handlerAddr: U64, attr: U8) {
 	unsafe {
 		let off = (vec as I64) * 16
@@ -247,7 +242,6 @@ fun IdtSetGate(vec: U8, handlerAddr: U64, attr: U8) {
 	}
 }
 
-@NoGc
 fun LoadIdt(idtrAddr: U64) {
 	unsafe {
 		asm(idtrAddr, "rax") {
@@ -257,7 +251,6 @@ fun LoadIdt(idtrAddr: U64) {
 	}
 }
 
-@NoGc
 pub fun IdtInit() {
 	unsafe {
 		mem.Zero(&gIdtBytes[0], 4096)

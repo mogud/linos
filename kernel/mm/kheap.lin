@@ -8,14 +8,12 @@ const KHEAP_MIN_SLAB_PAGES: U64 = 16u64 // 64 KiB slabs
 unsafe var gKHeapCur: U64 = 0u64
 unsafe var gKHeapEnd: U64 = 0u64
 
-@NoGc
 fun AlignUpHeap(val: U64, align: U64) -> U64 {
 	let a = if align < 8u64 { 8u64 } else { align }
 	let mask = a - 1u64
 	(val + mask) & (0u64 - a)
 }
 
-@NoGc
 pub fun KHeapInit() {
 	unsafe {
 		let slab = PmmAllocPages(KHEAP_MIN_SLAB_PAGES)
@@ -31,7 +29,6 @@ pub fun KHeapInit() {
 	}
 }
 
-@NoGc
 pub fun KHeapAlloc(size: U64, align: U64) -> *U8 {
 	if size == 0u64 {
 		return 0 as I64 as *U8

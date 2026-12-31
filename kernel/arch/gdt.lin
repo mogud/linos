@@ -15,7 +15,6 @@ unsafe var gGdtrBytes: Array[U8, 10] = Array.Zero()
 
 unsafe var gTssRsp0: U64 = 0u64
 
-@NoGc
 pub fun ArchSetTssRsp0(rsp0: U64) {
 	unsafe {
 		gTssRsp0 = rsp0
@@ -25,12 +24,10 @@ pub fun ArchSetTssRsp0(rsp0: U64) {
 	}
 }
 
-@NoGc
 pub fun ArchGetTssRsp0() -> U64 {
 	unsafe gTssRsp0
 }
 
-@NoGc
 fun LoadGdtAndReloadSegments(gdtrAddr: U64, codeSel: U64, dataSel: U64, tssSel: U64) {
 	unsafe {
 		asm(gdtrAddr, codeSel, dataSel, tssSel, "rax", "rcx", "rdx") {
@@ -53,7 +50,6 @@ fun LoadGdtAndReloadSegments(gdtrAddr: U64, codeSel: U64, dataSel: U64, tssSel: 
 	}
 }
 
-@NoGc
 pub fun GdtInit(initialRsp0: U64) {
 	unsafe {
 		mem.Zero(&gTssBytes[0], 104)

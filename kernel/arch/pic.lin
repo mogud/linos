@@ -13,12 +13,10 @@ const ICW1_ICW4: U8 = 0x01u8
 const ICW4_8086: U8 = 0x01u8
 const PIC_EOI: U8 = 0x20u8
 
-@NoGc
 fun PicIoWait() {
 	boot.IoOut8(0x80u16, 0u8)
 }
 
-@NoGc
 pub fun PicInit() {
 	// ICW1: start initialization sequence in cascade mode
 	boot.IoOut8(PIC1_CMD, ICW1_INIT | ICW1_ICW4)
@@ -49,7 +47,6 @@ pub fun PicInit() {
 	boot.IoOut8(PIC2_DATA, 0xEFu8)
 }
 
-@NoGc
 pub fun PicSendEoi(irq: U8) {
 	if irq >= 8u8 {
 		boot.IoOut8(PIC2_CMD, PIC_EOI)

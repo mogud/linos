@@ -13,7 +13,6 @@ unsafe var gPmmTotalPages: U64 = 0u64
 unsafe var gPmmFreePages: U64 = 0u64
 unsafe var gPmmNextHint: U64 = PMM_LOW_RESERVE_PAGES
 
-@NoGc
 fun AlignUpU64(val: U64, align: U64) -> U64 {
 	if align == 0u64 {
 		return val
@@ -22,7 +21,6 @@ fun AlignUpU64(val: U64, align: U64) -> U64 {
 	(val + mask) & (0u64 - align)
 }
 
-@NoGc
 fun AlignDownU64(val: U64, align: U64) -> U64 {
 	if align == 0u64 {
 		return val
@@ -30,7 +28,6 @@ fun AlignDownU64(val: U64, align: U64) -> U64 {
 	val & (0u64 - align)
 }
 
-@NoGc
 fun ReadRsp() -> U64 {
 	var curRsp: U64 = 0u64
 	unsafe {
@@ -42,7 +39,6 @@ fun ReadRsp() -> U64 {
 	curRsp
 }
 
-@NoGc
 fun BitmapGet(pageIdx: U64) -> Bool {
 	unsafe {
 		let byteIdx = (pageIdx >> 3u64) as I64
@@ -51,7 +47,6 @@ fun BitmapGet(pageIdx: U64) -> Bool {
 	}
 }
 
-@NoGc
 fun BitmapSetUsed(pageIdx: U64) {
 	unsafe {
 		let byteIdx = (pageIdx >> 3u64) as I64
@@ -66,7 +61,6 @@ fun BitmapSetUsed(pageIdx: U64) {
 	}
 }
 
-@NoGc
 fun BitmapSetFree(pageIdx: U64) {
 	unsafe {
 		let byteIdx = (pageIdx >> 3u64) as I64
@@ -79,7 +73,6 @@ fun BitmapSetFree(pageIdx: U64) {
 	}
 }
 
-@NoGc
 pub fun PmmReserveRange(physStart: U64, size: U64) {
 	unsafe {
 		if (gPmmBitmap as U64) == 0u64 || size == 0u64 {
@@ -102,7 +95,6 @@ pub fun PmmReserveRange(physStart: U64, size: U64) {
 	}
 }
 
-@NoGc
 pub fun PmmInit(bootInfo: *abi.BootInfo) -> Bool {
 	unsafe {
 		if (bootInfo as U64) == 0u64 {
@@ -240,7 +232,6 @@ pub fun PmmInit(bootInfo: *abi.BootInfo) -> Bool {
 	}
 }
 
-@NoGc
 pub fun PmmAllocPage() -> U64 {
 	unsafe {
 		if (gPmmBitmap as U64) == 0u64 || gPmmFreePages == 0u64 {
@@ -274,7 +265,6 @@ pub fun PmmAllocPage() -> U64 {
 	}
 }
 
-@NoGc
 pub fun PmmAllocZeroPage() -> U64 {
 	let phys = PmmAllocPage()
 	if phys == 0u64 {
@@ -286,7 +276,6 @@ pub fun PmmAllocZeroPage() -> U64 {
 	phys
 }
 
-@NoGc
 pub fun PmmAllocPages(count: U64) -> U64 {
 	unsafe {
 		if count == 0u64 || (gPmmBitmap as U64) == 0u64 || gPmmFreePages < count {
@@ -324,7 +313,6 @@ pub fun PmmAllocPages(count: U64) -> U64 {
 	}
 }
 
-@NoGc
 pub fun PmmFreePage(phys: U64) {
 	unsafe {
 		if (gPmmBitmap as U64) == 0u64 || phys < PMM_LOW_RESERVE {
@@ -344,7 +332,6 @@ pub fun PmmFreePage(phys: U64) {
 	}
 }
 
-@NoGc
 pub fun PmmFreePages(phys: U64, count: U64) {
 	var i: U64 = 0u64
 	for i < count {
@@ -353,12 +340,10 @@ pub fun PmmFreePages(phys: U64, count: U64) {
 	}
 }
 
-@NoGc
 pub fun PmmFreePagesCount() -> U64 {
 	unsafe gPmmFreePages
 }
 
-@NoGc
 pub fun PmmTotalPagesCount() -> U64 {
 	unsafe gPmmTotalPages
 }

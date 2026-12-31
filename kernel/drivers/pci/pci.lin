@@ -28,7 +28,6 @@ pub struct PciDevice {
 	pub pad2: U16
 }
 
-@NoGc
 fun IoOut32(port: U16, val: U32) {
 	let p = port as U64
 	let v = val as U64
@@ -41,7 +40,6 @@ fun IoOut32(port: U16, val: U32) {
 	}
 }
 
-@NoGc
 fun IoIn32(port: U16) -> U32 {
 	let p = port as U64
 	var res: U64 = 0u64
@@ -56,31 +54,26 @@ fun IoIn32(port: U16) -> U32 {
 	res as U32
 }
 
-@NoGc
 fun MakeCfgAddr(bus: U8, slot: U8, func: U8, offset: U8) -> U32 {
 	0x80000000u32 | ((bus as U32) << 16u32) | (((slot & 0x1Fu8) as U32) << 11u32) | (((func & 0x07u8) as U32) << 8u32) | ((offset & 0xFCu8) as U32)
 }
 
-@NoGc
 pub fun PciCfgRead32(bus: U8, slot: U8, func: U8, offset: U8) -> U32 {
 	IoOut32(PCI_CFG_ADDR, MakeCfgAddr(bus, slot, func, offset))
 	IoIn32(PCI_CFG_DATA)
 }
 
-@NoGc
 pub fun PciCfgWrite32(bus: U8, slot: U8, func: U8, offset: U8, val: U32) {
 	IoOut32(PCI_CFG_ADDR, MakeCfgAddr(bus, slot, func, offset))
 	IoOut32(PCI_CFG_DATA, val)
 }
 
-@NoGc
 pub fun PciCfgRead16(bus: U8, slot: U8, func: U8, offset: U8) -> U16 {
 	let dword = PciCfgRead32(bus, slot, func, offset)
 	let shift = ((offset & 0x02u8) as U32) * 8u32
 	((dword >> shift) & 0xFFFFu32) as U16
 }
 
-@NoGc
 pub fun PciCfgWrite16(bus: U8, slot: U8, func: U8, offset: U8, val: U16) {
 	let aligned = offset & 0xFCu8
 	let dword = PciCfgRead32(bus, slot, func, aligned)
@@ -90,14 +83,12 @@ pub fun PciCfgWrite16(bus: U8, slot: U8, func: U8, offset: U8, val: U16) {
 	PciCfgWrite32(bus, slot, func, aligned, next)
 }
 
-@NoGc
 pub fun PciCfgRead8(bus: U8, slot: U8, func: U8, offset: U8) -> U8 {
 	let dword = PciCfgRead32(bus, slot, func, offset)
 	let shift = ((offset & 0x03u8) as U32) * 8u32
 	((dword >> shift) & 0xFFu32) as U8
 }
 
-@NoGc
 fun FillPciDevice(bus: U8, slot: U8, func: U8, idReg: U32, out: *PciDevice) {
 	let classReg = PciCfgRead32(bus, slot, func, 0x08u8)
 	let hdrType = PciCfgRead8(bus, slot, func, 0x0Eu8)
@@ -121,7 +112,6 @@ fun FillPciDevice(bus: U8, slot: U8, func: U8, idReg: U32, out: *PciDevice) {
 	}
 }
 
-@NoGc
 pub fun PciFindDevice(vendor: U16, device: U16, out: *PciDevice) -> Bool {
 	if (out as U64) == 0u64 {
 		return false
@@ -150,7 +140,6 @@ pub fun PciFindDevice(vendor: U16, device: U16, out: *PciDevice) -> Bool {
 	false
 }
 
-@NoGc
 pub fun PciFindVirtioBlk(out: *PciDevice) -> Bool {
 	if (out as U64) == 0u64 {
 		return false
@@ -183,7 +172,6 @@ pub fun PciFindVirtioBlk(out: *PciDevice) -> Bool {
 	false
 }
 
-@NoGc
 pub fun PciFindVirtioNet(out: *PciDevice) -> Bool {
 	if (out as U64) == 0u64 {
 		return false
@@ -216,7 +204,6 @@ pub fun PciFindVirtioNet(out: *PciDevice) -> Bool {
 	false
 }
 
-@NoGc
 pub fun PciReadBar0IoBase(dev: *PciDevice) -> U16 {
 	if (dev as U64) == 0u64 {
 		return 0u16
@@ -228,7 +215,6 @@ pub fun PciReadBar0IoBase(dev: *PciDevice) -> U16 {
 	(bar0 & 0xFFFFFFFCu32) as U16
 }
 
-@NoGc
 pub fun PciEnableBusMasterIo(dev: *PciDevice) {
 	if (dev as U64) == 0u64 {
 		return

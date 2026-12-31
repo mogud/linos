@@ -81,7 +81,6 @@ pub struct ProcSyscallCallbacks {
 unsafe var gProcCb: ProcSyscallCallbacks = mem.Uninit[ProcSyscallCallbacks]()
 unsafe var gProcCbInitialized: Bool = false
 
-@NoGc
 fun EnsureProcCbZeroed() {
 	unsafe {
 		if !gProcCbInitialized {
@@ -91,7 +90,6 @@ fun EnsureProcCbZeroed() {
 	}
 }
 
-@NoGc
 pub fun ArchSetProcSyscallCallbacks(cbs: *ProcSyscallCallbacks) {
 	unsafe {
 		if (cbs as U64) == 0u64 {
@@ -103,7 +101,6 @@ pub fun ArchSetProcSyscallCallbacks(cbs: *ProcSyscallCallbacks) {
 	}
 }
 
-@NoGc
 pub fun ArchSetProcArgsCallback(cb: ?CFunc[(U64, U64) -> I64]) {
 	EnsureProcCbZeroed()
 	unsafe {
@@ -111,7 +108,6 @@ pub fun ArchSetProcArgsCallback(cb: ?CFunc[(U64, U64) -> I64]) {
 	}
 }
 
-@NoGc
 pub fun ArchSetProcessCallbacks(
 	allocPages: ?CFunc[(U64, U64) -> U64],
 	freePages: ?CFunc[(U64, U64) -> Unit],
@@ -127,7 +123,6 @@ pub fun ArchSetProcessCallbacks(
 	}
 }
 
-@NoGc
 pub fun ArchReadMsr(msr: U32) -> U64 {
 	let m = msr as U64
 	var lo: U64 = 0u64
@@ -143,7 +138,6 @@ pub fun ArchReadMsr(msr: U32) -> U64 {
 	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
 }
 
-@NoGc
 pub fun ArchWriteMsr(msr: U32, val: U64) {
 	let m = msr as U64
 	let lo = val & 0xFFFFFFFFu64
@@ -158,7 +152,6 @@ pub fun ArchWriteMsr(msr: U32, val: U64) {
 	}
 }
 
-@NoGc
 pub fun ArchReadTsc() -> U64 {
 	var lo: U64 = 0u64
 	var hi: U64 = 0u64
@@ -172,42 +165,35 @@ pub fun ArchReadTsc() -> U64 {
 	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
 }
 
-@NoGc
 pub fun ArchSetKernelRsp(rsp: U64) {
 	unsafe {
 		gPerCpu.kernelRsp = rsp
 	}
 }
 
-@NoGc
 pub fun ArchGetKernelRsp() -> U64 {
 	unsafe gPerCpu.kernelRsp
 }
 
-@NoGc
 pub fun ArchSetCurrentPid(pid: U64) {
 	unsafe {
 		gPerCpu.currentPid = pid
 	}
 }
 
-@NoGc
 pub fun ArchGetGsBase() -> U64 {
 	ArchReadMsr(IA32_GS_BASE)
 }
 
-@NoGc
 pub fun ArchGetKernelGsBase() -> U64 {
 	ArchReadMsr(IA32_KERNEL_GS_BASE)
 }
 
-@NoGc
 pub fun ArchSetGsBases(gsBase: U64, kernelGsBase: U64) {
 	ArchWriteMsr(IA32_GS_BASE, gsBase)
 	ArchWriteMsr(IA32_KERNEL_GS_BASE, kernelGsBase)
 }
 
-@NoGc
 pub fun ArchResetGsBase() {
 	unsafe {
 		ArchWriteMsr(IA32_GS_BASE, 0u64)
@@ -215,7 +201,6 @@ pub fun ArchResetGsBase() {
 	}
 }
 
-@NoGc
 fun NextRandU64() -> U64 {
 	unsafe {
 		var x = gRngState ^ ArchReadTsc()
@@ -230,7 +215,6 @@ fun NextRandU64() -> U64 {
 	}
 }
 
-@NoGc
 fun HandlePalWrite(cr3: U64, stream: I32, ptr: U64, len: U64) -> I64 {
 	if len == 0u64 {
 		return 0
@@ -255,7 +239,6 @@ fun HandlePalWrite(cr3: U64, stream: I32, ptr: U64, len: U64) -> I64 {
 	}
 }
 
-@NoGc
 fun HandlePalRandomBytes(cr3: U64, dst: U64, len: U64) -> I64 {
 	if len == 0u64 {
 		return 0
@@ -281,7 +264,6 @@ fun HandlePalRandomBytes(cr3: U64, dst: U64, len: U64) -> I64 {
 	0
 }
 
-@NoGc
 fun HandlePalStackBounds(cr3: U64, outLow: U64, outHigh: U64) -> I64 {
 	if !mm.VmmIsUserRangeMapped(cr3, outLow, 8u64, true) ||
 			!mm.VmmIsUserRangeMapped(cr3, outHigh, 8u64, true) {
@@ -294,7 +276,6 @@ fun HandlePalStackBounds(cr3: U64, outLow: U64, outHigh: U64) -> I64 {
 	0
 }
 
-@NoGc
 @Export("linos_syscall_dispatch", abi: "sysv64")
 pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 	EnsureProcCbZeroed()
@@ -931,7 +912,6 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 	}
 }
 
-@NoGc
 @Naked
 fun SyscallEntry() {
 	unsafe {
@@ -983,7 +963,6 @@ fun SyscallEntry() {
 	}
 }
 
-@NoGc
 pub fun SyscallInit(initialKernelRsp: U64) {
 	EnsureProcCbZeroed()
 	unsafe {

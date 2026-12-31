@@ -43,7 +43,6 @@ const CURSOR_SPRITE: Array[U8, 228] = [
 	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
-@NoGc
 pub fun GfxPackColor(xrgb: U32) -> U32 {
 	let fmt = unsafe gFormat
 	if fmt == abi.FB_FMT_RGBX8888 {
@@ -56,27 +55,22 @@ pub fun GfxPackColor(xrgb: U32) -> U32 {
 	}
 }
 
-@NoGc
 pub fun GfxWidth() -> I32 {
 	unsafe gWidth
 }
 
-@NoGc
 pub fun GfxHeight() -> I32 {
 	unsafe gHeight
 }
 
-@NoGc
 pub fun GfxStride() -> I32 {
 	unsafe gFbStride
 }
 
-@NoGc
 pub fun GfxFormat() -> U32 {
 	unsafe gFormat
 }
 
-@NoGc
 pub fun GfxInit(bootInfo: *abi.BootInfo, backBufPhys: U64) -> Bool {
 	if (bootInfo as U64) == 0u64 {
 		return false
@@ -113,7 +107,6 @@ pub fun GfxInit(bootInfo: *abi.BootInfo, backBufPhys: U64) -> Bool {
 	true
 }
 
-@NoGc
 pub fun GfxMarkDirty(x: I32, y: I32, w: I32, h: I32) {
 	if w <= 0i32 || h <= 0i32 {
 		return
@@ -164,7 +157,6 @@ pub fun GfxMarkDirty(x: I32, y: I32, w: I32, h: I32) {
 	}
 }
 
-@NoGc
 pub fun GfxMarkAllDirty() {
 	unsafe {
 		if gWidth > 0i32 && gHeight > 0i32 {
@@ -177,7 +169,6 @@ pub fun GfxMarkAllDirty() {
 	}
 }
 
-@NoGc
 pub fun GfxPresent() {
 	unsafe {
 		if !gDoubleBuf || !gDirtyValid || gFbPhys == 0u64 || gBackBuf == 0u64 {
@@ -215,7 +206,6 @@ pub fun GfxPresent() {
 	}
 }
 
-@NoGc
 pub fun GfxPutPixel(x: I32, y: I32, xrgb: U32) {
 	unsafe {
 		if gBackBuf == 0u64 || x < 0i32 || y < 0i32 || x >= gWidth || y >= gHeight {
@@ -227,7 +217,6 @@ pub fun GfxPutPixel(x: I32, y: I32, xrgb: U32) {
 	GfxMarkDirty(x, y, 1i32, 1i32)
 }
 
-@NoGc
 pub fun GfxFillRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
 	if w <= 0i32 || h <= 0i32 {
 		return
@@ -276,7 +265,6 @@ pub fun GfxFillRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
 	}
 }
 
-@NoGc
 pub fun GfxFillGradV(x: I32, y: I32, w: I32, h: I32, topXrgb: U32, botXrgb: U32) {
 	if w <= 0i32 || h <= 0i32 {
 		return
@@ -299,7 +287,6 @@ pub fun GfxFillGradV(x: I32, y: I32, w: I32, h: I32, topXrgb: U32, botXrgb: U32)
 	}
 }
 
-@NoGc
 pub fun GfxDrawRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
 	if w <= 0i32 || h <= 0i32 {
 		return
@@ -316,7 +303,6 @@ pub fun GfxDrawRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
 	}
 }
 
-@NoGc
 pub fun GfxFillRoundedRect(x: I32, y: I32, w: I32, h: I32, radius: I32, xrgb: U32) {
 	if w <= 0i32 || h <= 0i32 {
 		return
@@ -357,7 +343,6 @@ pub fun GfxFillRoundedRect(x: I32, y: I32, w: I32, h: I32, radius: I32, xrgb: U3
 	}
 }
 
-@NoGc
 pub fun GfxDrawChar(x: I32, y: I32, ch: U8, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
 	unsafe {
 		if gBackBuf == 0u64 {
@@ -394,7 +379,6 @@ pub fun GfxDrawChar(x: I32, y: I32, ch: U8, fgXrgb: U32, bgXrgb: U32, opaqueBg: 
 	}
 }
 
-@NoGc
 pub fun GfxDrawText(x: I32, y: I32, s: String, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
 	let bs = s.Bytes()
 	let n = bs.Len()
@@ -407,7 +391,6 @@ pub fun GfxDrawText(x: I32, y: I32, s: String, fgXrgb: U32, bgXrgb: U32, opaqueB
 	}
 }
 
-@NoGc
 pub fun GfxDrawTextPtr(x: I32, y: I32, ptr: *U8, len: U64, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
 	if (ptr as U64) == 0u64 || len == 0u64 {
 		return
@@ -424,7 +407,6 @@ pub fun GfxDrawTextPtr(x: I32, y: I32, ptr: *U8, len: U64, fgXrgb: U32, bgXrgb: 
 	}
 }
 
-@NoGc
 pub fun GfxBlitXrgbClipped(
 	dstX: I32,
 	dstY: I32,
@@ -518,12 +500,10 @@ pub fun GfxBlitXrgbClipped(
 	}
 }
 
-@NoGc
 pub fun GfxBlitXrgb(dstX: I32, dstY: I32, src: *U32, srcW: I32, srcH: I32, srcStridePixels: I32) {
 	GfxBlitXrgbClipped(dstX, dstY, src, srcW, srcH, srcStridePixels, 0i32, 0i32, unsafe gWidth, unsafe gHeight)
 }
 
-@NoGc
 pub fun GfxDrawCursor(mx: I32, my: I32) {
 	unsafe {
 		if gBackBuf == 0u64 {
