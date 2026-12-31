@@ -217,4 +217,5 @@ pub struct SyscallFrame {
 - **Inline asm**: Segment syntax MUST be canonical Intel `gs:[0]`, `gs:[8]`, `gs:[16]` (never `[gs:0]`). Indirect calls/jumps use `.byte 0xFF, 0xD0` (`call rax`) or `.byte 0xFF, 0xE0` (`jmp rax`).
 - **ABI**: Kernel (`x86_64-uefi`) uses Win64 ABI by default; userland (`x86_64-custom` / `x86_64-none`) uses SysV64 ABI. Annotate `SYSCALL` dispatchers called from `@Naked SyscallEntry` with `@Export("...", abi: "sysv64")`.
 - **Module tests in bare packages**: Put `*_test.lin` with `@file:When(BuildTarget.IS_TEST)` so `lin test` can import `std.testing` while `--bare` builds skip it.
+- **Compiler issues log**: Record any Lin compiler bug, missing bare stub, or inline-asm gap in [`docs/lin-issues.md`](lin-issues.md) (repo-relative paths only) so it can be handed back upstream cleanly.
 
