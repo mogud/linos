@@ -1,0 +1,430 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.ffi { CFunc }
+import core.mem
+import std.fs
+import std.testing
+
+const TEST_PAL_BASE: U64 = 0x0000008070000000u64
+const TEST_APP_BASE: U64 = 0x0000008000400000u64
+
+@NoGc
+fun ResolveFromImage(name: *U8, nameLen: U64, ctx: *CVoid) -> U64 {
+	let palImg = unsafe (ctx as *LoadedImage)
+	LoaderFindExport(palImg, name, nameLen)
+}
+
+fun ReadArchive(t: ^testing.Test, relPath: String) -> List[U8] {
+	let res = fs.ReadBytes(relPath)
+	match res {
+		.Ok(bytes) => bytes
+		.Err(_) => {
+			t.Assert(false, "failed to read archive: " + relPath)
+			[]
+		}
+	}
+}
+
+fun CheckAllPalExports(t: ^testing.Test, palImg: *LoadedImage) {
+	let expected: List[String] = [
+		// Tier 0 (10)
+		"lin_pal_alloc_pages",
+		"lin_pal_free_pages",
+		"lin_pal_write",
+		"lin_pal_exit",
+		"lin_pal_abort",
+		"lin_pal_clock_ns",
+		"lin_pal_random_bytes",
+		"lin_pal_stack_bounds",
+		"lin_pal_yield",
+		"lin_pal_sleep_ns",
+		// Tier 1 FS (11)
+		"lin_pal_fs_open",
+		"lin_pal_fs_read",
+		"lin_pal_fs_write",
+		"lin_pal_fs_close",
+		"lin_pal_fs_stat",
+		"lin_pal_fs_readdir",
+		"lin_pal_fs_mkdir",
+		"lin_pal_fs_remove",
+		"lin_pal_fs_rename",
+		"lin_pal_fs_seek",
+		"lin_pal_fs_sync",
+		// Tier 1 Process (9)
+		"lin_pal_proc_args",
+		"lin_pal_proc_env",
+		"lin_pal_proc_getcwd",
+		"lin_pal_proc_chdir",
+		"lin_pal_proc_setenv",
+		"lin_pal_proc_read_stdin",
+		"lin_pal_proc_spawn",
+		"lin_pal_proc_wait",
+		"lin_pal_proc_kill",
+		// Tier 1 Threads (7)
+		"lin_pal_thread_spawn",
+		"lin_pal_thread_join",
+		"lin_pal_cpu_count",
+		"lin_pal_futex_wait",
+		"lin_pal_futex_wake",
+		"lin_pal_tls_get",
+		"lin_pal_tls_set",
+		// Tier 1 Net (10)
+		"lin_pal_net_open",
+		"lin_pal_net_bind_listen",
+		"lin_pal_net_accept",
+		"lin_pal_net_connect",
+		"lin_pal_net_recv",
+		"lin_pal_net_send",
+		"lin_pal_net_setopt",
+		"lin_pal_net_getaddr",
+		"lin_pal_net_close",
+		"lin_pal_net_poll",
+		// OS Window ABI (6)
+		"os_win_create",
+		"os_win_present_xrgb",
+		"os_win_poll_event",
+		"os_win_set_title",
+		"os_win_destroy",
+		"os_win_get_screen_info",
+	]
+	t.Equal(expected.Len() as I64, 53)
+	var i = 0
+	for i < expected.Len() {
+		let sym = expected[i]
+		let addr = LoaderFindExportStr(palImg, sym)
+		t.Assert(addr >= TEST_PAL_BASE, "missing or invalid PAL export: " + sym)
+		i += 1
+	}
+}
+
+fun LoadPalHelper(t: ^testing.Test, outMem: *List[U8], outImg: *LoadedImage) {
+	let palAr = ReadArchive(t, "build/esp/APPS/PAL.A")
+	var needed: U64 = 0u64
+	fixed (palAr) {
+		needed = LoaderCalcNeededBytes(palAr.AsPtr(), palAr.Len() as U64)
+	}
+	t.Assert(needed >= LOADER_PAGE_SIZE, "PAL.A needed bytes must be >= 4096")
+	t.Equal((needed % LOADER_PAGE_SIZE) as I64, 0)
+
+	var buf: List[U8] = []
+	var i: U64 = 0u64
+	for i < needed {
+		buf.Push(0u8)
+		i += 1u64
+	}
+	var rc: I32 = -99i32
+	fixed (palAr) {
+		fixed (buf) {
+			rc = LoaderLoadEtRel(
+				palAr.AsPtr(),
+				palAr.Len() as U64,
+				buf.AsPtr(),
+				buf.Len() as U64,
+				TEST_PAL_BASE,
+				.None,
+				(0u64 as *CVoid),
+				outImg,
+			)
+		}
+	}
+	t.Equal(rc as I64, LOADER_OK as I64)
+	t.Assert(unsafe (*outImg).exportCount as I64 >= 53, "PAL.A must export at least 53 symbols")
+	unsafe {
+		*outMem = buf
+	}
+}
+
+@Test
+fun TestLoadsRealPalAWithAll53Exports(t: ^testing.Test) {
+	var palBuf: List[U8] = []
+	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	LoadPalHelper(t, &palBuf, &palImg)
+	CheckAllPalExports(t, &palImg)
+	t.Equal(LoaderFindExportStr(&palImg, "does_not_exist") as I64, 0)
+	// Verify DoSyscall address lookup & PAL raw pointer lookup agree
+	let key = "os_win_create"
+	fixed (key) {
+		let a = LoaderFindExport(&palImg, key.AsPtr(), key.Len() as U64)
+		let b = LoaderFindExportStr(&palImg, key)
+		t.Assert(a == b && a >= TEST_PAL_BASE, "LoaderFindExport matches LoaderFindExportStr")
+	}
+	// Verify PAL.A .rodata has its R_X86_64_64 relocations patched inside PAL range
+	var foundInPal = false
+	var off = palImg.rodataOff
+	let rodataEnd = palImg.rodataOff + palImg.rodataSize
+	fixed (palBuf) {
+		let base = palBuf.AsPtr()
+		let v0 = ReadU64LE(base, palImg.rodataOff + 0x30u64)
+		let v1 = ReadU64LE(base, palImg.rodataOff + 0x68u64)
+		t.Equal(v0 as I64, (TEST_PAL_BASE + palImg.rodataOff + 0x20u64) as I64)
+		t.Equal(v1 as I64, (TEST_PAL_BASE + palImg.rodataOff + 0x58u64) as I64)
+		for off + 8u64 <= rodataEnd {
+			let val = ReadU64LE(base, off)
+			if val >= TEST_PAL_BASE && val < TEST_PAL_BASE + palImg.totalBytes {
+				foundInPal = true
+				break
+			}
+			off += 8u64
+		}
+	}
+	t.Assert(foundInPal, "expected internal R_X86_64_64 patched pointer in PAL.A .data")
+}
+
+@Test
+fun TestLoadsRealHelloAResolvedAgainstPalA(t: ^testing.Test) {
+	var palBuf: List[U8] = []
+	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	LoadPalHelper(t, &palBuf, &palImg)
+
+	let appAr = ReadArchive(t, "build/esp/APPS/HELLO.A")
+	var needed: U64 = 0u64
+	fixed (appAr) {
+		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)
+	}
+	t.Assert(needed >= LOADER_PAGE_SIZE, "HELLO.A needed bytes must be >= 4096")
+	t.Equal((needed % LOADER_PAGE_SIZE) as I64, 0)
+
+	var appBuf: List[U8] = []
+	var i: U64 = 0u64
+	for i < needed {
+		appBuf.Push(0u8)
+		i += 1u64
+	}
+	var appImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	var rc: I32 = -99i32
+	fixed (appAr) {
+		fixed (appBuf) {
+			rc = LoaderLoadEtRel(
+				appAr.AsPtr(),
+				appAr.Len() as U64,
+				appBuf.AsPtr(),
+				appBuf.Len() as U64,
+				TEST_APP_BASE,
+				.Some(CFunc.Of(ResolveFromImage)),
+				unsafe (&palImg as *CVoid),
+				&appImg,
+			)
+		}
+	}
+	t.Equal(rc as I64, LOADER_OK as I64)
+	let rtInit = LoaderFindExportStr(&appImg, "lin_rt_init")
+	let rtShut = LoaderFindExportStr(&appImg, "lin_rt_shutdown")
+	let mainFn = LoaderFindExportStr(&appImg, "lin_main")
+	t.Assert(rtInit >= TEST_APP_BASE && rtInit < TEST_APP_BASE + appImg.totalBytes, "lin_rt_init in range")
+	t.Assert(rtShut >= TEST_APP_BASE && rtShut < TEST_APP_BASE + appImg.totalBytes, "lin_rt_shutdown in range")
+	t.Assert(mainFn >= TEST_APP_BASE && mainFn < TEST_APP_BASE + appImg.totalBytes, "lin_main in range")
+
+	// Verify __imp_<sym> slots in .data were patched to exact PAL export addresses
+	let winCreateAddr = LoaderFindExportStr(&palImg, "os_win_create")
+	let allocPagesAddr = LoaderFindExportStr(&palImg, "lin_pal_alloc_pages")
+	var sawWinCreate = false
+	var sawAllocPages = false
+	var off = appImg.dataOff
+	let dataEnd = appImg.dataOff + appImg.dataSize
+	fixed (appBuf) {
+		let base = appBuf.AsPtr()
+		for off + 8u64 <= dataEnd {
+			let val = ReadU64LE(base, off)
+			if val == winCreateAddr {
+				sawWinCreate = true
+			}
+			if val == allocPagesAddr {
+				sawAllocPages = true
+			}
+			off += 8u64
+		}
+	}
+	t.Assert(sawWinCreate, "expected patched __imp_os_win_create slot in HELLO.A .data")
+	t.Assert(sawAllocPages, "expected patched __imp_lin_pal_alloc_pages slot in HELLO.A .data")
+
+	// Cross-check EVERY R_X86_64_PC32 and R_X86_64_64 entry in HELLO.A .rela.text
+	var checkedPc32: I64 = 0
+	fixed (appAr) {
+		fixed (appBuf) {
+			var member = ArMember{ ptr: (0u64 as *U8); len: 0u64 }
+			t.Equal(FindElfMemberInAr(appAr.AsPtr(), appAr.Len() as U64, &member) as I64, LOADER_OK as I64)
+			var layout: SectionLayout = unsafe mem.Uninit[SectionLayout]()
+			t.Equal(ValidateAndLayoutElf(member.ptr, member.len, &layout) as I64, LOADER_OK as I64)
+			var si: U64 = 0u64
+			for si < layout.shnum {
+				let shHdr = layout.shoff + si * layout.shentsize
+				if ReadU32LE(member.ptr, shHdr + 4u64) == SHT_RELA {
+					let relaOff = ReadU64LE(member.ptr, shHdr + 24u64)
+					let relaSize = ReadU64LE(member.ptr, shHdr + 32u64)
+					let symSecIdx = ReadU32LE(member.ptr, shHdr + 40u64) as U64
+					let tgtSecIdx = ReadU32LE(member.ptr, shHdr + 44u64) as U64
+					let relaEnt = ReadU64LE(member.ptr, shHdr + 56u64)
+					let symHdr = layout.shoff + symSecIdx * layout.shentsize
+					let symOff = ReadU64LE(member.ptr, symHdr + 24u64)
+					let symEnt = ReadU64LE(member.ptr, symHdr + 56u64)
+					let count = relaSize / relaEnt
+					var ri: U64 = 0u64
+					for ri < count {
+						let eOff = relaOff + ri * relaEnt
+						let rOffset = ReadU64LE(member.ptr, eOff + 0u64)
+						let rInfo = ReadU64LE(member.ptr, eOff + 8u64)
+						let rAddend = ReadU64LE(member.ptr, eOff + 16u64) as I64
+						let symIdx = (rInfo >> 32u64) as U64
+						let rType = (rInfo & 0xFFFFFFFFu64) as U32
+						let sOff = symOff + symIdx * symEnt
+						let stShndx = ReadU16LE(member.ptr, sOff + 6u64)
+						let stValue = ReadU64LE(member.ptr, sOff + 8u64)
+						if stShndx != SHN_UNDEF && stShndx != SHN_ABS {
+							let symAddr = TEST_APP_BASE + layout.secOff[stShndx as I64] + stValue
+							let patchOff = layout.secOff[tgtSecIdx as I64] + rOffset
+							let patchVirt = TEST_APP_BASE + patchOff
+							if rType == R_X86_64_PC32 {
+								let want = (((symAddr as I64) + rAddend - (patchVirt as I64)) as I32) as U32
+								let got = ReadU32LE(appBuf.AsPtr(), patchOff)
+								t.Equal(got as I64, want as I64)
+								checkedPc32 += 1
+							} else if rType == R_X86_64_64 {
+								let want = ((symAddr as I64) + rAddend) as U64
+								let got = ReadU64LE(appBuf.AsPtr(), patchOff)
+								t.Equal(got as I64, want as I64)
+							}
+						}
+						ri += 1u64
+					}
+				}
+				si += 1u64
+			}
+		}
+	}
+	t.Assert(checkedPc32 > 100, "expected >100 verified R_X86_64_PC32 relocations in HELLO.A")
+}
+
+@Test
+fun TestLoadsRealFaultAResolvedAgainstPalA(t: ^testing.Test) {
+	var palBuf: List[U8] = []
+	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	LoadPalHelper(t, &palBuf, &palImg)
+
+	let appAr = ReadArchive(t, "build/esp/APPS/FAULT.A")
+	var needed: U64 = 0u64
+	fixed (appAr) {
+		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)
+	}
+	t.Assert(needed >= LOADER_PAGE_SIZE, "FAULT.A needed bytes must be >= 4096")
+
+	var appBuf: List[U8] = []
+	var i: U64 = 0u64
+	for i < needed {
+		appBuf.Push(0u8)
+		i += 1u64
+	}
+	var appImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	var rc: I32 = -99i32
+	fixed (appAr) {
+		fixed (appBuf) {
+			rc = LoaderLoadEtRel(
+				appAr.AsPtr(),
+				appAr.Len() as U64,
+				appBuf.AsPtr(),
+				appBuf.Len() as U64,
+				TEST_APP_BASE,
+				.Some(CFunc.Of(ResolveFromImage)),
+				unsafe (&palImg as *CVoid),
+				&appImg,
+			)
+		}
+	}
+	t.Equal(rc as I64, LOADER_OK as I64)
+	t.Assert(LoaderFindExportStr(&appImg, "lin_rt_init") >= TEST_APP_BASE, "lin_rt_init found")
+	t.Assert(LoaderFindExportStr(&appImg, "lin_rt_shutdown") >= TEST_APP_BASE, "lin_rt_shutdown found")
+	t.Assert(LoaderFindExportStr(&appImg, "lin_main") >= TEST_APP_BASE, "lin_main found")
+}
+
+@Test
+fun TestRejectsCorruptAndInvalidInputs(t: ^testing.Test) {
+	var dummyOut: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	var scratch: List[U8] = []
+	var i = 0
+	for i < 8192 {
+		scratch.Push(0u8)
+		i += 1
+	}
+
+	// Bad ar magic
+	let badAr: List[U8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+	fixed (badAr) {
+		fixed (scratch) {
+			t.Equal(LoaderCalcNeededBytes(badAr.AsPtr(), badAr.Len() as U64) as I64, 0)
+			let rc = LoaderLoadEtRel(badAr.AsPtr(), badAr.Len() as U64, scratch.AsPtr(), scratch.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rc as I64, LOADER_ERR_BAD_AR as I64)
+		}
+	}
+
+	// Valid ar header with ELFCLASS32
+	var badElfAr: List[U8] = []
+	for b in "!<arch>\n".Bytes() { badElfAr.Push(b) }
+	let hdrStr = "bad.o/          0           0     0     100644  64        `\n"
+	for b in hdrStr.Bytes() { badElfAr.Push(b) }
+	var elfBytes: List[U8] = []
+	var k = 0
+	for k < 64 { elfBytes.Push(0u8); k += 1 }
+	elfBytes[0] = 0x7Fu8; elfBytes[1] = 0x45u8; elfBytes[2] = 0x4Cu8; elfBytes[3] = 0x46u8
+	elfBytes[4] = 1u8 // ELFCLASS32
+	elfBytes[5] = 1u8
+	elfBytes[16] = 1u8
+	elfBytes[18] = 62u8
+	for b in elfBytes { badElfAr.Push(b) }
+	fixed (badElfAr) {
+		fixed (scratch) {
+			let rc = LoaderLoadEtRel(badElfAr.AsPtr(), badElfAr.Len() as U64, scratch.AsPtr(), scratch.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rc as I64, LOADER_ERR_BAD_ELF as I64)
+		}
+	}
+
+	// Wrong e_machine (AArch64 = 183)
+	badElfAr[68 + 4] = 2u8
+	badElfAr[68 + 18] = 183u8
+	fixed (badElfAr) {
+		fixed (scratch) {
+			let rc = LoaderLoadEtRel(badElfAr.AsPtr(), badElfAr.Len() as U64, scratch.AsPtr(), scratch.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rc as I64, LOADER_ERR_BAD_ELF as I64)
+		}
+	}
+
+	// Valid ELF64 ET_REL header with a PT_TLS program header -> LOADER_ERR_TLS_FORBIDDEN
+	var tlsAr: List[U8] = []
+	for b in "!<arch>\n".Bytes() { tlsAr.Push(b) }
+	let tlsHdrStr = "tls.o/          0           0     0     100644  120       `\n"
+	for b in tlsHdrStr.Bytes() { tlsAr.Push(b) }
+	var tlsElf: List[U8] = []
+	var tk = 0
+	for tk < 120 { tlsElf.Push(0u8); tk += 1 }
+	tlsElf[0] = 0x7Fu8; tlsElf[1] = 0x45u8; tlsElf[2] = 0x4Cu8; tlsElf[3] = 0x46u8
+	tlsElf[4] = 2u8; tlsElf[5] = 1u8
+	tlsElf[16] = 1u8 // ET_REL
+	tlsElf[18] = 62u8 // EM_X86_64
+	tlsElf[32] = 64u8 // e_phoff = 64
+	tlsElf[54] = 56u8 // e_phentsize = 56
+	tlsElf[56] = 1u8  // e_phnum = 1
+	tlsElf[64] = 7u8  // p_type = PT_TLS (7)
+	for b in tlsElf { tlsAr.Push(b) }
+	fixed (tlsAr) {
+		fixed (scratch) {
+			let rc = LoaderLoadEtRel(tlsAr.AsPtr(), tlsAr.Len() as U64, scratch.AsPtr(), scratch.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rc as I64, LOADER_ERR_TLS_FORBIDDEN as I64)
+		}
+	}
+
+	// HELLO.A without resolver -> LOADER_ERR_UNRESOLVED; tiny dst buffer -> LOADER_ERR_NO_SPACE
+	let appAr = ReadArchive(t, "build/esp/APPS/HELLO.A")
+	var needed: U64 = 0u64
+	fixed (appAr) {
+		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)
+	}
+	var bigBuf: List[U8] = []
+	var j: U64 = 0u64
+	for j < needed { bigBuf.Push(0u8); j += 1u64 }
+	fixed (appAr) {
+		fixed (bigBuf) {
+			let rcUnres = LoaderLoadEtRel(appAr.AsPtr(), appAr.Len() as U64, bigBuf.AsPtr(), bigBuf.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rcUnres as I64, LOADER_ERR_UNRESOLVED as I64)
+			let rcSmall = LoaderLoadEtRel(appAr.AsPtr(), appAr.Len() as U64, bigBuf.AsPtr(), LOADER_PAGE_SIZE / 2u64, TEST_APP_BASE, .None, (0u64 as *CVoid), &dummyOut)
+			t.Equal(rcSmall as I64, LOADER_ERR_NO_SPACE as I64)
+		}
+	}
+}

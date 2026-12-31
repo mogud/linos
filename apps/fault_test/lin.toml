@@ -1,0 +1,5 @@
+[package]
+name = "fault_test"
+version = "0.1.0"
+entry = "src/main.lin"
+unsafe = true

@@ -1,0 +1,563 @@
+@file:Bare
+
+// Pure-Lin Ring 3 Platform Abstraction Layer (PAL.A) for LinOS.
+// Exports all 47 `lin_pal_*` symbols (runtime/pal/lin_pal.h) and
+// all 6 `os_win_*` symbols (docs/abi.md §4) via SysV64 `syscall`.
+// Zero external undefined symbols, zero PT_TLS, zero C/asm files.
+
+// --- Syscall Numbers (docs/abi.md §4 & kernel/abi/types.lin) ---
+const SYS_PAL_ALLOC_PAGES: U64 = 0u64
+const SYS_PAL_FREE_PAGES: U64 = 1u64
+const SYS_PAL_WRITE: U64 = 2u64
+const SYS_PAL_EXIT: U64 = 3u64
+const SYS_PAL_ABORT: U64 = 4u64
+const SYS_PAL_CLOCK_NS: U64 = 5u64
+const SYS_PAL_RANDOM_BYTES: U64 = 6u64
+const SYS_PAL_STACK_BOUNDS: U64 = 7u64
+const SYS_PAL_YIELD: U64 = 8u64
+const SYS_PAL_SLEEP_NS: U64 = 9u64
+
+const SYS_PAL_FS_OPEN: U64 = 10u64
+const SYS_PAL_FS_READ: U64 = 11u64
+const SYS_PAL_FS_WRITE: U64 = 12u64
+const SYS_PAL_FS_CLOSE: U64 = 13u64
+const SYS_PAL_FS_STAT: U64 = 14u64
+const SYS_PAL_FS_READDIR: U64 = 15u64
+const SYS_PAL_FS_MKDIR: U64 = 16u64
+const SYS_PAL_FS_REMOVE: U64 = 17u64
+const SYS_PAL_FS_RENAME: U64 = 18u64
+const SYS_PAL_FS_SEEK: U64 = 19u64
+const SYS_PAL_FS_SYNC: U64 = 20u64
+
+const SYS_PAL_PROC_ARGS: U64 = 21u64
+const SYS_PAL_PROC_ENV: U64 = 22u64
+const SYS_PAL_PROC_GETCWD: U64 = 23u64
+const SYS_PAL_PROC_CHDIR: U64 = 24u64
+const SYS_PAL_PROC_SETENV: U64 = 25u64
+const SYS_PAL_PROC_READ_STDIN: U64 = 26u64
+const SYS_PAL_PROC_SPAWN: U64 = 27u64
+const SYS_PAL_PROC_WAIT: U64 = 28u64
+const SYS_PAL_PROC_KILL: U64 = 29u64
+
+const SYS_PAL_THREAD_SPAWN: U64 = 30u64
+const SYS_PAL_THREAD_JOIN: U64 = 31u64
+const SYS_PAL_CPU_COUNT: U64 = 32u64
+const SYS_PAL_FUTEX_WAIT: U64 = 33u64
+const SYS_PAL_FUTEX_WAKE: U64 = 34u64
+const SYS_PAL_TLS_GET: U64 = 35u64
+const SYS_PAL_TLS_SET: U64 = 36u64
+
+const SYS_PAL_NET_OPEN: U64 = 37u64
+const SYS_PAL_NET_BIND_LISTEN: U64 = 38u64
+const SYS_PAL_NET_ACCEPT: U64 = 39u64
+const SYS_PAL_NET_CONNECT: U64 = 40u64
+const SYS_PAL_NET_RECV: U64 = 41u64
+const SYS_PAL_NET_SEND: U64 = 42u64
+const SYS_PAL_NET_SETOPT: U64 = 43u64
+const SYS_PAL_NET_GETADDR: U64 = 44u64
+const SYS_PAL_NET_CLOSE: U64 = 45u64
+const SYS_PAL_NET_POLL: U64 = 46u64
+
+const SYS_OS_WIN_CREATE: U64 = 64u64
+const SYS_OS_WIN_PRESENT_XRGB: U64 = 65u64
+const SYS_OS_WIN_POLL_EVENT: U64 = 66u64
+const SYS_OS_WIN_SET_TITLE: U64 = 67u64
+const SYS_OS_WIN_DESTROY: U64 = 68u64
+const SYS_OS_WIN_GET_SCREEN_INFO: U64 = 69u64
+
+// Layout matches kernel/abi/types.lin ProcSpawnArgs exactly.
+@ReprC
+struct ProcSpawnArgs {
+	nulArgv: *U8
+	argvBytes: U64
+	cwd: *U8
+	cwdLen: U64
+	nulEnv: *U8
+	envBytes: U64
+	stdioFlags: U32
+	pad: U32
+	outPipes3: *I64
+}
+
+// Single-pointer syscall argument block to avoid inline-asm register pressure.
+@ReprC
+struct SyscallArgs {
+	nr: U64   // +0
+	a0: U64   // +8
+	a1: U64   // +16
+	a2: U64   // +24
+	a3: U64   // +32
+	a4: U64   // +40
+	a5: U64   // +48
+	ret: U64  // +56
+}
+
+@NoGc
+@Naked
+fun DoSyscall(args: *SyscallArgs) -> U64 {
+	unsafe {
+		asm {
+			mov rax, [rdi + 0]
+			mov rsi, [rdi + 16]
+			mov rdx, [rdi + 24]
+			mov r10, [rdi + 32]
+			mov r8,  [rdi + 40]
+			mov r9,  [rdi + 48]
+			mov rdi, [rdi + 8]
+			syscall
+			ret
+		}
+	}
+}
+
+@NoGc
+@Inline
+fun Syscall0(nr: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: 0u64; a1: 0u64; a2: 0u64; a3: 0u64; a4: 0u64; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun Syscall1(nr: U64, a0: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: a0; a1: 0u64; a2: 0u64; a3: 0u64; a4: 0u64; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun Syscall2(nr: U64, a0: U64, a1: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: a0; a1: a1; a2: 0u64; a3: 0u64; a4: 0u64; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun Syscall3(nr: U64, a0: U64, a1: U64, a2: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: a0; a1: a1; a2: a2; a3: 0u64; a4: 0u64; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun Syscall4(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: a0; a1: a1; a2: a2; a3: a3; a4: 0u64; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun Syscall5(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> U64 {
+	var args = SyscallArgs{ nr: nr; a0: a0; a1: a1; a2: a2; a3: a3; a4: a4; a5: 0u64; ret: 0u64 }
+	DoSyscall(&args)
+}
+
+@NoGc
+@Inline
+fun SpinForever() {
+	for true {
+		unsafe {
+			asm {
+				pause
+			}
+		}
+	}
+}
+
+// ============================================================
+// Tier 0 PAL (10 symbols: 0..9)
+// ============================================================
+
+@NoGc
+@Export("lin_pal_alloc_pages")
+pub fun LinPalAllocPages(bytes: USize, align: USize) -> *CVoid {
+	unsafe (Syscall2(SYS_PAL_ALLOC_PAGES, bytes as U64, align as U64) as *CVoid)
+}
+
+@NoGc
+@Export("lin_pal_free_pages")
+pub fun LinPalFreePages(ptr: *CVoid, bytes: USize) {
+	_ = Syscall2(SYS_PAL_FREE_PAGES, unsafe ptr as U64, bytes as U64)
+}
+
+@NoGc
+@Export("lin_pal_write")
+pub fun LinPalWrite(stream: I32, data: *U8, len: USize) -> I64 {
+	Syscall3(SYS_PAL_WRITE, (stream as I64) as U64, unsafe data as U64, len as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_exit")
+pub fun LinPalExit(code: I32) {
+	_ = Syscall1(SYS_PAL_EXIT, (code as I64) as U64)
+	SpinForever()
+}
+
+@NoGc
+@Export("lin_pal_abort")
+pub fun LinPalAbort() {
+	_ = Syscall0(SYS_PAL_ABORT)
+	SpinForever()
+}
+
+@NoGc
+@Export("lin_pal_clock_ns")
+pub fun LinPalClockNs(kind: I32) -> I64 {
+	Syscall1(SYS_PAL_CLOCK_NS, (kind as I64) as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_random_bytes")
+pub fun LinPalRandomBytes(dst: *U8, len: USize) -> I32 {
+	Syscall2(SYS_PAL_RANDOM_BYTES, unsafe dst as U64, len as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_stack_bounds")
+pub fun LinPalStackBounds(outLow: *U64, outHigh: *U64) -> I32 {
+	Syscall2(SYS_PAL_STACK_BOUNDS, unsafe outLow as U64, unsafe outHigh as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_yield")
+pub fun LinPalYield() {
+	_ = Syscall0(SYS_PAL_YIELD)
+}
+
+@NoGc
+@Export("lin_pal_sleep_ns")
+pub fun LinPalSleepNs(ns: I64) {
+	_ = Syscall1(SYS_PAL_SLEEP_NS, ns as U64)
+}
+
+// ============================================================
+// Tier 1 FS PAL (11 symbols: 10..20)
+// ============================================================
+
+@NoGc
+@Export("lin_pal_fs_open")
+pub fun LinPalFsOpen(path: *U8, pathLen: USize, flags: U32) -> I64 {
+	Syscall3(SYS_PAL_FS_OPEN, unsafe path as U64, pathLen as U64, flags as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_fs_read")
+pub fun LinPalFsRead(handle: I64, dst: *U8, cap: USize) -> I64 {
+	Syscall3(SYS_PAL_FS_READ, handle as U64, unsafe dst as U64, cap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_fs_write")
+pub fun LinPalFsWrite(handle: I64, src: *U8, len: USize) -> I64 {
+	Syscall3(SYS_PAL_FS_WRITE, handle as U64, unsafe src as U64, len as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_fs_close")
+pub fun LinPalFsClose(handle: I64) -> I32 {
+	Syscall1(SYS_PAL_FS_CLOSE, handle as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_fs_stat")
+pub fun LinPalFsStat(path: *U8, pathLen: USize, followLinks: I32, outSize: *I64, outKind: *I64) -> I32 {
+	Syscall5(
+		SYS_PAL_FS_STAT,
+		unsafe path as U64,
+		pathLen as U64,
+		(followLinks as I64) as U64,
+		unsafe outSize as U64,
+		unsafe outKind as U64,
+	) as I32
+}
+
+@NoGc
+@Export("lin_pal_fs_readdir")
+pub fun LinPalFsReaddir(path: *U8, pathLen: USize, buf: *U8, bufCap: USize) -> I64 {
+	Syscall4(SYS_PAL_FS_READDIR, unsafe path as U64, pathLen as U64, unsafe buf as U64, bufCap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_fs_mkdir")
+pub fun LinPalFsMkdir(path: *U8, pathLen: USize) -> I32 {
+	Syscall2(SYS_PAL_FS_MKDIR, unsafe path as U64, pathLen as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_fs_remove")
+pub fun LinPalFsRemove(path: *U8, pathLen: USize) -> I32 {
+	Syscall2(SYS_PAL_FS_REMOVE, unsafe path as U64, pathLen as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_fs_rename")
+pub fun LinPalFsRename(from: *U8, fromLen: USize, to: *U8, toLen: USize) -> I32 {
+	Syscall4(SYS_PAL_FS_RENAME, unsafe from as U64, fromLen as U64, unsafe to as U64, toLen as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_fs_seek")
+pub fun LinPalFsSeek(handle: I64, offset: I64, whence: I32) -> I64 {
+	Syscall3(SYS_PAL_FS_SEEK, handle as U64, offset as U64, (whence as I64) as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_fs_sync")
+pub fun LinPalFsSync(handle: I64) -> I32 {
+	Syscall1(SYS_PAL_FS_SYNC, handle as U64) as I32
+}
+
+// ============================================================
+// Tier 1 Process PAL (9 symbols: 21..29)
+// ============================================================
+
+@NoGc
+@Export("lin_pal_proc_args")
+pub fun LinPalProcArgs(buf: *U8, cap: USize) -> I64 {
+	Syscall2(SYS_PAL_PROC_ARGS, unsafe buf as U64, cap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_proc_env")
+pub fun LinPalProcEnv(key: *U8, keyLen: USize, dst: *U8, cap: USize) -> I64 {
+	Syscall4(SYS_PAL_PROC_ENV, unsafe key as U64, keyLen as U64, unsafe dst as U64, cap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_proc_getcwd")
+pub fun LinPalProcGetcwd(dst: *U8, cap: USize) -> I64 {
+	Syscall2(SYS_PAL_PROC_GETCWD, unsafe dst as U64, cap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_proc_chdir")
+pub fun LinPalProcChdir(path: *U8, pathLen: USize) -> I32 {
+	Syscall2(SYS_PAL_PROC_CHDIR, unsafe path as U64, pathLen as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_proc_setenv")
+pub fun LinPalProcSetenv(key: *U8, keyLen: USize, val: *U8, valLen: USize) -> I32 {
+	Syscall4(SYS_PAL_PROC_SETENV, unsafe key as U64, keyLen as U64, unsafe val as U64, valLen as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_proc_read_stdin")
+pub fun LinPalProcReadStdin(dst: *U8, cap: USize) -> I64 {
+	Syscall2(SYS_PAL_PROC_READ_STDIN, unsafe dst as U64, cap as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_proc_spawn")
+pub fun LinPalProcSpawn(
+	nulArgv: *U8,
+	argvBytes: USize,
+	cwd: *U8,
+	cwdLen: USize,
+	nulEnv: *U8,
+	envBytes: USize,
+	stdioFlags: U32,
+	outPipes3: *I64,
+) -> I64 {
+	var packed = ProcSpawnArgs{
+		nulArgv: nulArgv
+		argvBytes: argvBytes as U64
+		cwd: cwd
+		cwdLen: cwdLen as U64
+		nulEnv: nulEnv
+		envBytes: envBytes as U64
+		stdioFlags: stdioFlags
+		pad: 0u32
+		outPipes3: outPipes3
+	}
+	Syscall1(SYS_PAL_PROC_SPAWN, unsafe &packed as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_proc_wait")
+pub fun LinPalProcWait(handle: I64, nonblock: I32, outExitCode: *I32) -> I32 {
+	Syscall3(SYS_PAL_PROC_WAIT, handle as U64, (nonblock as I64) as U64, unsafe outExitCode as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_proc_kill")
+pub fun LinPalProcKill(handle: I64) -> I32 {
+	Syscall1(SYS_PAL_PROC_KILL, handle as U64) as I32
+}
+
+// ============================================================
+// Tier 1 Threads PAL (7 symbols: 30..36)
+// ============================================================
+
+@NoGc
+@Export("lin_pal_thread_spawn")
+pub fun LinPalThreadSpawn(entry: *CVoid, arg: *CVoid, stackBytes: USize) -> I64 {
+	Syscall3(SYS_PAL_THREAD_SPAWN, unsafe entry as U64, unsafe arg as U64, stackBytes as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_thread_join")
+pub fun LinPalThreadJoin(handle: I64) -> I32 {
+	Syscall1(SYS_PAL_THREAD_JOIN, handle as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_cpu_count")
+pub fun LinPalCpuCount() -> I32 {
+	Syscall0(SYS_PAL_CPU_COUNT) as I32
+}
+
+@NoGc
+@Export("lin_pal_futex_wait")
+pub fun LinPalFutexWait(addr: *I64, expected: I64, timeoutNs: I64) -> I32 {
+	Syscall3(SYS_PAL_FUTEX_WAIT, unsafe addr as U64, expected as U64, timeoutNs as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_futex_wake")
+pub fun LinPalFutexWake(addr: *I64, count: I32) -> I32 {
+	Syscall2(SYS_PAL_FUTEX_WAKE, unsafe addr as U64, (count as I64) as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_tls_get")
+pub fun LinPalTlsGet(slot: U32) -> *CVoid {
+	unsafe (Syscall1(SYS_PAL_TLS_GET, slot as U64) as *CVoid)
+}
+
+@NoGc
+@Export("lin_pal_tls_set")
+pub fun LinPalTlsSet(slot: U32, val: *CVoid) {
+	_ = Syscall2(SYS_PAL_TLS_SET, slot as U64, unsafe val as U64)
+}
+
+// ============================================================
+// Tier 1 Net PAL (10 symbols: 37..46)
+// ============================================================
+
+@NoGc
+@Export("lin_pal_net_open")
+pub fun LinPalNetOpen(protoFlags: U32) -> I64 {
+	Syscall1(SYS_PAL_NET_OPEN, protoFlags as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_net_bind_listen")
+pub fun LinPalNetBindListen(sock: I64, addr: *CVoid, backlog: I32) -> I32 {
+	Syscall3(SYS_PAL_NET_BIND_LISTEN, sock as U64, unsafe addr as U64, (backlog as I64) as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_net_accept")
+pub fun LinPalNetAccept(listener: I64, outPeer: *CVoid, timeoutNs: I64) -> I64 {
+	Syscall3(SYS_PAL_NET_ACCEPT, listener as U64, unsafe outPeer as U64, timeoutNs as U64) as I64
+}
+
+@NoGc
+@Export("lin_pal_net_connect")
+pub fun LinPalNetConnect(sock: I64, addr: *CVoid, timeoutNs: I64) -> I32 {
+	Syscall3(SYS_PAL_NET_CONNECT, sock as U64, unsafe addr as U64, timeoutNs as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_net_recv")
+pub fun LinPalNetRecv(sock: I64, dst: *U8, cap: USize, outFrom: *CVoid, timeoutNs: I64) -> I64 {
+	Syscall5(
+		SYS_PAL_NET_RECV,
+		sock as U64,
+		unsafe dst as U64,
+		cap as U64,
+		unsafe outFrom as U64,
+		timeoutNs as U64,
+	) as I64
+}
+
+@NoGc
+@Export("lin_pal_net_send")
+pub fun LinPalNetSend(sock: I64, src: *U8, len: USize, to: *CVoid, timeoutNs: I64) -> I64 {
+	Syscall5(
+		SYS_PAL_NET_SEND,
+		sock as U64,
+		unsafe src as U64,
+		len as U64,
+		unsafe to as U64,
+		timeoutNs as U64,
+	) as I64
+}
+
+@NoGc
+@Export("lin_pal_net_setopt")
+pub fun LinPalNetSetopt(sock: I64, opt: U32, val: I64) -> I32 {
+	Syscall3(SYS_PAL_NET_SETOPT, sock as U64, opt as U64, val as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_net_getaddr")
+pub fun LinPalNetGetaddr(sock: I64, peer: I32, outAddr: *CVoid) -> I32 {
+	Syscall3(SYS_PAL_NET_GETADDR, sock as U64, (peer as I64) as U64, unsafe outAddr as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_net_close")
+pub fun LinPalNetClose(sock: I64) -> I32 {
+	Syscall1(SYS_PAL_NET_CLOSE, sock as U64) as I32
+}
+
+@NoGc
+@Export("lin_pal_net_poll")
+pub fun LinPalNetPoll(items: *CVoid, count: USize, timeoutNs: I64) -> I32 {
+	Syscall3(SYS_PAL_NET_POLL, unsafe items as U64, count as U64, timeoutNs as U64) as I32
+}
+
+// ============================================================
+// OS Window ABI (6 symbols: 64..69)
+// ============================================================
+
+@NoGc
+@Export("os_win_create")
+pub fun OsWinCreate(title: *U8, titleLen: USize, width: I32, height: I32) -> I64 {
+	Syscall4(
+		SYS_OS_WIN_CREATE,
+		unsafe title as U64,
+		titleLen as U64,
+		(width as I64) as U64,
+		(height as I64) as U64,
+	) as I64
+}
+
+@NoGc
+@Export("os_win_present_xrgb")
+pub fun OsWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stridePixels: I32) -> I32 {
+	Syscall5(
+		SYS_OS_WIN_PRESENT_XRGB,
+		winId as U64,
+		unsafe pixels as U64,
+		(width as I64) as U64,
+		(height as I64) as U64,
+		(stridePixels as I64) as U64,
+	) as I32
+}
+
+@NoGc
+@Export("os_win_poll_event")
+pub fun OsWinPollEvent(winId: I64, outEvent: *CVoid) -> I32 {
+	Syscall2(SYS_OS_WIN_POLL_EVENT, winId as U64, unsafe outEvent as U64) as I32
+}
+
+@NoGc
+@Export("os_win_set_title")
+pub fun OsWinSetTitle(winId: I64, title: *U8, titleLen: USize) -> I32 {
+	Syscall3(SYS_OS_WIN_SET_TITLE, winId as U64, unsafe title as U64, titleLen as U64) as I32
+}
+
+@NoGc
+@Export("os_win_destroy")
+pub fun OsWinDestroy(winId: I64) -> I32 {
+	Syscall1(SYS_OS_WIN_DESTROY, winId as U64) as I32
+}
+
+@NoGc
+@Export("os_win_get_screen_info")
+pub fun OsWinGetScreenInfo(outInfo: *CVoid) -> I32 {
+	Syscall1(SYS_OS_WIN_GET_SCREEN_INFO, unsafe outInfo as U64) as I32
+}

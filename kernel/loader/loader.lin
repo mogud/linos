@@ -1,0 +1,897 @@
+@file:NoGc
+
+// Pure-Lin GNU `ar` + ELF64 `ET_REL` (x86_64) static loader for LinOS.
+// Dual-mode: compiles cleanly in both `--bare` kernel (x86_64-uefi) and host `lin test`.
+// Implements the contract locked in `lin/docs/porting-new-os.md` §6:
+//   - GNU `ar` (`!<arch>\n`), skips `/` / `//` / `/SYM64/` special members
+//   - ELFCLASS64, ELFDATA2LSB, ET_REL (1), EM_X86_64 (62)
+//   - Zero PT_TLS, zero .tdata / .tbss / SHF_TLS sections
+//   - Page-aligned layout for .text, .rodata, .data, .bss
+//   - Relocations: R_X86_64_64 (1), R_X86_64_PC32 (2), R_X86_64_PLT32 (4)
+//   - Export table for STB_GLOBAL / STB_WEAK defined symbols
+
+import core.ffi { CFunc }
+import core.mem
+
+// --- Public Constants ---
+pub const LOADER_PAGE_SIZE: U64 = 4096u64
+pub const LOADER_MAX_EXPORTS: I64 = 128
+pub const LOADER_EXPORT_NAME_MAX: I64 = 64
+
+pub const LOADER_OK: I32 = 0i32
+pub const LOADER_ERR_BAD_ARG: I32 = -1i32
+pub const LOADER_ERR_BAD_AR: I32 = -2i32
+pub const LOADER_ERR_BAD_ELF: I32 = -3i32
+pub const LOADER_ERR_TLS_FORBIDDEN: I32 = -4i32
+pub const LOADER_ERR_NO_SPACE: I32 = -5i32
+pub const LOADER_ERR_UNRESOLVED: I32 = -6i32
+pub const LOADER_ERR_BAD_RELOC: I32 = -7i32
+pub const LOADER_ERR_RANGE: I32 = -8i32
+pub const LOADER_ERR_TOO_MANY_EXPORTS: I32 = -9i32
+
+// --- Internal ELF64 Constants ---
+const MAX_SECTIONS: I64 = 64
+
+const ELF_CLASS_64: U8 = 2u8
+const ELF_DATA_LSB: U8 = 1u8
+const ET_REL: U16 = 1u16
+const EM_X86_64: U16 = 62u16
+const PT_TLS: U32 = 7u32
+
+const SHT_PROGBITS: U32 = 1u32
+const SHT_SYMTAB: U32 = 2u32
+const SHT_STRTAB: U32 = 3u32
+const SHT_RELA: U32 = 4u32
+const SHT_NOBITS: U32 = 8u32
+
+const SHF_WRITE: U64 = 0x1u64
+const SHF_ALLOC: U64 = 0x2u64
+const SHF_EXECINSTR: U64 = 0x4u64
+const SHF_TLS: U64 = 0x400u64
+
+const SHN_UNDEF: U16 = 0u16
+const SHN_ABS: U16 = 0xFFF1u16
+
+const STB_GLOBAL: U8 = 1u8
+const STB_WEAK: U8 = 2u8
+
+const R_X86_64_64: U32 = 1u32
+const R_X86_64_PC32: U32 = 2u32
+const R_X86_64_PLT32: U32 = 4u32
+
+const SEC_GROUP_NONE: U8 = 0u8
+const SEC_GROUP_TEXT: U8 = 1u8
+const SEC_GROUP_RODATA: U8 = 2u8
+const SEC_GROUP_DATA: U8 = 3u8
+const SEC_GROUP_BSS: U8 = 4u8
+
+// --- Public Structs ---
+@ReprC
+pub struct ExportedSym {
+	pub name: Array[U8, 64]
+	pub nameLen: U32
+	pub pad: U32
+	pub virtAddr: U64
+}
+
+@ReprC
+pub struct LoadedImage {
+	pub virtBase: U64
+	pub totalBytes: U64
+	pub textOff: U64
+	pub textSize: U64
+	pub rodataOff: U64
+	pub rodataSize: U64
+	pub dataOff: U64
+	pub dataSize: U64
+	pub bssOff: U64
+	pub bssSize: U64
+	pub exportCount: U32
+	pub pad: U32
+	pub exports: Array[ExportedSym, 128]
+}
+
+// --- Internal Helpers ---
+struct ArMember {
+	ptr: *U8
+	len: U64
+}
+
+struct SectionLayout {
+	textOff: U64
+	textSize: U64
+	rodataOff: U64
+	rodataSize: U64
+	dataOff: U64
+	dataSize: U64
+	bssOff: U64
+	bssSize: U64
+	totalBytes: U64
+	shoff: U64
+	shentsize: U64
+	shnum: U64
+	shstrndx: U64
+	secOff: Array[U64, 64]
+	secSize: Array[U64, 64]
+	secGroup: Array[U8, 64]
+	secMapped: Array[U8, 64]
+}
+
+@Inline
+fun ReadU8(p: *U8, off: U64) -> U8 {
+	unsafe {
+		*(p + (off as I64))
+	}
+}
+
+@Inline
+fun ReadU16LE(p: *U8, off: U64) -> U16 {
+	let b0 = ReadU8(p, off) as U16
+	let b1 = ReadU8(p, off + 1u64) as U16
+	b0 | (b1 << 8u16)
+}
+
+@Inline
+fun ReadU32LE(p: *U8, off: U64) -> U32 {
+	let b0 = ReadU8(p, off) as U32
+	let b1 = ReadU8(p, off + 1u64) as U32
+	let b2 = ReadU8(p, off + 2u64) as U32
+	let b3 = ReadU8(p, off + 3u64) as U32
+	b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+@Inline
+fun ReadU64LE(p: *U8, off: U64) -> U64 {
+	let lo = ReadU32LE(p, off) as U64
+	let hi = ReadU32LE(p, off + 4u64) as U64
+	lo | (hi << 32u64)
+}
+
+@Inline
+fun WriteU32LE(p: *U8, off: U64, val: U32) {
+	unsafe {
+		*(p + (off as I64)) = (val & 0xFFu32) as U8
+		*(p + ((off + 1u64) as I64)) = ((val >> 8u32) & 0xFFu32) as U8
+		*(p + ((off + 2u64) as I64)) = ((val >> 16u32) & 0xFFu32) as U8
+		*(p + ((off + 3u64) as I64)) = ((val >> 24u32) & 0xFFu32) as U8
+	}
+}
+
+@Inline
+fun WriteU64LE(p: *U8, off: U64, val: U64) {
+	WriteU32LE(p, off, (val & 0xFFFFFFFFu64) as U32)
+	WriteU32LE(p, off + 4u64, ((val >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+@Inline
+fun RangeOk(off: U64, size: U64, limit: U64) -> Bool {
+	if size > limit {
+		return false
+	}
+	off <= limit - size
+}
+
+@Inline
+fun AlignUp(val: U64, align: U64) -> U64 {
+	var a = align
+	if a <= 1u64 {
+		return val
+	}
+	// Ensure power-of-two alignment
+	if (a & (a - 1u64)) != 0u64 {
+		var p = 1u64
+		for p < a && p < (1u64 << 60u64) {
+			p = p << 1u64
+		}
+		a = p
+	}
+	let rem = val & (a - 1u64)
+	if rem == 0u64 {
+		return val
+	}
+	val + (a - rem)
+}
+
+@Inline
+fun IsElfMagic(p: *U8, len: U64) -> Bool {
+	if len < 4u64 {
+		return false
+	}
+	ReadU8(p, 0u64) == 0x7Fu8 &&
+		ReadU8(p, 1u64) == 0x45u8 && // 'E'
+		ReadU8(p, 2u64) == 0x4Cu8 && // 'L'
+		ReadU8(p, 3u64) == 0x46u8    // 'F'
+}
+
+fun CStrLenBounded(strBase: *U8, strSize: U64, nameOff: U64) -> U64 {
+	if nameOff >= strSize {
+		return 0u64
+	}
+	var i: U64 = 0u64
+	let maxLen = strSize - nameOff
+	for i < maxLen {
+		if ReadU8(strBase, nameOff + i) == 0u8 {
+			return i
+		}
+		i += 1u64
+	}
+	maxLen
+}
+
+fun BytesEq(a: *U8, aLen: U64, b: *U8, bLen: U64) -> Bool {
+	if aLen != bLen {
+		return false
+	}
+	var i: U64 = 0u64
+	for i < aLen {
+		if ReadU8(a, i) != ReadU8(b, i) {
+			return false
+		}
+		i += 1u64
+	}
+	true
+}
+
+fun NameEqLit(namePtr: *U8, nameLen: U64, lit: String) -> Bool {
+	let bs = lit.Bytes()
+	let litLen = bs.Len() as U64
+	if nameLen != litLen {
+		return false
+	}
+	var i: U64 = 0u64
+	for i < nameLen {
+		if ReadU8(namePtr, i) != bs[i as I64] {
+			return false
+		}
+		i += 1u64
+	}
+	true
+}
+
+fun NameStartsWithLit(namePtr: *U8, nameLen: U64, prefix: String) -> Bool {
+	let bs = prefix.Bytes()
+	let pLen = bs.Len() as U64
+	if nameLen < pLen {
+		return false
+	}
+	var i: U64 = 0u64
+	for i < pLen {
+		if ReadU8(namePtr, i) != bs[i as I64] {
+			return false
+		}
+		i += 1u64
+	}
+	true
+}
+
+fun ParseArDecimal(hdr: *U8, off: U64, width: U64, outVal: *U64) -> Bool {
+	var val: U64 = 0u64
+	var sawDigit = false
+	var i: U64 = 0u64
+	for i < width {
+		let c = ReadU8(hdr, off + i)
+		if c == 0x20u8 { // ' '
+			if sawDigit {
+				break
+			}
+		} else if c >= 0x30u8 && c <= 0x39u8 {
+			sawDigit = true
+			let d = (c - 0x30u8) as U64
+			if val > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 {
+				return false
+			}
+			val = val * 10u64 + d
+		} else {
+			return false
+		}
+		i += 1u64
+	}
+	if !sawDigit {
+		return false
+	}
+	unsafe {
+		*outVal = val
+	}
+	true
+}
+
+// Parse GNU `ar` archive and return the first embedded ELF64 member.
+fun FindElfMemberInAr(arBytes: *U8, arLen: U64, outMember: *ArMember) -> I32 {
+	if (arBytes as U64) == 0u64 || arLen < 8u64 {
+		return LOADER_ERR_BAD_AR
+	}
+	// Check "!<arch>\n"
+	let magic = "!<arch>\n"
+	let mb = magic.Bytes()
+	var mi = 0
+	for mi < 8 {
+		if ReadU8(arBytes, mi as U64) != mb[mi] {
+			return LOADER_ERR_BAD_AR
+		}
+		mi += 1
+	}
+
+	var off: U64 = 8u64
+	for off < arLen {
+		if !RangeOk(off, 60u64, arLen) {
+			return LOADER_ERR_BAD_AR
+		}
+		let hdr = unsafe (arBytes + (off as I64))
+		if ReadU8(hdr, 58u64) != 0x60u8 || ReadU8(hdr, 59u64) != 0x0Au8 {
+			return LOADER_ERR_BAD_AR
+		}
+		var memberSize: U64 = 0u64
+		if !ParseArDecimal(hdr, 48u64, 10u64, &memberSize) {
+			return LOADER_ERR_BAD_AR
+		}
+		let dataOff = off + 60u64
+		if !RangeOk(dataOff, memberSize, arLen) {
+			return LOADER_ERR_BAD_AR
+		}
+
+		// Skip GNU ar special members: "/" (symbol table), "//" (string table), "/SYM64/"
+		let c0 = ReadU8(hdr, 0u64)
+		let c1 = ReadU8(hdr, 1u64)
+		let isSpecial = c0 == 0x2Fu8 && (c1 == 0x20u8 || c1 == 0x2Fu8 || c1 == 0x53u8)
+		if !isSpecial {
+			let memberPtr = unsafe (arBytes + (dataOff as I64))
+			if IsElfMagic(memberPtr, memberSize) {
+				unsafe {
+					(*outMember).ptr = memberPtr
+					(*outMember).len = memberSize
+				}
+				return LOADER_OK
+			}
+		}
+
+		let paddedSize = if (memberSize & 1u64) != 0u64 {
+			if memberSize == 0xFFFFFFFFFFFFFFFFu64 {
+				return LOADER_ERR_BAD_AR
+			}
+			memberSize + 1u64
+		} else {
+			memberSize
+		}
+		if paddedSize > arLen - dataOff {
+			return LOADER_ERR_BAD_AR
+		}
+		off = dataOff + paddedSize
+	}
+	LOADER_ERR_BAD_AR
+}
+
+// Validate ELF64 ET_REL header, reject PT_TLS / .tdata / .tbss / SHF_TLS, and compute page-aligned layout.
+fun ValidateAndLayoutElf(objPtr: *U8, objLen: U64, outLayout: *SectionLayout) -> I32 {
+	if objLen < 64u64 || !IsElfMagic(objPtr, objLen) {
+		return LOADER_ERR_BAD_ELF
+	}
+	if ReadU8(objPtr, 4u64) != ELF_CLASS_64 || ReadU8(objPtr, 5u64) != ELF_DATA_LSB {
+		return LOADER_ERR_BAD_ELF
+	}
+	let eType = ReadU16LE(objPtr, 16u64)
+	let eMachine = ReadU16LE(objPtr, 18u64)
+	if eType != ET_REL || eMachine != EM_X86_64 {
+		return LOADER_ERR_BAD_ELF
+	}
+
+	let ePhoff = ReadU64LE(objPtr, 32u64)
+	let eShoff = ReadU64LE(objPtr, 40u64)
+	let ePhentsize = ReadU16LE(objPtr, 54u64) as U64
+	let ePhnum = ReadU16LE(objPtr, 56u64) as U64
+	let eShentsize = ReadU16LE(objPtr, 58u64) as U64
+	let eShnum = ReadU16LE(objPtr, 60u64) as U64
+	let eShstrndx = ReadU16LE(objPtr, 62u64) as U64
+
+	// Reject any PT_TLS program header if present.
+	if ePhnum > 0u64 {
+		if ePhentsize < 56u64 {
+			return LOADER_ERR_BAD_ELF
+		}
+		let phTableBytes = ePhnum * ePhentsize
+		if !RangeOk(ePhoff, phTableBytes, objLen) {
+			return LOADER_ERR_BAD_ELF
+		}
+		var pi: U64 = 0u64
+		for pi < ePhnum {
+			let pType = ReadU32LE(objPtr, ePhoff + pi * ePhentsize)
+			if pType == PT_TLS {
+				return LOADER_ERR_TLS_FORBIDDEN
+			}
+			pi += 1u64
+		}
+	}
+
+	if eShnum == 0u64 || eShnum > (MAX_SECTIONS as U64) || eShentsize < 64u64 {
+		return LOADER_ERR_BAD_ELF
+	}
+	if eShstrndx >= eShnum {
+		return LOADER_ERR_BAD_ELF
+	}
+	let shTableBytes = eShnum * eShentsize
+	if !RangeOk(eShoff, shTableBytes, objLen) {
+		return LOADER_ERR_BAD_ELF
+	}
+
+	// Locate .shstrtab for TLS section name checks.
+	let shstrHdrOff = eShoff + eShstrndx * eShentsize
+	let shstrType = ReadU32LE(objPtr, shstrHdrOff + 4u64)
+	let shstrOff = ReadU64LE(objPtr, shstrHdrOff + 24u64)
+	let shstrSize = ReadU64LE(objPtr, shstrHdrOff + 32u64)
+	if shstrType != SHT_STRTAB || !RangeOk(shstrOff, shstrSize, objLen) {
+		return LOADER_ERR_BAD_ELF
+	}
+	let shstrBase = unsafe (objPtr + (shstrOff as I64))
+
+	unsafe {
+		mem.Zero(outLayout as *U8, SizeOf[SectionLayout]())
+		(*outLayout).shoff = eShoff
+		(*outLayout).shentsize = eShentsize
+		(*outLayout).shnum = eShnum
+		(*outLayout).shstrndx = eShstrndx
+	}
+
+	// Pass 1: validate every section header, reject TLS sections, classify allocatable groups.
+	var si: U64 = 0u64
+	for si < eShnum {
+		let shHdr = eShoff + si * eShentsize
+		let shName = ReadU32LE(objPtr, shHdr + 0u64) as U64
+		let shType = ReadU32LE(objPtr, shHdr + 4u64)
+		let shFlags = ReadU64LE(objPtr, shHdr + 8u64)
+		let shOffset = ReadU64LE(objPtr, shHdr + 24u64)
+		let shSize = ReadU64LE(objPtr, shHdr + 32u64)
+
+		if shType != SHT_NOBITS && shType != 0u32 {
+			if !RangeOk(shOffset, shSize, objLen) {
+				return LOADER_ERR_BAD_ELF
+			}
+		}
+
+		if (shFlags & SHF_TLS) != 0u64 {
+			return LOADER_ERR_TLS_FORBIDDEN
+		}
+
+		if shName < shstrSize {
+			let nPtr = unsafe (shstrBase + (shName as I64))
+			let nLen = CStrLenBounded(shstrBase, shstrSize, shName)
+			if NameEqLit(nPtr, nLen, ".tdata") || NameEqLit(nPtr, nLen, ".tbss") ||
+				NameStartsWithLit(nPtr, nLen, ".tdata.") || NameStartsWithLit(nPtr, nLen, ".tbss.") {
+				return LOADER_ERR_TLS_FORBIDDEN
+			}
+
+			var grp: U8 = SEC_GROUP_NONE
+			if (shFlags & SHF_ALLOC) != 0u64 {
+				if shType == SHT_NOBITS {
+					grp = SEC_GROUP_BSS
+				} else if (shFlags & SHF_EXECINSTR) != 0u64 {
+					grp = SEC_GROUP_TEXT
+				} else if (shFlags & SHF_WRITE) != 0u64 {
+					grp = SEC_GROUP_DATA
+				} else {
+					grp = SEC_GROUP_RODATA
+				}
+			} else if NameEqLit(nPtr, nLen, ".text") {
+				grp = SEC_GROUP_TEXT
+			} else if NameEqLit(nPtr, nLen, ".rodata") {
+				grp = SEC_GROUP_RODATA
+			} else if NameEqLit(nPtr, nLen, ".data") {
+				grp = SEC_GROUP_DATA
+			} else if NameEqLit(nPtr, nLen, ".bss") {
+				grp = SEC_GROUP_BSS
+			}
+
+			unsafe {
+				(*outLayout).secSize[si as I64] = shSize
+				(*outLayout).secGroup[si as I64] = grp
+			}
+		}
+		si += 1u64
+	}
+
+	// Pass 2: assign page-aligned base offsets for .text, .rodata, .data, .bss groups.
+	var cursor: U64 = 0u64
+	var g: U8 = SEC_GROUP_TEXT
+	for g <= SEC_GROUP_BSS {
+		var hasAny = false
+		var hasNonEmpty = false
+		si = 0u64
+		for si < eShnum {
+			let grp = unsafe (*outLayout).secGroup[si as I64]
+			if grp == g {
+				hasAny = true
+				if unsafe (*outLayout).secSize[si as I64] > 0u64 {
+					hasNonEmpty = true
+				}
+			}
+			si += 1u64
+		}
+		if hasAny {
+			let groupStart = AlignUp(cursor, LOADER_PAGE_SIZE)
+			var groupCur = groupStart
+			si = 0u64
+			for si < eShnum {
+				let grp = unsafe (*outLayout).secGroup[si as I64]
+				if grp == g {
+					let shHdr = eShoff + si * eShentsize
+					let shAlign = ReadU64LE(objPtr, shHdr + 48u64)
+					let shSize = unsafe (*outLayout).secSize[si as I64]
+					let aligned = AlignUp(groupCur, shAlign)
+					unsafe {
+						(*outLayout).secOff[si as I64] = aligned
+						(*outLayout).secMapped[si as I64] = 1u8
+					}
+					groupCur = aligned + shSize
+				}
+				si += 1u64
+			}
+			let groupRawSize = groupCur - groupStart
+			let groupSpan = if hasNonEmpty {
+				AlignUp(groupRawSize, LOADER_PAGE_SIZE)
+			} else {
+				0u64
+			}
+			unsafe {
+				if g == SEC_GROUP_TEXT {
+					(*outLayout).textOff = groupStart
+					(*outLayout).textSize = groupRawSize
+				} else if g == SEC_GROUP_RODATA {
+					(*outLayout).rodataOff = groupStart
+					(*outLayout).rodataSize = groupRawSize
+				} else if g == SEC_GROUP_DATA {
+					(*outLayout).dataOff = groupStart
+					(*outLayout).dataSize = groupRawSize
+				} else if g == SEC_GROUP_BSS {
+					(*outLayout).bssOff = groupStart
+					(*outLayout).bssSize = groupRawSize
+				}
+			}
+			if hasNonEmpty {
+				cursor = groupStart + groupSpan
+			}
+		}
+		g += 1u8
+	}
+
+	if cursor == 0u64 {
+		cursor = LOADER_PAGE_SIZE
+	}
+	unsafe {
+		(*outLayout).totalBytes = AlignUp(cursor, LOADER_PAGE_SIZE)
+	}
+	LOADER_OK
+}
+
+// Compute the total page-aligned bytes needed to load an `ar` archive containing an ELF64 ET_REL object.
+// Returns 0 if the archive or embedded ELF64 object is invalid.
+pub fun LoaderCalcNeededBytes(arBytes: *U8, arLen: U64) -> U64 {
+	var member = ArMember{ ptr: (0u64 as *U8); len: 0u64 }
+	if FindElfMemberInAr(arBytes, arLen, &member) != LOADER_OK {
+		return 0u64
+	}
+	var layout: SectionLayout = unsafe mem.Uninit[SectionLayout]()
+	if ValidateAndLayoutElf(member.ptr, member.len, &layout) != LOADER_OK {
+		return 0u64
+	}
+	layout.totalBytes
+}
+
+// Load a GNU `ar` archive containing an ELF64 `ET_REL` object into `dstMem[0..dstCap)`
+// relocated for execution at `dstVirtBase`.
+// Returns `LOADER_OK (0)` on success or negative `LOADER_ERR_*` on failure.
+pub fun LoaderLoadEtRel(
+	arBytes: *U8,
+	arLen: U64,
+	dstMem: *U8,
+	dstCap: U64,
+	dstVirtBase: U64,
+	resolveFn: ?CFunc[(*U8, U64, *CVoid) -> U64],
+	resolveCtx: *CVoid,
+	outImage: *LoadedImage,
+) -> I32 {
+	if (arBytes as U64) == 0u64 || (dstMem as U64) == 0u64 || (outImage as U64) == 0u64 {
+		return LOADER_ERR_BAD_ARG
+	}
+
+	var member = ArMember{ ptr: (0u64 as *U8); len: 0u64 }
+	let arRc = FindElfMemberInAr(arBytes, arLen, &member)
+	if arRc != LOADER_OK {
+		return arRc
+	}
+
+	var layout: SectionLayout = unsafe mem.Uninit[SectionLayout]()
+	let layRc = ValidateAndLayoutElf(member.ptr, member.len, &layout)
+	if layRc != LOADER_OK {
+		return layRc
+	}
+
+	if layout.totalBytes > dstCap {
+		return LOADER_ERR_NO_SPACE
+	}
+
+	let objPtr = member.ptr
+	let objLen = member.len
+
+	unsafe {
+		mem.Zero(dstMem, layout.totalBytes as I64)
+		mem.Zero(outImage as *U8, SizeOf[LoadedImage]())
+		(*outImage).virtBase = dstVirtBase
+		(*outImage).totalBytes = layout.totalBytes
+		(*outImage).textOff = layout.textOff
+		(*outImage).textSize = layout.textSize
+		(*outImage).rodataOff = layout.rodataOff
+		(*outImage).rodataSize = layout.rodataSize
+		(*outImage).dataOff = layout.dataOff
+		(*outImage).dataSize = layout.dataSize
+		(*outImage).bssOff = layout.bssOff
+		(*outImage).bssSize = layout.bssSize
+	}
+
+	// Copy mapped PROGBITS sections into dstMem.
+	var si: U64 = 0u64
+	for si < layout.shnum {
+		if layout.secMapped[si as I64] != 0u8 {
+			let shHdr = layout.shoff + si * layout.shentsize
+			let shType = ReadU32LE(objPtr, shHdr + 4u64)
+			let shOffset = ReadU64LE(objPtr, shHdr + 24u64)
+			let shSize = ReadU64LE(objPtr, shHdr + 32u64)
+			if shType != SHT_NOBITS && shSize > 0u64 {
+				let loadOff = layout.secOff[si as I64]
+				if !RangeOk(loadOff, shSize, layout.totalBytes) {
+					return LOADER_ERR_NO_SPACE
+				}
+				unsafe {
+					mem.Copy(dstMem + (loadOff as I64), objPtr + (shOffset as I64), shSize as I64)
+				}
+			}
+		}
+		si += 1u64
+	}
+
+	// Apply all SHT_RELA relocations targeting mapped sections.
+	si = 0u64
+	for si < layout.shnum {
+		let shHdr = layout.shoff + si * layout.shentsize
+		let shType = ReadU32LE(objPtr, shHdr + 4u64)
+		if shType != SHT_RELA {
+			si += 1u64
+			continue
+		}
+		let relaOff = ReadU64LE(objPtr, shHdr + 24u64)
+		let relaSize = ReadU64LE(objPtr, shHdr + 32u64)
+		let symSecIdx = ReadU32LE(objPtr, shHdr + 40u64) as U64
+		let targetSecIdx = ReadU32LE(objPtr, shHdr + 44u64) as U64
+		let relaEnt = ReadU64LE(objPtr, shHdr + 56u64)
+
+		if targetSecIdx >= layout.shnum {
+			return LOADER_ERR_BAD_ELF
+		}
+		if layout.secMapped[targetSecIdx as I64] == 0u8 || relaSize == 0u64 {
+			si += 1u64
+			continue
+		}
+		if relaEnt < 24u64 || (relaSize % relaEnt) != 0u64 {
+			return LOADER_ERR_BAD_ELF
+		}
+		if symSecIdx >= layout.shnum {
+			return LOADER_ERR_BAD_ELF
+		}
+
+		let symHdr = layout.shoff + symSecIdx * layout.shentsize
+		let symType = ReadU32LE(objPtr, symHdr + 4u64)
+		let symOff = ReadU64LE(objPtr, symHdr + 24u64)
+		let symSize = ReadU64LE(objPtr, symHdr + 32u64)
+		let strSecIdx = ReadU32LE(objPtr, symHdr + 40u64) as U64
+		let symEnt = ReadU64LE(objPtr, symHdr + 56u64)
+		if symType != SHT_SYMTAB || symEnt < 24u64 || strSecIdx >= layout.shnum {
+			return LOADER_ERR_BAD_ELF
+		}
+		let symCount = symSize / symEnt
+
+		let strHdr = layout.shoff + strSecIdx * layout.shentsize
+		let strType = ReadU32LE(objPtr, strHdr + 4u64)
+		let strOff = ReadU64LE(objPtr, strHdr + 24u64)
+		let strSize = ReadU64LE(objPtr, strHdr + 32u64)
+		if strType != SHT_STRTAB || !RangeOk(strOff, strSize, objLen) {
+			return LOADER_ERR_BAD_ELF
+		}
+		let strBase = unsafe (objPtr + (strOff as I64))
+
+		let tgtBaseOff = layout.secOff[targetSecIdx as I64]
+		let tgtSize = layout.secSize[targetSecIdx as I64]
+
+		let relaCount = relaSize / relaEnt
+		var ri: U64 = 0u64
+		for ri < relaCount {
+			let entryOff = relaOff + ri * relaEnt
+			let rOffset = ReadU64LE(objPtr, entryOff + 0u64)
+			let rInfo = ReadU64LE(objPtr, entryOff + 8u64)
+			let rAddend = ReadU64LE(objPtr, entryOff + 16u64) as I64
+			let symIdx = (rInfo >> 32u64) as U64
+			let rType = (rInfo & 0xFFFFFFFFu64) as U32
+
+			if symIdx >= symCount {
+				return LOADER_ERR_BAD_ELF
+			}
+			let sEntryOff = symOff + symIdx * symEnt
+			let stName = ReadU32LE(objPtr, sEntryOff + 0u64) as U64
+			let stShndx = ReadU16LE(objPtr, sEntryOff + 6u64)
+			let stValue = ReadU64LE(objPtr, sEntryOff + 8u64)
+
+			var symAddr: U64 = 0u64
+			if symIdx == 0u64 {
+				symAddr = 0u64
+			} else if stShndx == SHN_UNDEF {
+				if stName >= strSize {
+					return LOADER_ERR_BAD_ELF
+				}
+				let nPtr = unsafe (strBase + (stName as I64))
+				let nLen = CStrLenBounded(strBase, strSize, stName)
+				var resolved: U64 = 0u64
+				match resolveFn {
+					.Some(fn) => {
+						resolved = fn(nPtr, nLen, resolveCtx)
+					}
+					.None => {}
+				}
+				if resolved == 0u64 {
+					return LOADER_ERR_UNRESOLVED
+				}
+				symAddr = resolved
+			} else if stShndx == SHN_ABS {
+				symAddr = stValue
+			} else {
+				let shIdx = stShndx as U64
+				if shIdx >= layout.shnum || layout.secMapped[shIdx as I64] == 0u8 {
+					return LOADER_ERR_BAD_ELF
+				}
+				symAddr = dstVirtBase + layout.secOff[shIdx as I64] + stValue
+			}
+
+			let patchOff = tgtBaseOff + rOffset
+			let patchVirt = dstVirtBase + patchOff
+			if rType == R_X86_64_64 {
+				if !RangeOk(rOffset, 8u64, tgtSize) {
+					return LOADER_ERR_BAD_ELF
+				}
+				let finalVal = ((symAddr as I64) + rAddend) as U64
+				WriteU64LE(dstMem, patchOff, finalVal)
+			} else if rType == R_X86_64_PC32 || rType == R_X86_64_PLT32 {
+				if !RangeOk(rOffset, 4u64, tgtSize) {
+					return LOADER_ERR_BAD_ELF
+				}
+				let diff = (symAddr as I64) + rAddend - (patchVirt as I64)
+				if diff < -2147483648 || diff > 2147483647 {
+					return LOADER_ERR_RANGE
+				}
+				WriteU32LE(dstMem, patchOff, (diff as I32) as U32)
+			} else {
+				return LOADER_ERR_BAD_RELOC
+			}
+			ri += 1u64
+		}
+		si += 1u64
+	}
+
+	// Collect exported STB_GLOBAL / STB_WEAK defined symbols from SHT_SYMTAB.
+	si = 0u64
+	for si < layout.shnum {
+		let shHdr = layout.shoff + si * layout.shentsize
+		let shType = ReadU32LE(objPtr, shHdr + 4u64)
+		if shType != SHT_SYMTAB {
+			si += 1u64
+			continue
+		}
+		let symOff = ReadU64LE(objPtr, shHdr + 24u64)
+		let symSize = ReadU64LE(objPtr, shHdr + 32u64)
+		let strSecIdx = ReadU32LE(objPtr, shHdr + 40u64) as U64
+		let symEnt = ReadU64LE(objPtr, shHdr + 56u64)
+		if symEnt < 24u64 || strSecIdx >= layout.shnum {
+			return LOADER_ERR_BAD_ELF
+		}
+		let strHdr = layout.shoff + strSecIdx * layout.shentsize
+		let strOff = ReadU64LE(objPtr, strHdr + 24u64)
+		let strSize = ReadU64LE(objPtr, strHdr + 32u64)
+		let strBase = unsafe (objPtr + (strOff as I64))
+		let symCount = symSize / symEnt
+
+		var sy: U64 = 1u64
+		for sy < symCount {
+			let sOff = symOff + sy * symEnt
+			let stName = ReadU32LE(objPtr, sOff + 0u64) as U64
+			let stInfo = ReadU8(objPtr, sOff + 4u64)
+			let stShndx = ReadU16LE(objPtr, sOff + 6u64)
+			let stValue = ReadU64LE(objPtr, sOff + 8u64)
+			let bind = stInfo >> 4u8
+
+			if (bind == STB_GLOBAL || bind == STB_WEAK) && stShndx != SHN_UNDEF {
+				let shIdx = stShndx as U64
+				if shIdx < layout.shnum && layout.secMapped[shIdx as I64] != 0u8 && stName < strSize {
+					let nPtr = unsafe (strBase + (stName as I64))
+					let nLen = CStrLenBounded(strBase, strSize, stName)
+					if nLen > 0u64 {
+						let idx = unsafe (*outImage).exportCount as I64
+						if idx >= LOADER_MAX_EXPORTS {
+							return LOADER_ERR_TOO_MANY_EXPORTS
+						}
+						if nLen > (LOADER_EXPORT_NAME_MAX as U64) {
+							return LOADER_ERR_BAD_ELF
+						}
+						unsafe {
+							(*outImage).exports[idx].name = Array.Zero()
+							var ci: U64 = 0u64
+							for ci < nLen {
+								(*outImage).exports[idx].name[ci as I64] = ReadU8(nPtr, ci)
+								ci += 1u64
+							}
+							(*outImage).exports[idx].nameLen = nLen as U32
+							(*outImage).exports[idx].pad = 0u32
+							(*outImage).exports[idx].virtAddr = dstVirtBase + layout.secOff[shIdx as I64] + stValue
+							(*outImage).exportCount = (idx + 1) as U32
+						}
+					}
+				}
+			}
+			sy += 1u64
+		}
+		si += 1u64
+	}
+
+	LOADER_OK
+}
+
+// Look up an exported symbol address by raw UTF-8 byte pointer and length. Returns 0 if not found.
+pub fun LoaderFindExport(img: *LoadedImage, name: *U8, nameLen: U64) -> U64 {
+	if (img as U64) == 0u64 || (name as U64) == 0u64 || nameLen == 0u64 {
+		return 0u64
+	}
+	let count = unsafe (*img).exportCount as I64
+	var i: I64 = 0
+	for i < count {
+		let eLen = unsafe (*img).exports[i].nameLen as U64
+		if eLen == nameLen {
+			var matched = true
+			var j: U64 = 0u64
+			for j < eLen {
+				if unsafe (*img).exports[i].name[j as I64] != ReadU8(name, j) {
+					matched = false
+					break
+				}
+				j += 1u64
+			}
+			if matched {
+				return unsafe (*img).exports[i].virtAddr
+			}
+		}
+		i += 1
+	}
+	0u64
+}
+
+// Look up an exported symbol address by Lin String. Returns 0 if not found.
+pub fun LoaderFindExportStr(img: *LoadedImage, name: String) -> U64 {
+	let bs = name.Bytes()
+	let n = bs.Len() as U64
+	if (img as U64) == 0u64 || n == 0u64 {
+		return 0u64
+	}
+	let count = unsafe (*img).exportCount as I64
+	var i: I64 = 0
+	for i < count {
+		let eLen = unsafe (*img).exports[i].nameLen as U64
+		if eLen == n {
+			var matched = true
+			var j: I64 = 0
+			for j < (n as I64) {
+				if unsafe (*img).exports[i].name[j] != bs[j] {
+					matched = false
+					break
+				}
+				j += 1
+			}
+			if matched {
+				return unsafe (*img).exports[i].virtAddr
+			}
+		}
+		i += 1
+	}
+	0u64
+}

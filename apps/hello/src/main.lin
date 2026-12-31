@@ -1,0 +1,187 @@
+// LinOS M1 Ring 3 managed demo app (`HELLO.A`).
+// Exercises Lin's GC (String, List[String], concatenation), console output,
+// monotonic clock, and the OS Window ABI (`os_win_*`).
+
+const LIN_PAL_CLOCK_MONOTONIC: I32 = 0i32
+const WIN_EVT_KEY_DOWN: U32 = 1u32
+const WIN_EVT_CLOSE: U32 = 6u32
+
+const WIN_W: I32 = 320i32
+const WIN_H: I32 = 200i32
+
+@ReprC
+struct ScreenInfo {
+	width: U32
+	height: U32
+	stridePixels: U32
+	pixelFormat: U32
+}
+
+@ReprC
+struct WinEvent {
+	kind: U32
+	code: U32
+	ch: U32
+	mods: U32
+	x: I32
+	y: I32
+	reserved0: U32
+	reserved1: U32
+}
+
+@Extern("os_win_get_screen_info")
+unsafe fun OsWinGetScreenInfo(outInfo: *ScreenInfo) -> I32
+
+@Extern("os_win_create")
+unsafe fun OsWinCreate(title: *U8, titleLen: USize, width: I32, height: I32) -> I64
+
+@Extern("os_win_present_xrgb")
+unsafe fun OsWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stridePixels: I32) -> I32
+
+@Extern("os_win_poll_event")
+unsafe fun OsWinPollEvent(winId: I64, outEvent: *WinEvent) -> I32
+
+@Extern("os_win_destroy")
+unsafe fun OsWinDestroy(winId: I64) -> I32
+
+@Extern("lin_pal_clock_ns")
+unsafe fun LinPalClockNs(kind: I32) -> I64
+
+@Extern("lin_pal_sleep_ns")
+unsafe fun LinPalSleepNs(ns: I64)
+
+fun RenderCard(pixels: *U32, frame: I32) {
+	let w = WIN_W
+	let h = WIN_H
+	var y: I32 = 0i32
+	for y < h {
+		let rowOff = (y * w) as I64
+		var x: I32 = 0i32
+		for x < w {
+			var col: U32 = 0x001E293Bu32
+			// Crisp outer frame
+			if x < 4i32 || x >= w - 4i32 || y < 4i32 || y >= h - 4i32 {
+				col = 0x0038BDF8u32
+			} else if y < 32i32 {
+				// Accent header banner
+				let t = ((x + frame * 3i32) & 0xFFi32) as U32
+				col = (0x000EA5E9u32 & 0x00FFFF00u32) | (0x00000080u32 + (t >> 1u32))
+			} else {
+				// Diagonal animated colorful stripes card
+				let band = ((x + y + frame * 4i32) / 16i32) % 6i32
+				if band == 0i32 {
+					col = 0x000F172Au32
+				} else if band == 1i32 {
+					col = 0x003B82F6u32
+				} else if band == 2i32 {
+					col = 0x0010B981u32
+				} else if band == 3i32 {
+					col = 0x00F59E0Bu32
+				} else if band == 4i32 {
+					col = 0x00EF4444u32
+				} else {
+					col = 0x008B5CF6u32
+				}
+				// Inner centered white badge
+				if x >= 88i32 && x < 232i32 && y >= 76i32 && y < 124i32 {
+					if x < 92i32 || x >= 228i32 || y < 80i32 || y >= 120i32 {
+						col = 0x00F8FAFCu32
+					} else {
+						col = 0x001E293Bu32
+					}
+				}
+			}
+			unsafe {
+				*(pixels + rowOff + (x as I64)) = col
+			}
+			x += 1i32
+		}
+		y += 1i32
+	}
+}
+
+pub fun Main() {
+	// Exercise GC allocations: List[String] + dynamic concatenation + formatting.
+	var items: List[String] = []
+	items.Push("pure-Lin")
+	items.Push("Ring-3")
+	items.Push("GC-active")
+	var summary = "HELLO_GC:"
+	var i = 0
+	for i < items.Len() {
+		if i > 0 {
+			summary = summary + ","
+		}
+		summary = summary + items[i]
+		i += 1
+	}
+	Println(summary)
+
+	var scr = ScreenInfo{ width: 0u32; height: 0u32; stridePixels: 0u32; pixelFormat: 0u32 }
+	let scrRc = unsafe OsWinGetScreenInfo(&scr)
+	if scrRc == 0i32 {
+		Println("HELLO_SCREEN: " + (scr.width as I64).ToString() + "x" + (scr.height as I64).ToString())
+	}
+
+	let title = "LinOS Hello App"
+	var winId: I64 = -1
+	fixed (title) {
+		winId = unsafe OsWinCreate(title.AsPtr(), title.Len() as USize, WIN_W, WIN_H)
+	}
+
+	if winId >= 1 {
+		var fb: List[U32] = []
+		let pixelCount = (WIN_W * WIN_H) as I64
+		var p: I64 = 0
+		for p < pixelCount {
+			fb.Push(0u32)
+			p += 1
+		}
+
+		// Render initial frame and announce readiness
+		fixed (fb) {
+			let ptr = fb.AsPtr()
+			RenderCard(ptr, 0i32)
+			_ = unsafe OsWinPresentXrgb(winId, ptr, WIN_W, WIN_H, WIN_W)
+		}
+		Println("LINOS_HELLO_WINDOW_READY")
+
+		// Keep window visible & animated for ~1.2s while polling events so
+		// screenshots capture it and headless CI proceeds cleanly.
+		let startNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
+		let durationNs: I64 = 1200000000
+		var frame: I32 = 1i32
+		var evt = WinEvent{
+			kind: 0u32
+			code: 0u32
+			ch: 0u32
+			mods: 0u32
+			x: 0i32
+			y: 0i32
+			reserved0: 0u32
+			reserved1: 0u32
+		}
+		for frame <= 60i32 {
+			let got = unsafe OsWinPollEvent(winId, &evt)
+			if got > 0i32 && (evt.kind == WIN_EVT_CLOSE || evt.kind == WIN_EVT_KEY_DOWN) {
+				break
+			}
+			fixed (fb) {
+				let ptr = fb.AsPtr()
+				RenderCard(ptr, frame)
+				_ = unsafe OsWinPresentXrgb(winId, ptr, WIN_W, WIN_H, WIN_W)
+			}
+			unsafe LinPalSleepNs(25000000)
+			let nowNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
+			if startNs > 0 && nowNs > startNs && (nowNs - startNs) >= durationNs {
+				break
+			}
+			frame += 1i32
+		}
+		_ = unsafe OsWinDestroy(winId)
+	} else {
+		Println("LINOS_HELLO_WINDOW_SKIPPED")
+	}
+
+	Println("HELLO_FROM_RING3_OK")
+}
