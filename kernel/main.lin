@@ -1,7 +1,7 @@
 @file:Bare
 
-// LinOS M3 Kernel Entry — wires boot, mm, arch (SSE/FXSAVE64/threads), proc,
-// timer, input, gfx, wm, PCI/VirtIO-blk, FAT32 (37/47 PAL), loader, and shell.
+// LinOS M4 Kernel Entry — wires boot, mm, arch (SSE/FXSAVE64/threads), proc,
+// timer, input, gfx, wm, PCI/VirtIO-blk+net, FAT32, TCP/IP (47/47 PAL), loader, and shell.
 // Owned exclusively by Coordinator.
 
 import core.ffi { CFunc }
@@ -16,17 +16,20 @@ import kernel.fs
 import kernel.gfx
 import kernel.loader
 import kernel.mm
+import kernel.net
 import kernel.proc
 import kernel.wm
 
 unsafe var gBootInfo: abi.BootInfo = mem.Uninit[abi.BootInfo]()
 unsafe var gHooks: abi.KernelHooks = mem.Uninit[abi.KernelHooks]()
 unsafe var gDiskOps: abi.DiskBlockOps = mem.Uninit[abi.DiskBlockOps]()
+unsafe var gNetOps: abi.NetDeviceOps = mem.Uninit[abi.NetDeviceOps]()
 unsafe var gPalImage: loader.LoadedImage = mem.Uninit[loader.LoadedImage]()
 unsafe var gPalPhys: U64 = 0u64
 unsafe var gPalSize: U64 = 0u64
 unsafe var gPalReady: Bool = false
 unsafe var gDiskReady: Bool = false
+unsafe var gNetReady: Bool = false
 unsafe var gNextPid: U64 = 1u64
 unsafe var gAppImage: loader.LoadedImage = mem.Uninit[loader.LoadedImage]()
 unsafe var gCmdBuf: Array[U8, 128] = Array.Zero()
@@ -43,6 +46,8 @@ unsafe var gShellArgvBuf: Array[U8, 256] = Array.Zero()
 const WIN_POOL_BYTES: U64 = 16u64 * 1024u64 * 1024u64 // 16 MiB for app windows
 const VIRTIO_VQ_PAGES: U64 = 4u64 // 16 KiB legacy virtqueue
 const VIRTIO_SCRATCH_PAGES: U64 = 2u64 // 8 KiB req header + status + 4 KiB bounce
+const VIRTIO_NET_VQ_PAGES: U64 = 4u64 // 16 KiB per RX/TX virtqueue
+const VIRTIO_NET_POOL_PAGES: U64 = 32u64 // 128 KiB RX/TX frame buffers
 
 @NoGc
 @PanicHandler
@@ -882,6 +887,107 @@ fun CmdRun(restPtr: *U8, restLen: U64) {
 }
 
 @NoGc
+fun RunNamedAppWithArgs(appPath: String, argv0: String, restPtr: *U8, restLen: U64) {
+	unsafe {
+		let a0 = argv0.Bytes()
+		var avLen: U64 = 0u64
+		var i = 0
+		for i < a0.Len() && avLen + 1u64 < 255u64 {
+			gShellArgvBuf[avLen as I64] = a0[i]
+			avLen = avLen + 1u64
+			i += 1
+		}
+		gShellArgvBuf[avLen as I64] = 0u8
+		avLen = avLen + 1u64
+
+		var pos: U64 = 0u64
+		for pos < restLen {
+			pos = SkipSpaces(restPtr, restLen, pos)
+			if pos >= restLen {
+				break
+			}
+			let tokEnd = NextTokenEnd(restPtr, restLen, pos)
+			let tokLen = tokEnd - pos
+			if avLen + tokLen + 1u64 <= 256u64 {
+				var k: U64 = 0u64
+				for k < tokLen {
+					gShellArgvBuf[(avLen + k) as I64] = *(restPtr + ((pos + k) as I64))
+					k = k + 1u64
+				}
+				gShellArgvBuf[(avLen + tokLen) as I64] = 0u8
+				avLen = avLen + tokLen + 1u64
+			}
+			pos = tokEnd
+		}
+
+		let pbs = appPath.Bytes()
+		var appPhys: U64 = 0u64
+		var appPages: U64 = 0u64
+		var initRip: U64 = 0u64
+		var entryRip: U64 = 0u64
+		var shutdownRip: U64 = 0u64
+		var rc: I32 = -1i32
+		fixed (pbs) {
+			rc = LoadAppFromDisk(pbs.AsPtr(), pbs.Len() as U64, &appPhys, &appPages, &initRip, &entryRip, &shutdownRip)
+		}
+		if rc != 0i32 {
+			wm.WmConsoleWriteStr(argv0)
+			wm.WmConsoleWriteStr(": failed to load (")
+			LogI64(rc as I64)
+			wm.WmConsoleWriteStr(")\n")
+			return
+		}
+		var res: abi.ProcRunResult = mem.Uninit[abi.ProcRunResult]()
+		fixed (pbs) {
+			res = RunLoadedApp(pbs.AsPtr(), pbs.Len() as U64, appPhys, appPages, initRip, entryRip, shutdownRip, &gShellArgvBuf[0], avLen)
+		}
+		if res.status == abi.PROC_EXIT_FAULT {
+			ReportFault(argv0, res)
+		} else {
+			wm.WmConsoleWriteStr("[")
+			wm.WmConsoleWriteStr(argv0)
+			wm.WmConsoleWriteStr("] status=")
+			LogI64(res.status as I64)
+			wm.WmConsoleWriteStr(" exit=")
+			LogI64(res.exitCode as I64)
+			wm.WmConsoleWriteStr("\n")
+		}
+	}
+}
+
+@NoGc
+fun PrintIpInfo() {
+	if unsafe !gNetReady {
+		LogLine("net: not mounted")
+		return
+	}
+	let ip = net.NetGetLocalIp()
+	var mac: Array[U8, 6] = Array.Zero()
+	unsafe net.NetGetMac(&mac[0])
+	let hex = b"0123456789ABCDEF"
+	wm.WmConsoleWriteStr("IP: ")
+	LogU64(((ip >> 24u32) & 0xFFu32) as U64)
+	wm.WmConsoleWriteStr(".")
+	LogU64(((ip >> 16u32) & 0xFFu32) as U64)
+	wm.WmConsoleWriteStr(".")
+	LogU64(((ip >> 8u32) & 0xFFu32) as U64)
+	wm.WmConsoleWriteStr(".")
+	LogU64((ip & 0xFFu32) as U64)
+	wm.WmConsoleWriteStr("  GW: 10.0.2.2  DNS: 10.0.2.3  MAC: ")
+	var i = 0
+	for i < 6 {
+		let b = mac[i]
+		var pair: Array[U8, 2] = [hex[((b >> 4u8) & 0x0Fu8) as I64], hex[(b & 0x0Fu8) as I64]]
+		unsafe { _ = wm.WmConsoleWrite(0i32, &pair[0], 2u64) }
+		if i < 5 {
+			wm.WmConsoleWriteStr(":")
+		}
+		i += 1
+	}
+	wm.WmConsoleWriteStr("\n")
+}
+
+@NoGc
 fun HandleCommand(ptr: *U8, len: U64) {
 	let cStart = SkipSpaces(ptr, len, 0u64)
 	if cStart >= len {
@@ -895,7 +1001,9 @@ fun HandleCommand(ptr: *U8, len: U64) {
 	let restLen = len - restStart
 
 	if BytesEqLit(cmdPtr, cmdLen, "help") {
-		LogLine("Commands: help ls cat cd pwd mkdir rm write run scope lin hello fault fs_test proc_test thread_test mem clear")
+		LogLine("Commands: help ip ls cat cd pwd mkdir rm write run scope browser fetch lin net_test thread_test hello fault fs_test proc_test mem clear")
+	} else if BytesEqLit(cmdPtr, cmdLen, "ip") {
+		PrintIpInfo()
 	} else if BytesEqLit(cmdPtr, cmdLen, "pwd") {
 		unsafe {
 			_ = wm.WmConsoleWrite(0i32, &gShellCwd[0], gShellCwdLen)
@@ -969,6 +1077,12 @@ fun HandleCommand(ptr: *U8, len: U64) {
 		wm.WmConsoleWriteStr(" exit=")
 		LogI64(res.exitCode as I64)
 		wm.WmConsoleWriteStr("\n")
+	} else if BytesEqLit(cmdPtr, cmdLen, "net_test") {
+		RunNamedAppWithArgs("/apps/net_test.a", "net_test", restPtr, restLen)
+	} else if BytesEqLit(cmdPtr, cmdLen, "fetch") {
+		RunNamedAppWithArgs("/apps/fetch.a", "fetch", restPtr, restLen)
+	} else if BytesEqLit(cmdPtr, cmdLen, "browser") {
+		RunNamedAppWithArgs("/apps/browser.a", "browser", restPtr, restLen)
 	} else if BytesEqLit(cmdPtr, cmdLen, "scope") {
 		// Runs /apps/rv32.a /apps/scope.elf
 		let cmd = b"rv32.a /apps/scope.elf"
@@ -1145,7 +1259,23 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 			boot.SerialWriteLine("PCI_VIRTIO_BLK_MISSING")
 		}
 
-		// 4. Populate cross-module KernelHooks (30/47 PAL + 6 os_win_*) & init arch/proc
+		// 3b. PCI + VirtIO-net + pure-Lin TCP/IP stack
+		let rxVqPhys = mm.PmmAllocPages(VIRTIO_NET_VQ_PAGES)
+		let txVqPhys = mm.PmmAllocPages(VIRTIO_NET_VQ_PAGES)
+		let netPoolPhys = mm.PmmAllocPages(VIRTIO_NET_POOL_PAGES)
+		if rxVqPhys != 0u64 && txVqPhys != 0u64 && netPoolPhys != 0u64 && virtio.VirtioNetInit(rxVqPhys, txVqPhys, netPoolPhys) {
+			boot.SerialWriteLine("PCI_VIRTIO_NET_OK")
+			if virtio.VirtioNetGetOps(&gNetOps) && net.NetMount(&gNetOps, .Some(CFunc.Of(timer.TimerClockNs))) {
+				gNetReady = true
+				boot.SerialWriteLine("NET_STACK_OK")
+			} else {
+				boot.SerialWriteLine("NET_STACK_FAIL")
+			}
+		} else {
+			boot.SerialWriteLine("PCI_VIRTIO_NET_MISSING")
+		}
+
+		// 4. Populate cross-module KernelHooks (47/47 PAL + 6 os_win_*) & init arch/proc
 		gHooks = abi.KernelHooks{
 			serialWrite: .Some(CFunc.Of(boot.SerialWriteBytes))
 			consoleWrite: .Some(CFunc.Of(wm.WmConsoleWrite))
@@ -1173,23 +1303,23 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 			fsSeek: .Some(CFunc.Of(fs.FsSeek))
 			fsSync: .Some(CFunc.Of(fs.FsSync))
 			loadAppFromPath: .Some(CFunc.Of(LoadAppFromDisk))
-			netOpen: .None
-			netBindListen: .None
-			netAccept: .None
-			netConnect: .None
-			netRecv: .None
-			netSend: .None
-			netSetopt: .None
-			netGetaddr: .None
-			netClose: .None
-			netPoll: .None
-			netTick: .None
+			netOpen: .Some(CFunc.Of(net.NetOpen))
+			netBindListen: .Some(CFunc.Of(net.NetBindListen))
+			netAccept: .Some(CFunc.Of(net.NetAccept))
+			netConnect: .Some(CFunc.Of(net.NetConnect))
+			netRecv: .Some(CFunc.Of(net.NetRecv))
+			netSend: .Some(CFunc.Of(net.NetSend))
+			netSetopt: .Some(CFunc.Of(net.NetSetopt))
+			netGetaddr: .Some(CFunc.Of(net.NetGetaddr))
+			netClose: .Some(CFunc.Of(net.NetClose))
+			netPoll: .Some(CFunc.Of(net.NetPoll))
+			netTick: .Some(CFunc.Of(net.NetTick))
 		}
 		arch.ArchInit(&gBootInfo, &gHooks)
 		proc.ProcInit()
 		arch.ArchEnableInterrupts()
 
-		LogLine("LinOS v0.3 (pure Lin | Ring 3 | FAT32 | Threads | 37/47 PAL)")
+		LogLine("LinOS v0.4 (pure Lin | Ring 3 | 47/47 PAL | FAT32 | TCP/IP | TLS 1.3)")
 		PrintMemInfo()
 		boot.SerialWriteLine("LINOS_KERNEL_INIT_OK")
 		wm.WmRenderFrame()
@@ -1257,14 +1387,28 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 				LogI64(thrRes.exitCode as I64)
 				wm.WmConsoleWriteStr("\n")
 			}
+
+			let netRes = RunAppFromDiskOrEsp("/apps/net_test.a", "NET_TEST.A", 0 as I64 as *U8, 0u64)
+			if netRes.status == abi.PROC_EXIT_CLEAN && netRes.exitCode == 0i32 {
+				LogLine("LINOS_NET_TEST_OK")
+			} else {
+				wm.WmConsoleWriteStr("LINOS_NET_TEST_FAIL status=")
+				LogI64(netRes.status as I64)
+				wm.WmConsoleWriteStr(" exit=")
+				LogI64(netRes.exitCode as I64)
+				wm.WmConsoleWriteStr("\n")
+			}
 		}
 
-		LogLine("LINOS_M3_SELF_TEST_PASS")
-		LogLine("Type 'help', 'scope', 'lin --version', or 'ls /apps'.")
+		LogLine("LINOS_M4_SELF_TEST_PASS")
+		LogLine("Type 'help', 'ip', 'browser https://...', 'fetch <url>', or 'scope'.")
 		wm.WmRenderFrame()
 
 		// 7. Interactive desktop & disk shell loop
 		for true {
+			if gNetReady {
+				net.NetTick()
+			}
 			wm.WmTick()
 			let cmdLen = wm.WmPollTerminalCommand(&gCmdBuf[0], 128u64)
 			if cmdLen > 0u64 {
