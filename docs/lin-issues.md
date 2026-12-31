@@ -12,7 +12,7 @@
 
 | ID | Severity | Category | Status | Summary |
 |---|---|---|---|---|
-| `LIN-001` | High | Bug (Codegen/Lowering) | Open | `if let .Some(fn) = opt` skips `.Some` branch for `?CFunc[...]` |
+| `LIN-001` | High | Bug (Codegen/Lowering) | Open | Bare `if let f = cb` on `?CFunc[...]` compiles cleanly but silently skips body |
 | `LIN-002` | High | Bare Runtime Gap | Open | `--bare` emits calls to missing `lin_list_check_bounds` and `lin_str_byte_at` |
 | `LIN-003` | Medium | Inline Asm Gap | Open | `x86_64` `asm { ... }` lacks `call reg`, `jmp reg`, and `lea reg, [rip + disp]` |
 | `LIN-004` | Low | Frontend / Ergonomics | Open | `&s.arrField[i]` fails with `SEM010: target is not an addressable lvalue` |
@@ -20,27 +20,45 @@
 
 ---
 
-## `LIN-001` — `if let .Some(fn) = opt` skips `.Some` branch for `?CFunc[...]`
+## `LIN-001` — Bare `if let f = cb` on `?CFunc[...]` compiles without error but silently skips body
 
-- **Severity**: High (silent wrong control flow)
+- **Severity**: High (silent wrong control flow — compiles cleanly instead of rejecting or unwrapping!)
 - **Found in**: M1 (`kernel/loader/loader.lin`, `LoaderLoadEtRel`)
-- **Affected targets**: Observed on `x86_64` (`lin test` host & `x86_64-uefi --bare`)
-- **Symptom**: When passing `.Some(CFunc.Of(MyFunc))` into a parameter of type `?CFunc[(*U8, U64, *CVoid) -> U64]`, `if let .Some(fn) = resolveFn { ... }` skips the `.Some` body entirely without executing `fn`.
-- **Minimal repro**:
+- **Affected targets**: All targets (reproduced with `lin run` on `x86_64-windows` and `lin test` on `kernel/loader`)
+- **Symptom**:
+  - For `?I64`, bare `if let x = opt { return x }` is properly rejected with `error[SEM011]: return type mismatch: expected I64, got Option__I64`.
+  - For `?CFunc[...]`, **bare `if let f = cb { res = f(v) }` (without `.Some(...)`)** compiles with 0 errors and accepts `f(v)` as a call, **yet silently skips the body at runtime** (returns `-1` instead of `42`).
+  - Explicit `if let .Some(f) = cb` and `match cb { .Some(f) => ... .None => {} }` both work correctly (`42`).
+- **Minimal repro (verified: prints `bare_cfunc=-1` and `some_cfunc=42`)**:
   ```lin
   import core.ffi { CFunc }
 
   fun Helper(x: I64) -> I64 { x + 1 }
 
-  fun CallOpt(cb: ?CFunc[(I64) -> I64], v: I64) -> I64 {
-      if let .Some(f) = cb {
-          return f(v) // skipped in 0.23.0-dev
+  fun WithBareIfLet(cb: ?CFunc[(I64) -> I64], v: I64) -> I64 {
+      var res: I64 = -1
+      if let f = cb {
+          res = f(v) // BUG: compiles cleanly, silently skipped at runtime!
       }
-      -1
+      res
+  }
+
+  fun WithSomeIfLet(cb: ?CFunc[(I64) -> I64], v: I64) -> I64 {
+      var res: I64 = -1
+      if let .Some(f) = cb {
+          res = f(v) // OK: executes and returns 42
+      }
+      res
+  }
+
+  pub fun Main() {
+      let cb: ?CFunc[(I64) -> I64] = .Some(CFunc.Of(Helper))
+      Println("bare_cfunc=" + WithBareIfLet(cb, 41).ToString()) // -1
+      Println("some_cfunc=" + WithSomeIfLet(cb, 41).ToString()) // 42
   }
   ```
-- **Current workaround in LinOS**: Always unwrap `?CFunc[...]` with `match opt { .Some(f) => ... .None => ... }` (`kernel/loader/loader.lin:728-733`).
-- **Suggested upstream fix**: Check nullable function-pointer (`?CFunc`) lowering in `if let` pattern matching vs `match`, and add a regression test covering `.Some(CFunc.Of(...))` and `.None` in both host and `--bare` modes.
+- **Current workaround in LinOS**: Always write explicit `if let .Some(f) = cb` or `match cb { .Some(f) => ... .None => {} }` (`kernel/loader/loader.lin`).
+- **Suggested upstream fix**: In `if let` semantic checking & lowering, either reject bare `if let f = cb` on `?CFunc[...]` consistently with `?I64` (`SEM011` / diagnostic suggesting `.Some(f)`), or fix the runtime tag check if bare `if let` is intended to unwrap `?CFunc` (currently typechecker unwraps it while codegen checks a non-matching tag!).
 
 ---
 
