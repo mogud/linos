@@ -59,10 +59,51 @@ pub fun ArchGetHooks() -> *abi.KernelHooks {
 }
 
 @NoGc
+pub fun ArchEnableSse() {
+	// CR0: clear EM (bit 2) and TS (bit 3), set MP (bit 1)
+	// CR4: set OSFXSR (bit 9) and OSXMMEXCPT (bit 10)
+	// Kernel stays --soft-float (0 XMM/YMM/ZMM); Ring 3 apps may use SSE.
+	unsafe {
+		asm("rax") {
+			mov rax, cr0
+			and rax, -13
+			or rax, 2
+			mov cr0, rax
+			mov rax, cr4
+			or rax, 0x600
+			mov cr4, rax
+		}
+	}
+}
+
+@NoGc
+pub fun ArchFxSave(buf16: *U8) {
+	let addr = buf16 as U64
+	unsafe {
+		asm(addr, "rax") {
+			mov rax, ${addr}
+			.byte 0x48, 0x0F, 0xAE, 0x00
+		}
+	}
+}
+
+@NoGc
+pub fun ArchFxRstor(buf16: *U8) {
+	let addr = buf16 as U64
+	unsafe {
+		asm(addr, "rax") {
+			mov rax, ${addr}
+			.byte 0x48, 0x0F, 0xAE, 0x08
+		}
+	}
+}
+
+@NoGc
 pub fun ArchInit(bootInfo: *abi.BootInfo, hooks: *abi.KernelHooks) {
 	_ = bootInfo
 	ArchDisableInterrupts()
 	ArchSetHooks(hooks)
+	ArchEnableSse()
 
 	let initialRsp0 = unsafe {
 		((&gArchKernelStack[0] as U64) + 16384u64) & 0xFFFFFFFFFFFFFFF0u64

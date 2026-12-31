@@ -67,6 +67,17 @@ pub struct ProcSyscallCallbacks {
 	pub procSpawn: ?CFunc[(U64) -> I64]
 	pub procWait: ?CFunc[(I64, I32, U64) -> I32]
 	pub procKill: ?CFunc[(I64) -> I32]
+
+	pub stackBounds: ?CFunc[(U64, U64) -> I32]
+	pub onYield: ?CFunc[() -> Unit]
+	pub onSleepNs: ?CFunc[(I64) -> Unit]
+
+	pub threadSpawn: ?CFunc[(U64, U64, U64) -> I64]
+	pub threadJoin: ?CFunc[(U64) -> I32]
+	pub futexWait: ?CFunc[(U64, I64, I64) -> I32]
+	pub futexWake: ?CFunc[(U64, I32) -> I32]
+	pub tlsGet: ?CFunc[(U32) -> U64]
+	pub tlsSet: ?CFunc[(U32, U64) -> Unit]
 }
 
 unsafe var gProcCb: ProcSyscallCallbacks = mem.Uninit[ProcSyscallCallbacks]()
@@ -350,17 +361,39 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 		} else if nr == abi.SYS_PAL_RANDOM_BYTES {
 			ret = HandlePalRandomBytes(cr3, a0, a1)
 		} else if nr == abi.SYS_PAL_STACK_BOUNDS {
-			ret = HandlePalStackBounds(cr3, a0, a1)
+			if !mm.VmmIsUserRangeMapped(cr3, a0, 8u64, true) ||
+					!mm.VmmIsUserRangeMapped(cr3, a1, 8u64, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.stackBounds {
+					.Some(cb) => {
+						ret = cb(a0, a1) as I64
+					}
+					.None => {
+						ret = HandlePalStackBounds(cr3, a0, a1)
+					}
+				}
+			}
 		} else if nr == abi.SYS_PAL_YIELD {
-			match gArchHooks.pumpUi {
+			match gProcCb.onYield {
 				.Some(cb) => cb()
-				.None => {}
+				.None => {
+					match gArchHooks.pumpUi {
+						.Some(cb2) => cb2()
+						.None => {}
+					}
+				}
 			}
 			ret = 0
 		} else if nr == abi.SYS_PAL_SLEEP_NS {
-			match gArchHooks.sleepNs {
+			match gProcCb.onSleepNs {
 				.Some(cb) => cb(a0 as I64)
-				.None => {}
+				.None => {
+					match gArchHooks.sleepNs {
+						.Some(cb2) => cb2(a0 as I64)
+						.None => {}
+					}
+				}
 			}
 			ret = 0
 		// --- Tier 1 FS PAL (10..20) ---
@@ -615,10 +648,74 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 					ret = abi.LIN_PAL_ERR_UNSUPPORTED
 				}
 			}
-		// --- Tier 1 Threads / Net PAL (30..46) ---
+		// --- Tier 1 Threads PAL (30..36) ---
+		} else if nr == abi.SYS_PAL_THREAD_SPAWN {
+			if a0 == 0u64 || (a0 >> 48u64) != 0u64 {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.threadSpawn {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_THREAD_JOIN {
+			match gProcCb.threadJoin {
+				.Some(cb) => {
+					ret = cb(a0) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
 		} else if nr == abi.SYS_PAL_CPU_COUNT {
 			ret = 1
-		} else if nr >= 30u64 && nr <= 46u64 {
+		} else if nr == abi.SYS_PAL_FUTEX_WAIT {
+			if !mm.VmmIsUserRangeMapped(cr3, a0, 8u64, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.futexWait {
+					.Some(cb) => {
+						ret = cb(a0, a1 as I64, a2 as I64) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FUTEX_WAKE {
+			match gProcCb.futexWake {
+				.Some(cb) => {
+					ret = cb(a0, a1 as I32) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_TLS_GET {
+			match gProcCb.tlsGet {
+				.Some(cb) => {
+					ret = cb(a0 as U32) as I64
+				}
+				.None => {
+					ret = 0
+				}
+			}
+		} else if nr == abi.SYS_PAL_TLS_SET {
+			match gProcCb.tlsSet {
+				.Some(cb) => {
+					cb(a0 as U32, a1)
+					ret = 0
+				}
+				.None => {
+					ret = 0
+				}
+			}
+		// --- Tier 1 Net PAL (37..46) ---
+		} else if nr >= 37u64 && nr <= 46u64 {
 			ret = abi.LIN_PAL_ERR_UNSUPPORTED
 		// --- OS Window ABI (64..69) ---
 		} else if nr == abi.SYS_OS_WIN_CREATE {
