@@ -1,0 +1,1375 @@
+@file:Bare
+
+// LinOS dark-slate desktop compositor, interactive terminal window,
+// and OS Window ABI backend (os_win_create / present_xrgb / poll_event /
+// set_title / destroy / get_screen_info).
+
+import core.mem
+import kernel.abi
+import kernel.boot
+import kernel.drivers.input
+import kernel.drivers.timer
+import kernel.gfx
+
+// --- Layout Constants ---
+const TOP_BAR_H: I32 = 28i32
+const TITLE_H: I32 = 26i32
+const CLOSE_BTN_W: I32 = 20i32
+const CLOSE_BTN_H: I32 = 18i32
+const MAX_WINDOWS: I64 = 8
+const MAX_Z_SLOTS: I64 = 9 // 0 = built-in Terminal, 1..8 = app windows
+const WIN_TITLE_CAP: I64 = 64
+const WIN_EVT_Q_CAP: I64 = 64
+
+// --- Palette (0x00RRGGBB) ---
+const COL_DESK_TOP: U32 = 0x0B1220u32
+const COL_DESK_BOT: U32 = 0x162033u32
+const COL_DESK_DOT: U32 = 0x1E293Bu32
+const COL_TOPBAR_BG: U32 = 0x1E293Bu32
+const COL_TOPBAR_LINE: U32 = 0x334155u32
+const COL_ACCENT: U32 = 0x38BDF8u32
+const COL_ACCENT_DARK: U32 = 0x0284C7u32
+const COL_PILL_INACTIVE: U32 = 0x334155u32
+const COL_TEXT_BRIGHT: U32 = 0xF8FAFCu32
+const COL_TEXT_DIM: U32 = 0x94A3B8u32
+const COL_WIN_BORDER_ACT: U32 = 0x38BDF8u32
+const COL_WIN_BORDER_INA: U32 = 0x334155u32
+const COL_WIN_SHADOW: U32 = 0x070B14u32
+const COL_TITLE_ACT: U32 = 0x1E3A5Fu32
+const COL_TITLE_INA: U32 = 0x1E293Bu32
+const COL_CLOSE_BG: U32 = 0x334155u32
+const COL_CLOSE_HOVER: U32 = 0xEF4444u32
+const COL_TERM_BG: U32 = 0x090F1Au32
+const COL_TERM_OUT: U32 = 0xE2E8F0u32
+const COL_TERM_ERR: U32 = 0xFCA5A5u32
+const COL_TERM_SYS: U32 = 0x7DD3FCu32
+const COL_TERM_PROMPT: U32 = 0x38BDF8u32
+const COL_TERM_DIV: U32 = 0x1E293Bu32
+const COL_CLIENT_EMPTY: U32 = 0x0F172Au32
+
+// --- Terminal Constants ---
+const TERM_MAX_LINES: I32 = 64i32
+const TERM_LINE_CAP: I32 = 128i32
+const TERM_INPUT_CAP: I32 = 120i32
+const TERM_TAG_OUT: U8 = 1u8
+const TERM_TAG_ERR: U8 = 2u8
+const TERM_TAG_SYS: U8 = 3u8
+
+struct AppWindow {
+	active: Bool
+	id: I64
+	title: Array[U8, 64]
+	titleLen: U64
+	x: I32
+	y: I32
+	w: I32
+	h: I32
+	poolOffset: U64
+	poolBytes: U64
+	bufAddr: U64
+	hasFrame: Bool
+	evtQ: Array[abi.WinEvent, 64]
+	evtHead: I64
+	evtTail: I64
+}
+
+unsafe var gWmReady: Bool = false
+unsafe var gScreenW: I32 = 0i32
+unsafe var gScreenH: I32 = 0i32
+unsafe var gScreenStride: I32 = 0i32
+unsafe var gScreenFormat: U32 = abi.FB_FMT_BGRX8888
+
+// Window backing pixel pool supplied by caller (no dependency on kernel/mm).
+unsafe var gWinPoolPhys: U64 = 0u64
+unsafe var gWinPoolBytes: U64 = 0u64
+unsafe var gNextWinGen: I64 = 1
+unsafe var gWindows: Array[AppWindow, 8] = mem.Uninit[Array[AppWindow, 8]]()
+
+// Z-order stack (back to front): 0 = Terminal, 1..8 = app window slot + 1
+unsafe var gZOrder: Array[I32, 9] = Array.Zero()
+unsafe var gZCount: I32 = 0i32
+unsafe var gFocused: I32 = 0i32
+
+// Built-in Terminal geometry & scrollback state
+unsafe var gTermX: I32 = 40i32
+unsafe var gTermY: I32 = 56i32
+unsafe var gTermW: I32 = 720i32
+unsafe var gTermH: I32 = 420i32
+unsafe var gTermBuf: Array[U8, 8192] = Array.Zero()
+unsafe var gTermLens: Array[U16, 64] = Array.Zero()
+unsafe var gTermTags: Array[U8, 64] = Array.Zero()
+unsafe var gTermWriteIdx: I32 = 0i32
+unsafe var gTermLineCount: I32 = 1i32
+unsafe var gTermCurTag: U8 = 1u8
+
+// Terminal interactive prompt state
+unsafe var gPromptBuf: Array[U8, 128] = Array.Zero()
+unsafe var gPromptLen: I32 = 0i32
+unsafe var gCmdBuf: Array[U8, 128] = Array.Zero()
+unsafe var gCmdLen: U64 = 0u64
+unsafe var gCmdReady: Bool = false
+
+// Drag & UI redraw state
+unsafe var gDragZ: I32 = -1i32
+unsafe var gDragOffX: I32 = 0i32
+unsafe var gDragOffY: I32 = 0i32
+unsafe var gHoverCloseZ: I32 = -1i32
+unsafe var gLastMouseX: I32 = -1i32
+unsafe var gLastMouseY: I32 = -1i32
+unsafe var gLastSecond: U64 = 0xFFFFFFFFFFFFFFFFu64
+unsafe var gNeedRedraw: Bool = true
+unsafe var gInRender: Bool = false
+
+// --- Small Utilities ---
+
+@NoGc
+fun AlignUp4K(val: U64) -> U64 {
+	(val + 4095u64) & ~4095u64
+}
+
+@NoGc
+fun CopyBytes(dst: *U8, src: *U8, len: U64) {
+	if (dst as U64) == 0u64 || (src as U64) == 0u64 || len == 0u64 {
+		return
+	}
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			*(dst + (i as I64)) = *(src + (i as I64))
+			i += 1u64
+		}
+	}
+}
+
+@NoGc
+fun CopyPixels32(dst: U64, src: U64, count: I32) {
+	if count <= 0i32 || dst == 0u64 || src == 0u64 {
+		return
+	}
+	var i = 0i32
+	let pairEnd = count - 1i32
+	unsafe {
+		for i < pairEnd {
+			let off = (i as U64) * 4u64
+			*((dst + off) as *U64) = *((src + off) as *U64)
+			i += 2i32
+		}
+		if i < count {
+			let off = (i as U64) * 4u64
+			*((dst + off) as *U32) = *((src + off) as *U32)
+		}
+	}
+}
+
+@NoGc
+fun ClampWinPos(x: I32, y: I32, w: I32, h: I32, outX: *I32, outY: *I32) {
+	let sw = unsafe gScreenW
+	let sh = unsafe gScreenH
+	var nx = x
+	var ny = y
+	if ny < TOP_BAR_H + TITLE_H + 1i32 {
+		ny = TOP_BAR_H + TITLE_H + 1i32
+	}
+	if ny > sh - 24i32 {
+		ny = sh - 24i32
+	}
+	if nx + w < 48i32 {
+		nx = 48i32 - w
+	}
+	if nx > sw - 48i32 {
+		nx = sw - 48i32
+	}
+	if h < 0i32 {
+		// Suppress unused parameter warning if needed
+		ny = ny
+	}
+	unsafe {
+		*outX = nx
+		*outY = ny
+	}
+}
+
+// --- Window Slot / Pool Helpers ---
+
+@NoGc
+fun FindWinSlotById(winId: I64) -> I64 {
+	if winId <= 0 {
+		return -1
+	}
+	var i: I64 = 0
+	unsafe {
+		for i < MAX_WINDOWS {
+			if gWindows[i].active && gWindows[i].id == winId {
+				return i
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+@NoGc
+fun PoolRangeOverlaps(start: U64, end: U64) -> Bool {
+	var i: I64 = 0
+	unsafe {
+		for i < MAX_WINDOWS {
+			if gWindows[i].active && gWindows[i].poolBytes > 0u64 {
+				let s = gWindows[i].poolOffset
+				let e = s + gWindows[i].poolBytes
+				if start < e && end > s {
+					return true
+				}
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+@NoGc
+fun PoolAlloc(bytes: U64, outOff: *U64) -> Bool {
+	let need = AlignUp4K(bytes)
+	unsafe {
+		if gWinPoolPhys == 0u64 || need == 0u64 || need > gWinPoolBytes {
+			return false
+		}
+		// Candidate 0: start of pool
+		if !PoolRangeOverlaps(0u64, need) {
+			*outOff = 0u64
+			return true
+		}
+		// Candidates right after each active allocation (first-fit)
+		var i: I64 = 0
+		for i < MAX_WINDOWS {
+			if gWindows[i].active && gWindows[i].poolBytes > 0u64 {
+				let cand = gWindows[i].poolOffset + gWindows[i].poolBytes
+				if cand + need <= gWinPoolBytes && !PoolRangeOverlaps(cand, cand + need) {
+					*outOff = cand
+					return true
+				}
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+@NoGc
+fun PushWinEvent(slot: I64, ev: abi.WinEvent) {
+	if slot < 0 || slot >= MAX_WINDOWS {
+		return
+	}
+	unsafe {
+		if !gWindows[slot].active {
+			return
+		}
+		let nextTail = (gWindows[slot].evtTail + 1) % WIN_EVT_Q_CAP
+		if nextTail == gWindows[slot].evtHead {
+			gWindows[slot].evtHead = (gWindows[slot].evtHead + 1) % WIN_EVT_Q_CAP
+		}
+		gWindows[slot].evtQ[gWindows[slot].evtTail] = ev
+		gWindows[slot].evtTail = nextTail
+	}
+}
+
+// --- Z-Order Helpers ---
+
+@NoGc
+fun RaiseZ(zId: I32) {
+	unsafe {
+		var idx: I32 = -1i32
+		var i: I32 = 0i32
+		for i < gZCount {
+			if gZOrder[i as I64] == zId {
+				idx = i
+				break
+			}
+			i += 1i32
+		}
+		if idx < 0i32 {
+			if gZCount < (MAX_Z_SLOTS as I32) {
+				gZOrder[gZCount as I64] = zId
+				gZCount += 1i32
+			}
+		} else {
+			var j = idx
+			for j < gZCount - 1i32 {
+				gZOrder[j as I64] = gZOrder[(j + 1i32) as I64]
+				j += 1i32
+			}
+			gZOrder[(gZCount - 1i32) as I64] = zId
+		}
+		gFocused = zId
+		gNeedRedraw = true
+	}
+}
+
+@NoGc
+fun RemoveZ(zId: I32) {
+	unsafe {
+		var idx: I32 = -1i32
+		var i: I32 = 0i32
+		for i < gZCount {
+			if gZOrder[i as I64] == zId {
+				idx = i
+				break
+			}
+			i += 1i32
+		}
+		if idx >= 0i32 {
+			var j = idx
+			for j < gZCount - 1i32 {
+				gZOrder[j as I64] = gZOrder[(j + 1i32) as I64]
+				j += 1i32
+			}
+			gZCount -= 1i32
+		}
+		if gFocused == zId {
+			if gZCount > 0i32 {
+				gFocused = gZOrder[(gZCount - 1i32) as I64]
+			} else {
+				gFocused = 0i32
+			}
+		}
+		gNeedRedraw = true
+	}
+}
+
+@NoGc
+fun GetWinRect(zId: I32, outX: *I32, outY: *I32, outW: *I32, outH: *I32) -> Bool {
+	unsafe {
+		if zId == 0i32 {
+			*outX = gTermX
+			*outY = gTermY
+			*outW = gTermW
+			*outH = gTermH
+			return true
+		}
+		let slot = (zId - 1i32) as I64
+		if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+			*outX = gWindows[slot].x
+			*outY = gWindows[slot].y
+			*outW = gWindows[slot].w
+			*outH = gWindows[slot].h
+			return true
+		}
+	}
+	false
+}
+
+@NoGc
+fun HitCloseButton(zId: I32, mx: I32, my: I32) -> Bool {
+	var wx: I32 = 0i32
+	var wy: I32 = 0i32
+	var ww: I32 = 0i32
+	var wh: I32 = 0i32
+	if !GetWinRect(zId, &wx, &wy, &ww, &wh) {
+		return false
+	}
+	let bx = wx + ww - CLOSE_BTN_W - 4i32
+	let by = wy - TITLE_H + 4i32
+	mx >= bx && mx < bx + CLOSE_BTN_W && my >= by && my < by + CLOSE_BTN_H
+}
+
+@NoGc
+fun HitTitleBar(zId: I32, mx: I32, my: I32) -> Bool {
+	var wx: I32 = 0i32
+	var wy: I32 = 0i32
+	var ww: I32 = 0i32
+	var wh: I32 = 0i32
+	if !GetWinRect(zId, &wx, &wy, &ww, &wh) {
+		return false
+	}
+	mx >= wx - 1i32 && mx < wx + ww + 1i32 && my >= wy - TITLE_H - 1i32 && my < wy
+}
+
+@NoGc
+fun HitWindowAny(zId: I32, mx: I32, my: I32) -> Bool {
+	var wx: I32 = 0i32
+	var wy: I32 = 0i32
+	var ww: I32 = 0i32
+	var wh: I32 = 0i32
+	if !GetWinRect(zId, &wx, &wy, &ww, &wh) {
+		return false
+	}
+	mx >= wx - 1i32 && mx < wx + ww + 1i32 && my >= wy - TITLE_H - 1i32 && my < wy + wh + 1i32
+}
+
+@NoGc
+fun HitTopWindow(mx: I32, my: I32) -> I32 {
+	unsafe {
+		var i = gZCount - 1i32
+		for i >= 0i32 {
+			let zId = gZOrder[i as I64]
+			if HitWindowAny(zId, mx, my) {
+				return zId
+			}
+			i -= 1i32
+		}
+	}
+	-1i32
+}
+
+// --- Terminal Buffer Helpers ---
+
+@NoGc
+fun TermNewLine(tag: U8) {
+	unsafe {
+		gTermWriteIdx = (gTermWriteIdx + 1i32) % TERM_MAX_LINES
+		gTermLens[gTermWriteIdx as I64] = 0u16
+		gTermTags[gTermWriteIdx as I64] = tag
+		if gTermLineCount < TERM_MAX_LINES {
+			gTermLineCount += 1i32
+		}
+	}
+}
+
+@NoGc
+fun TermMaxCols() -> I32 {
+	let cols = (unsafe gTermW - 16i32) / gfx.FONT_W
+	if cols < 16i32 {
+		return 16i32
+	}
+	if cols >= TERM_LINE_CAP {
+		return TERM_LINE_CAP - 1i32
+	}
+	cols
+}
+
+@NoGc
+fun TermPutByte(b: U8, tag: U8) {
+	unsafe {
+		let maxCols = TermMaxCols()
+		if b == 13u8 {
+			// Carriage return: ignore (LF handles newline).
+			return
+		}
+		if b == 10u8 {
+			TermNewLine(tag)
+			return
+		}
+		if b == 8u8 {
+			let len = gTermLens[gTermWriteIdx as I64] as I32
+			if len > 0i32 {
+				gTermLens[gTermWriteIdx as I64] = (len - 1i32) as U16
+			}
+			return
+		}
+		if b == 9u8 {
+			var k = 0i32
+			for k < 4i32 {
+				TermPutByte(32u8, tag)
+				k += 1i32
+			}
+			return
+		}
+		if b < 0x20u8 || b > 0x7Eu8 {
+			return
+		}
+		var len = gTermLens[gTermWriteIdx as I64] as I32
+		if len == 0i32 {
+			gTermTags[gTermWriteIdx as I64] = tag
+		}
+		if len >= maxCols {
+			TermNewLine(tag)
+			len = 0i32
+			gTermTags[gTermWriteIdx as I64] = tag
+		}
+		let base = (gTermWriteIdx * TERM_LINE_CAP) as I64
+		gTermBuf[base + (len as I64)] = b
+		gTermLens[gTermWriteIdx as I64] = (len + 1i32) as U16
+		gTermCurTag = tag
+	}
+}
+
+@NoGc
+pub fun WmConsoleWrite(stream: I32, data: *U8, len: U64) -> I64 {
+	if (data as U64) == 0u64 || len == 0u64 {
+		return 0
+	}
+	// Always mirror to COM1 serial log.
+	boot.SerialWriteBytes(data, len)
+
+	let tag = if stream == abi.LIN_PAL_STDERR {
+		TERM_TAG_ERR
+	} else if stream == 0i32 {
+		TERM_TAG_SYS
+	} else {
+		TERM_TAG_OUT
+	}
+	if unsafe gWmReady {
+		var i: U64 = 0u64
+		unsafe {
+			for i < len {
+				TermPutByte(*(data + (i as I64)), tag)
+				i += 1u64
+			}
+			gNeedRedraw = true
+		}
+	}
+	len as I64
+}
+
+@NoGc
+pub fun WmConsoleWriteStr(s: String) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n <= 0 {
+		return
+	}
+	boot.SerialWriteStr(s)
+	if unsafe gWmReady {
+		var i = 0
+		unsafe {
+			for i < n {
+				TermPutByte(bs[i], TERM_TAG_SYS)
+				i += 1
+			}
+			gNeedRedraw = true
+		}
+	}
+}
+
+@NoGc
+pub fun WmClearTerminal() {
+	unsafe {
+		mem.Zero(&gTermBuf[0] as *U8, SizeOf[Array[U8, 8192]]())
+		mem.Zero(&gTermLens[0] as *U8, SizeOf[Array[U16, 64]]())
+		mem.Zero(&gTermTags[0] as *U8, SizeOf[Array[U8, 64]]())
+		gTermWriteIdx = 0i32
+		gTermLineCount = 1i32
+		gTermCurTag = TERM_TAG_OUT
+		gNeedRedraw = true
+	}
+}
+
+@NoGc
+pub fun WmPollTerminalCommand(outBuf: *U8, cap: U64) -> U64 {
+	if (outBuf as U64) == 0u64 || cap == 0u64 {
+		return 0u64
+	}
+	unsafe {
+		if !gCmdReady {
+			return 0u64
+		}
+		var n = gCmdLen
+		if n > cap {
+			n = cap
+		}
+		CopyBytes(outBuf, &gCmdBuf[0], n)
+		gCmdReady = false
+		gCmdLen = 0u64
+		n
+	}
+}
+
+@NoGc
+fun TermHandleKey(ev: abi.WinEvent) {
+	if ev.kind != abi.WIN_EVT_KEY_DOWN {
+		return
+	}
+	let ch = ev.ch
+	unsafe {
+		if ch == 10u32 {
+			// Echo prompt + command into terminal scrollback.
+			let prompt = b"linos> "
+			var pi = 0
+			for pi < prompt.Len() {
+				TermPutByte(prompt[pi], TERM_TAG_SYS)
+				pi += 1
+			}
+			var i = 0i32
+			for i < gPromptLen {
+				TermPutByte(gPromptBuf[i as I64], TERM_TAG_OUT)
+				i += 1i32
+			}
+			TermNewLine(TERM_TAG_OUT)
+
+			// Queue command if non-empty.
+			if gPromptLen > 0i32 {
+				let n = gPromptLen as U64
+				CopyBytes(&gCmdBuf[0], &gPromptBuf[0], n)
+				gCmdLen = n
+				gCmdReady = true
+			}
+			gPromptLen = 0i32
+			gNeedRedraw = true
+			return
+		}
+		if ch == 8u32 {
+			if gPromptLen > 0i32 {
+				gPromptLen -= 1i32
+				gNeedRedraw = true
+			}
+			return
+		}
+		if ch >= 0x20u32 && ch <= 0x7Eu32 {
+			if gPromptLen < TERM_INPUT_CAP {
+				gPromptBuf[gPromptLen as I64] = ch as U8
+				gPromptLen += 1i32
+				gNeedRedraw = true
+			}
+		}
+	}
+}
+
+// --- Rendering ---
+
+@NoGc
+fun DrawDesktopBackground() {
+	let sw = unsafe gScreenW
+	let sh = unsafe gScreenH
+	gfx.GfxFillGradV(0i32, TOP_BAR_H, sw, sh - TOP_BAR_H, COL_DESK_TOP, COL_DESK_BOT)
+	// Subtle dot grid for modern engineering aesthetic.
+	var y = TOP_BAR_H + 24i32
+	for y < sh - 8i32 {
+		var x = 24i32
+		for x < sw - 8i32 {
+			gfx.GfxPutPixel(x, y, COL_DESK_DOT)
+			x += 32i32
+		}
+		y += 32i32
+	}
+}
+
+@NoGc
+fun FormatUptime(secs: U64, out: *U8) {
+	let s = secs % 60u64
+	let m = (secs / 60u64) % 60u64
+	let h = (secs / 3600u64) % 100u64
+	unsafe {
+		*(out + 0) = (48u64 + (h / 10u64)) as U8
+		*(out + 1) = (48u64 + (h % 10u64)) as U8
+		*(out + 2) = 58u8 // ':'
+		*(out + 3) = (48u64 + (m / 10u64)) as U8
+		*(out + 4) = (48u64 + (m % 10u64)) as U8
+		*(out + 5) = 58u8 // ':'
+		*(out + 6) = (48u64 + (s / 10u64)) as U8
+		*(out + 7) = (48u64 + (s % 10u64)) as U8
+	}
+}
+
+@NoGc
+fun ComputePillSpan(zId: I32, startX: I32) -> I32 {
+	var chars: I32 = 8i32 // "Terminal"
+	if zId > 0i32 {
+		let slot = (zId - 1i32) as I64
+		unsafe {
+			let n = gWindows[slot].titleLen as I32
+			chars = if n > 14i32 { 14i32 } else if n > 0i32 { n } else { 3i32 }
+		}
+	}
+	_ = startX
+	chars * gfx.FONT_W + 18i32
+}
+
+@NoGc
+fun DrawTopBar() {
+	let sw = unsafe gScreenW
+	gfx.GfxFillRect(0i32, 0i32, sw, TOP_BAR_H, COL_TOPBAR_BG)
+	gfx.GfxFillRect(0i32, TOP_BAR_H - 1i32, sw, 1i32, COL_TOPBAR_LINE)
+
+	// Brand pill accent
+	gfx.GfxFillRoundedRect(8i32, 4i32, 186i32, 20i32, 4i32, 0x0F172Au32)
+	gfx.GfxFillRect(14i32, 10i32, 8i32, 8i32, COL_ACCENT)
+	gfx.GfxDrawText(28i32, 6i32, "LinOS v0.1 | pure Lin", COL_TEXT_BRIGHT, 0x0F172Au32, false)
+
+	// Window pills
+	var px = 206i32
+	unsafe {
+		var i: I32 = 0i32
+		for i < gZCount {
+			let zId = gZOrder[i as I64]
+			let pw = ComputePillSpan(zId, px)
+			if px + pw > sw - 92i32 {
+				break
+			}
+			let bg = if zId == gFocused { COL_ACCENT_DARK } else { COL_PILL_INACTIVE }
+			gfx.GfxFillRoundedRect(px, 4i32, pw, 20i32, 3i32, bg)
+			if zId == 0i32 {
+				gfx.GfxDrawText(px + 9i32, 6i32, "Terminal", COL_TEXT_BRIGHT, bg, false)
+			} else {
+				let slot = (zId - 1i32) as I64
+				let maxC = if (gWindows[slot].titleLen as I32) > 14i32 { 14u64 } else { gWindows[slot].titleLen }
+				if maxC > 0u64 {
+					gfx.GfxDrawTextPtr(px + 9i32, 6i32, &gWindows[slot].title[0], maxC, COL_TEXT_BRIGHT, bg, false)
+				} else {
+					gfx.GfxDrawText(px + 9i32, 6i32, "App", COL_TEXT_BRIGHT, bg, false)
+				}
+			}
+			px = px + pw + 6i32
+			i += 1i32
+		}
+	}
+
+	// Right-aligned live uptime HH:MM:SS
+	var upBuf: Array[U8, 8] = Array.Zero()
+	FormatUptime(timer.TimerGetSeconds(), &upBuf[0])
+	gfx.GfxDrawTextPtr(sw - 74i32, 6i32, &upBuf[0], 8u64, COL_TEXT_DIM, COL_TOPBAR_BG, false)
+}
+
+@NoGc
+fun HitTopBarPill(mx: I32, my: I32) -> I32 {
+	if my < 0i32 || my >= TOP_BAR_H {
+		return -1i32
+	}
+	let sw = unsafe gScreenW
+	var px = 206i32
+	unsafe {
+		var i: I32 = 0i32
+		for i < gZCount {
+			let zId = gZOrder[i as I64]
+			let pw = ComputePillSpan(zId, px)
+			if px + pw > sw - 92i32 {
+				break
+			}
+			if mx >= px && mx < px + pw && my >= 4i32 && my < 24i32 {
+				return zId
+			}
+			px = px + pw + 6i32
+			i += 1i32
+		}
+	}
+	-1i32
+}
+
+@NoGc
+fun DrawWindowChrome(zId: I32, x: I32, y: I32, w: I32, h: I32, titlePtr: *U8, titleLen: U64, isFocused: Bool) {
+	let frameX = x - 1i32
+	let frameY = y - TITLE_H - 1i32
+	let frameW = w + 2i32
+	let frameH = h + TITLE_H + 2i32
+
+	// Subtle drop shadow
+	gfx.GfxFillRect(frameX + 4i32, frameY + 4i32, frameW, frameH, COL_WIN_SHADOW)
+
+	// Outer border
+	let borderCol = if isFocused { COL_WIN_BORDER_ACT } else { COL_WIN_BORDER_INA }
+	gfx.GfxDrawRect(frameX, frameY, frameW, frameH, borderCol)
+
+	// Titlebar background
+	let titleBg = if isFocused { COL_TITLE_ACT } else { COL_TITLE_INA }
+	gfx.GfxFillRect(x, y - TITLE_H, w, TITLE_H, titleBg)
+	if isFocused {
+		gfx.GfxFillRect(x, y - TITLE_H, w, 2i32, COL_ACCENT)
+	}
+	gfx.GfxFillRect(x, y - 1i32, w, 1i32, borderCol)
+
+	// Title text (clipped to available width before close button)
+	let maxTitleChars = (w - CLOSE_BTN_W - 24i32) / gfx.FONT_W
+	if maxTitleChars > 0i32 && titleLen > 0u64 {
+		let showLen = if (titleLen as I32) > maxTitleChars { maxTitleChars as U64 } else { titleLen }
+		let textCol = if isFocused { COL_TEXT_BRIGHT } else { COL_TEXT_DIM }
+		gfx.GfxDrawTextPtr(x + 10i32, y - TITLE_H + 5i32, titlePtr, showLen, textCol, titleBg, false)
+	}
+
+	// Close button [x]
+	let bx = x + w - CLOSE_BTN_W - 4i32
+	let by = y - TITLE_H + 4i32
+	let hovered = (unsafe gHoverCloseZ == zId)
+	let btnBg = if hovered { COL_CLOSE_HOVER } else { COL_CLOSE_BG }
+	gfx.GfxFillRoundedRect(bx, by, CLOSE_BTN_W, CLOSE_BTN_H, 2i32, btnBg)
+	gfx.GfxDrawChar(bx + 6i32, by + 1i32, 120u8, COL_TEXT_BRIGHT, btnBg, false) // 'x'
+}
+
+@NoGc
+fun DrawTerminalWindow(isFocused: Bool) {
+	unsafe {
+		let tx = gTermX
+		let ty = gTermY
+		let tw = gTermW
+		let th = gTermH
+		let termTitle = "LinOS Terminal"
+		DrawWindowChrome(0i32, tx, ty, tw, th, 0 as I64 as *U8, 0u64, isFocused)
+		let titleCol = if isFocused { COL_TEXT_BRIGHT } else { COL_TEXT_DIM }
+		let titleBg = if isFocused { COL_TITLE_ACT } else { COL_TITLE_INA }
+		gfx.GfxDrawText(tx + 10i32, ty - TITLE_H + 5i32, termTitle, titleCol, titleBg, false)
+
+		// Client area background
+		gfx.GfxFillRect(tx, ty, tw, th, COL_TERM_BG)
+
+		// Reserve bottom 24px for interactive prompt line
+		let promptRowY = ty + th - 20i32
+		gfx.GfxFillRect(tx + 4i32, promptRowY - 5i32, tw - 8i32, 1i32, COL_TERM_DIV)
+
+		// Draw scrollback lines fitting above the prompt divider
+		let availH = (promptRowY - 8i32) - (ty + 6i32)
+		var visRows = availH / gfx.FONT_H
+		if visRows < 1i32 {
+			visRows = 1i32
+		}
+
+		var totalLines = gTermLineCount
+		// Omit trailing empty line so prompt sits right below last printed output.
+		if totalLines > 1i32 && gTermLens[gTermWriteIdx as I64] == 0u16 {
+			totalLines -= 1i32
+		}
+		var showRows = if totalLines < visRows { totalLines } else { visRows }
+		var lastIdx = gTermWriteIdx
+		if gTermLineCount > 1i32 && gTermLens[gTermWriteIdx as I64] == 0u16 {
+			lastIdx = (gTermWriteIdx + TERM_MAX_LINES - 1i32) % TERM_MAX_LINES
+		}
+		let startIdx = (lastIdx - showRows + 1i32 + TERM_MAX_LINES) % TERM_MAX_LINES
+		let maxCols = (tw - 16i32) / gfx.FONT_W
+
+		var r = 0i32
+		for r < showRows {
+			let idx = (startIdx + r) % TERM_MAX_LINES
+			let len = gTermLens[idx as I64] as I32
+			let tag = gTermTags[idx as I64]
+			let fg = if tag == TERM_TAG_ERR {
+				COL_TERM_ERR
+			} else if tag == TERM_TAG_SYS {
+				COL_TERM_SYS
+			} else {
+				COL_TERM_OUT
+			}
+			let drawLen = if len > maxCols { maxCols } else { len }
+			if drawLen > 0i32 {
+				let lineBase = (idx * TERM_LINE_CAP) as I64
+				gfx.GfxDrawTextPtr(tx + 8i32, ty + 6i32 + r * gfx.FONT_H, &gTermBuf[lineBase], drawLen as U64, fg, COL_TERM_BG, false)
+			}
+			r += 1i32
+		}
+
+		// Prompt line: "linos> <typed text>_"
+		let prompt = "linos> "
+		let promptLen = 7i32
+		gfx.GfxDrawText(tx + 8i32, promptRowY, prompt, COL_TERM_PROMPT, COL_TERM_BG, false)
+		let textX = tx + 8i32 + promptLen * gfx.FONT_W
+		let maxPromptVis = (tw - 24i32) / gfx.FONT_W - promptLen
+		var startOff = 0i32
+		var showP = gPromptLen
+		if maxPromptVis > 1i32 && showP > maxPromptVis {
+			startOff = showP - maxPromptVis
+			showP = maxPromptVis
+		}
+		if showP > 0i32 {
+			gfx.GfxDrawTextPtr(textX, promptRowY, &gPromptBuf[startOff as I64], showP as U64, COL_TEXT_BRIGHT, COL_TERM_BG, false)
+		}
+		// Block cursor when terminal is focused
+		if isFocused {
+			let curX = textX + showP * gfx.FONT_W
+			if curX + 7i32 < tx + tw {
+				gfx.GfxFillRect(curX, promptRowY + 13i32, 7i32, 2i32, COL_ACCENT)
+			}
+		}
+	}
+}
+
+@NoGc
+fun DrawAppWindow(slot: I64, isFocused: Bool) {
+	unsafe {
+		if slot < 0 || slot >= MAX_WINDOWS || !gWindows[slot].active {
+			return
+		}
+		let zId = (slot as I32) + 1i32
+		let wx = gWindows[slot].x
+		let wy = gWindows[slot].y
+		let ww = gWindows[slot].w
+		let wh = gWindows[slot].h
+		DrawWindowChrome(zId, wx, wy, ww, wh, &gWindows[slot].title[0], gWindows[slot].titleLen, isFocused)
+
+		if gWindows[slot].hasFrame && gWindows[slot].bufAddr != 0u64 {
+			gfx.GfxBlitXrgbClipped(
+				wx,
+				wy,
+				gWindows[slot].bufAddr as *U32,
+				ww,
+				wh,
+				ww,
+				wx,
+				wy,
+				ww,
+				wh,
+			)
+		} else {
+			gfx.GfxFillRect(wx, wy, ww, wh, COL_CLIENT_EMPTY)
+		}
+	}
+}
+
+@NoGc
+pub fun WmRenderFrame() {
+	unsafe {
+		if !gWmReady || gInRender {
+			return
+		}
+		gInRender = true
+	}
+
+	DrawDesktopBackground()
+	DrawTopBar()
+
+	unsafe {
+		var i: I32 = 0i32
+		for i < gZCount {
+			let zId = gZOrder[i as I64]
+			let isFocused = (zId == gFocused)
+			if zId == 0i32 {
+				DrawTerminalWindow(isFocused)
+			} else {
+				DrawAppWindow((zId - 1i32) as I64, isFocused)
+			}
+			i += 1i32
+		}
+	}
+
+	let mx = input.InputGetMouseX()
+	let my = input.InputGetMouseY()
+	gfx.GfxDrawCursor(mx, my)
+	gfx.GfxPresent()
+
+	unsafe {
+		gLastMouseX = mx
+		gLastMouseY = my
+		gLastSecond = timer.TimerGetSeconds()
+		gNeedRedraw = false
+		gInRender = false
+	}
+}
+
+// --- Input Event Routing ---
+
+@NoGc
+fun RouteEvent(ev: abi.WinEvent) {
+	unsafe {
+		if ev.kind == abi.WIN_EVT_KEY_DOWN || ev.kind == abi.WIN_EVT_KEY_UP {
+			// Alt+Tab cycles window focus.
+			if ev.kind == abi.WIN_EVT_KEY_DOWN && ev.code == 0x0Fu32 && (ev.mods & abi.WIN_MOD_ALT) != 0u32 {
+				if gZCount > 1i32 {
+					RaiseZ(gZOrder[0])
+				}
+				return
+			}
+			if gFocused > 0i32 {
+				let slot = (gFocused - 1i32) as I64
+				if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+					PushWinEvent(slot, ev)
+					return
+				}
+			}
+			TermHandleKey(ev)
+			return
+		}
+
+		if ev.kind == abi.WIN_EVT_MOUSE_MOVE {
+			// Update close-button hover highlight.
+			let hit = HitTopWindow(ev.x, ev.y)
+			var newHover: I32 = -1i32
+			if hit >= 0i32 && HitCloseButton(hit, ev.x, ev.y) {
+				newHover = hit
+			}
+			if newHover != gHoverCloseZ {
+				gHoverCloseZ = newHover
+				gNeedRedraw = true
+			}
+
+			// Handle active titlebar drag.
+			if gDragZ >= 0i32 {
+				var nx: I32 = 0i32
+				var ny: I32 = 0i32
+				if gDragZ == 0i32 {
+					ClampWinPos(ev.x - gDragOffX, ev.y - gDragOffY, gTermW, gTermH, &nx, &ny)
+					gTermX = nx
+					gTermY = ny
+				} else {
+					let slot = (gDragZ - 1i32) as I64
+					if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+						ClampWinPos(ev.x - gDragOffX, ev.y - gDragOffY, gWindows[slot].w, gWindows[slot].h, &nx, &ny)
+						gWindows[slot].x = nx
+						gWindows[slot].y = ny
+					} else {
+						gDragZ = -1i32
+					}
+				}
+				gNeedRedraw = true
+				return
+			}
+
+			// Forward client-relative mouse move to focused app window.
+			if gFocused > 0i32 {
+				let slot = (gFocused - 1i32) as I64
+				if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+					let wx = gWindows[slot].x
+					let wy = gWindows[slot].y
+					let ww = gWindows[slot].w
+					let wh = gWindows[slot].h
+					if ev.x >= wx && ev.x < wx + ww && ev.y >= wy && ev.y < wy + wh {
+						var localEv = ev
+						localEv.x = ev.x - wx
+						localEv.y = ev.y - wy
+						PushWinEvent(slot, localEv)
+					}
+				}
+			}
+			return
+		}
+
+		if ev.kind == abi.WIN_EVT_MOUSE_DOWN {
+			// Check top-bar window pill click first.
+			if ev.code == 1u32 {
+				let pill = HitTopBarPill(ev.x, ev.y)
+				if pill >= 0i32 {
+					RaiseZ(pill)
+					return
+				}
+			}
+
+			let hit = HitTopWindow(ev.x, ev.y)
+			if hit < 0i32 {
+				return
+			}
+			RaiseZ(hit)
+
+			if ev.code == 1u32 {
+				// Close button click?
+				if HitCloseButton(hit, ev.x, ev.y) {
+					if hit > 0i32 {
+						let closeEv = abi.WinEvent {
+							kind: abi.WIN_EVT_CLOSE
+							code: 0u32
+							ch: 0u32
+							mods: ev.mods
+							x: 0i32
+							y: 0i32
+							reserved0: 0u32
+							reserved1: 0u32
+						}
+						PushWinEvent((hit - 1i32) as I64, closeEv)
+					}
+					return
+				}
+				// Titlebar drag start?
+				if HitTitleBar(hit, ev.x, ev.y) {
+					var wx: I32 = 0i32
+					var wy: I32 = 0i32
+					var ww: I32 = 0i32
+					var wh: I32 = 0i32
+					if GetWinRect(hit, &wx, &wy, &ww, &wh) {
+						gDragZ = hit
+						gDragOffX = ev.x - wx
+						gDragOffY = ev.y - wy
+					}
+					return
+				}
+			}
+
+			// Forward client-area mouse button press to app window.
+			if hit > 0i32 {
+				let slot = (hit - 1i32) as I64
+				if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+					let wx = gWindows[slot].x
+					let wy = gWindows[slot].y
+					let ww = gWindows[slot].w
+					let wh = gWindows[slot].h
+					if ev.x >= wx && ev.x < wx + ww && ev.y >= wy && ev.y < wy + wh {
+						var localEv = ev
+						localEv.x = ev.x - wx
+						localEv.y = ev.y - wy
+						PushWinEvent(slot, localEv)
+					}
+				}
+			}
+			return
+		}
+
+		if ev.kind == abi.WIN_EVT_MOUSE_UP {
+			if ev.code == 1u32 && gDragZ >= 0i32 {
+				gDragZ = -1i32
+				gNeedRedraw = true
+				return
+			}
+			if gFocused > 0i32 {
+				let slot = (gFocused - 1i32) as I64
+				if slot >= 0 && slot < MAX_WINDOWS && gWindows[slot].active {
+					var localEv = ev
+					localEv.x = ev.x - gWindows[slot].x
+					localEv.y = ev.y - gWindows[slot].y
+					PushWinEvent(slot, localEv)
+				}
+			}
+		}
+	}
+}
+
+@NoGc
+pub fun WmTick() {
+	if !(unsafe gWmReady) {
+		return
+	}
+	input.InputPoll()
+
+	var ev: abi.WinEvent = mem.Uninit[abi.WinEvent]()
+	var count = 0i32
+	for count < 64i32 {
+		if !input.InputPopEvent(&ev) {
+			break
+		}
+		RouteEvent(ev)
+		count += 1i32
+	}
+
+	let mx = input.InputGetMouseX()
+	let my = input.InputGetMouseY()
+	let sec = timer.TimerGetSeconds()
+	unsafe {
+		if gNeedRedraw || mx != gLastMouseX || my != gLastMouseY || sec != gLastSecond {
+			WmRenderFrame()
+		}
+	}
+}
+
+@NoGc
+pub fun WmPump() {
+	WmTick()
+}
+
+// --- Initialization ---
+
+@NoGc
+pub fun WmInit(bootInfo: *abi.BootInfo, backBufPhys: U64, winPoolPhys: U64, winPoolBytes: U64) -> Bool {
+	if !gfx.GfxInit(bootInfo, backBufPhys) {
+		return false
+	}
+	let sw = gfx.GfxWidth()
+	let sh = gfx.GfxHeight()
+	let stride = gfx.GfxStride()
+	let fmt = gfx.GfxFormat()
+
+	unsafe {
+		gScreenW = sw
+		gScreenH = sh
+		gScreenStride = stride
+		gScreenFormat = fmt
+		gWinPoolPhys = winPoolPhys
+		gWinPoolBytes = winPoolBytes
+		gNextWinGen = 1
+		mem.Zero(&gWindows[0] as *U8, SizeOf[Array[AppWindow, 8]]())
+
+		gZOrder[0] = 0i32
+		gZCount = 1i32
+		gFocused = 0i32
+
+		// Size and center Terminal nicely for common QEMU resolutions (800x600 .. 1280x800).
+		var tw = sw - 96i32
+		if tw > 760i32 {
+			tw = 760i32
+		}
+		if tw < 480i32 {
+			tw = sw - 24i32
+		}
+		var th = sh - 130i32
+		if th > 460i32 {
+			th = 460i32
+		}
+		if th < 240i32 {
+			th = sh - 80i32
+		}
+		gTermW = tw
+		gTermH = th
+		gTermX = (sw - tw) / 2i32
+		gTermY = TOP_BAR_H + 34i32 + ((sh - TOP_BAR_H - 34i32 - th) / 2i32)
+		if gTermY < TOP_BAR_H + TITLE_H + 8i32 {
+			gTermY = TOP_BAR_H + TITLE_H + 8i32
+		}
+
+		mem.Zero(&gTermBuf[0] as *U8, SizeOf[Array[U8, 8192]]())
+		mem.Zero(&gTermLens[0] as *U8, SizeOf[Array[U16, 64]]())
+		mem.Zero(&gTermTags[0] as *U8, SizeOf[Array[U8, 64]]())
+		gTermWriteIdx = 0i32
+		gTermLineCount = 1i32
+		gTermCurTag = TERM_TAG_OUT
+		gPromptLen = 0i32
+		gCmdLen = 0u64
+		gCmdReady = false
+		gDragZ = -1i32
+		gHoverCloseZ = -1i32
+		gNeedRedraw = true
+		gWmReady = true
+	}
+
+	input.InputSetBounds(sw, sh)
+	WmRenderFrame()
+	true
+}
+
+// --- OS Window ABI Backend (syscalls 64..69) ---
+
+@NoGc
+pub fun WmWinCreate(title: *U8, titleLen: U64, width: I32, height: I32) -> I64 {
+	if !(unsafe gWmReady) {
+		return abi.LIN_PAL_ERR_OTHER
+	}
+	let sw = unsafe gScreenW
+	let sh = unsafe gScreenH
+	if width <= 0i32 || height <= 0i32 || width > sw || height > sh {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+
+	unsafe {
+		var slot: I64 = -1
+		var i: I64 = 0
+		for i < MAX_WINDOWS {
+			if !gWindows[i].active {
+				slot = i
+				break
+			}
+			i += 1
+		}
+		if slot < 0 {
+			return abi.LIN_PAL_ERR_OTHER
+		}
+
+		let needBytes = (width as U64) * (height as U64) * 4u64
+		var poolOff: U64 = 0u64
+		if !PoolAlloc(needBytes, &poolOff) {
+			return abi.LIN_PAL_ERR_OTHER
+		}
+		let poolBytes = AlignUp4K(needBytes)
+		let bufAddr = gWinPoolPhys + poolOff
+		mem.Zero(bufAddr as *U8, needBytes as I64)
+
+		mem.Zero(&gWindows[slot] as *U8, SizeOf[AppWindow]())
+		let winId = (gNextWinGen << 8) | (slot + 1)
+		gNextWinGen += 1
+
+		gWindows[slot].active = true
+		gWindows[slot].id = winId
+		gWindows[slot].w = width
+		gWindows[slot].h = height
+		gWindows[slot].poolOffset = poolOff
+		gWindows[slot].poolBytes = poolBytes
+		gWindows[slot].bufAddr = bufAddr
+		gWindows[slot].hasFrame = false
+
+		// Copy title cleanly.
+		if (title as U64) != 0u64 && titleLen > 0u64 {
+			let n = if titleLen > (WIN_TITLE_CAP - 1) as U64 { (WIN_TITLE_CAP - 1) as U64 } else { titleLen }
+			CopyBytes(&gWindows[slot].title[0], title, n)
+			gWindows[slot].titleLen = n
+		}
+
+		// Stagger default position nicely.
+		let stagger = ((slot as I32) % 5i32) * 28i32
+		var wx = (sw - width) / 2i32 + stagger
+		var wy = TOP_BAR_H + TITLE_H + 24i32 + stagger
+		var cx: I32 = 0i32
+		var cy: I32 = 0i32
+		ClampWinPos(wx, wy, width, height, &cx, &cy)
+		gWindows[slot].x = cx
+		gWindows[slot].y = cy
+
+		RaiseZ((slot as I32) + 1i32)
+		WmRenderFrame()
+		winId
+	}
+}
+
+@NoGc
+pub fun WmWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stridePixels: I32) -> I32 {
+	if (pixels as U64) == 0u64 || width <= 0i32 || height <= 0i32 || stridePixels < width {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let slot = FindWinSlotById(winId)
+	if slot < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		let dstW = gWindows[slot].w
+		let dstH = gWindows[slot].h
+		let copyW = if width < dstW { width } else { dstW }
+		let copyH = if height < dstH { height } else { dstH }
+		let dstBase = gWindows[slot].bufAddr
+		let srcBase = pixels as U64
+		var y = 0i32
+		for y < copyH {
+			let srcRow = srcBase + ((y as U64) * (stridePixels as U64) * 4u64)
+			let dstRow = dstBase + ((y as U64) * (dstW as U64) * 4u64)
+			CopyPixels32(dstRow, srcRow, copyW)
+			y += 1i32
+		}
+		gWindows[slot].hasFrame = true
+		gNeedRedraw = true
+		WmRenderFrame()
+	}
+	0i32
+}
+
+@NoGc
+pub fun WmWinPollEvent(winId: I64, outEvent: *abi.WinEvent) -> I32 {
+	if (outEvent as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let slot = FindWinSlotById(winId)
+	if slot < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	WmTick()
+	unsafe {
+		if gWindows[slot].evtHead == gWindows[slot].evtTail {
+			return 0i32
+		}
+		*outEvent = gWindows[slot].evtQ[gWindows[slot].evtHead]
+		gWindows[slot].evtHead = (gWindows[slot].evtHead + 1) % WIN_EVT_Q_CAP
+		1i32
+	}
+}
+
+@NoGc
+pub fun WmWinSetTitle(winId: I64, title: *U8, titleLen: U64) -> I32 {
+	let slot = FindWinSlotById(winId)
+	if slot < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		mem.Zero(&gWindows[slot].title[0] as *U8, WIN_TITLE_CAP)
+		var n: U64 = 0u64
+		if (title as U64) != 0u64 && titleLen > 0u64 {
+			n = if titleLen > (WIN_TITLE_CAP - 1) as U64 { (WIN_TITLE_CAP - 1) as U64 } else { titleLen }
+			CopyBytes(&gWindows[slot].title[0], title, n)
+		}
+		gWindows[slot].titleLen = n
+		gNeedRedraw = true
+	}
+	0i32
+}
+
+@NoGc
+pub fun WmWinDestroy(winId: I64) -> I32 {
+	let slot = FindWinSlotById(winId)
+	if slot < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		let zId = (slot as I32) + 1i32
+		if gDragZ == zId {
+			gDragZ = -1i32
+		}
+		gWindows[slot].active = false
+		gWindows[slot].id = 0
+		gWindows[slot].poolOffset = 0u64
+		gWindows[slot].poolBytes = 0u64
+		gWindows[slot].bufAddr = 0u64
+		gWindows[slot].hasFrame = false
+		gWindows[slot].evtHead = 0
+		gWindows[slot].evtTail = 0
+		RemoveZ(zId)
+		WmRenderFrame()
+	}
+	0i32
+}
+
+@NoGc
+pub fun WmWinGetScreenInfo(outInfo: *abi.ScreenInfo) -> I32 {
+	if (outInfo as U64) == 0u64 || !(unsafe gWmReady) {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		(*outInfo).width = gScreenW as U32
+		(*outInfo).height = gScreenH as U32
+		(*outInfo).stridePixels = gScreenStride as U32
+		(*outInfo).pixelFormat = gScreenFormat
+	}
+	0i32
+}

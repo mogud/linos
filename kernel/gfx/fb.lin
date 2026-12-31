@@ -1,0 +1,562 @@
+@file:Bare
+
+// 32bpp software framebuffer with optional double-buffered backbuffer,
+// dirty-rectangle tracking, 2D primitives, bitmap text, XRGB blit, and cursor.
+
+import kernel.abi
+
+unsafe var gFbPhys: U64 = 0u64
+unsafe var gBackBuf: U64 = 0u64
+unsafe var gWidth: I32 = 0i32
+unsafe var gHeight: I32 = 0i32
+unsafe var gFbStride: I32 = 0i32
+unsafe var gBackStride: I32 = 0i32
+unsafe var gFormat: U32 = abi.FB_FMT_BGRX8888
+unsafe var gDoubleBuf: Bool = false
+
+unsafe var gDirtyValid: Bool = false
+unsafe var gDirtyX0: I32 = 0i32
+unsafe var gDirtyY0: I32 = 0i32
+unsafe var gDirtyX1: I32 = 0i32
+unsafe var gDirtyY1: I32 = 0i32
+
+// Crisp 12x19 arrow cursor sprite: 0 = transparent, 1 = dark outline, 2 = white fill, 3 = soft shadow
+const CURSOR_W: I32 = 12i32
+const CURSOR_H: I32 = 19i32
+const CURSOR_SPRITE: Array[U8, 228] = [
+	1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 3u8, 0u8,
+	1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8,
+	1u8, 2u8, 2u8, 1u8, 2u8, 2u8, 1u8, 3u8, 3u8, 3u8, 3u8, 0u8,
+	1u8, 2u8, 1u8, 0u8, 1u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8,
+	1u8, 1u8, 0u8, 0u8, 1u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8, 0u8,
+	1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 2u8, 1u8, 3u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 3u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 3u8, 3u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@NoGc
+pub fun GfxPackColor(xrgb: U32) -> U32 {
+	let fmt = unsafe gFormat
+	if fmt == abi.FB_FMT_RGBX8888 {
+		let r = (xrgb >> 16u32) & 0xFFu32
+		let g = (xrgb >> 8u32) & 0xFFu32
+		let b = xrgb & 0xFFu32
+		r | (g << 8u32) | (b << 16u32)
+	} else {
+		xrgb & 0x00FFFFFFu32
+	}
+}
+
+@NoGc
+pub fun GfxWidth() -> I32 {
+	unsafe gWidth
+}
+
+@NoGc
+pub fun GfxHeight() -> I32 {
+	unsafe gHeight
+}
+
+@NoGc
+pub fun GfxStride() -> I32 {
+	unsafe gFbStride
+}
+
+@NoGc
+pub fun GfxFormat() -> U32 {
+	unsafe gFormat
+}
+
+@NoGc
+pub fun GfxInit(bootInfo: *abi.BootInfo, backBufPhys: U64) -> Bool {
+	if (bootInfo as U64) == 0u64 {
+		return false
+	}
+	unsafe {
+		let fb = (*bootInfo).fbPhys
+		let w = (*bootInfo).fbWidth as I32
+		let h = (*bootInfo).fbHeight as I32
+		let stride = (*bootInfo).fbStride as I32
+		let fmt = (*bootInfo).fbFormat
+		if fb == 0u64 || w <= 0i32 || h <= 0i32 || stride < w {
+			return false
+		}
+		gFbPhys = fb
+		gWidth = w
+		gHeight = h
+		gFbStride = stride
+		gFormat = fmt
+		if backBufPhys != 0u64 {
+			gBackBuf = backBufPhys
+			gBackStride = w
+			gDoubleBuf = true
+		} else {
+			gBackBuf = fb
+			gBackStride = stride
+			gDoubleBuf = false
+		}
+		gDirtyValid = true
+		gDirtyX0 = 0i32
+		gDirtyY0 = 0i32
+		gDirtyX1 = w
+		gDirtyY1 = h
+	}
+	true
+}
+
+@NoGc
+pub fun GfxMarkDirty(x: I32, y: I32, w: I32, h: I32) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	unsafe {
+		if gWidth <= 0i32 || gHeight <= 0i32 {
+			return
+		}
+		var x0 = x
+		var y0 = y
+		var x1 = x + w
+		var y1 = y + h
+		if x0 < 0i32 {
+			x0 = 0i32
+		}
+		if y0 < 0i32 {
+			y0 = 0i32
+		}
+		if x1 > gWidth {
+			x1 = gWidth
+		}
+		if y1 > gHeight {
+			y1 = gHeight
+		}
+		if x0 >= x1 || y0 >= y1 {
+			return
+		}
+		if !gDirtyValid {
+			gDirtyValid = true
+			gDirtyX0 = x0
+			gDirtyY0 = y0
+			gDirtyX1 = x1
+			gDirtyY1 = y1
+		} else {
+			if x0 < gDirtyX0 {
+				gDirtyX0 = x0
+			}
+			if y0 < gDirtyY0 {
+				gDirtyY0 = y0
+			}
+			if x1 > gDirtyX1 {
+				gDirtyX1 = x1
+			}
+			if y1 > gDirtyY1 {
+				gDirtyY1 = y1
+			}
+		}
+	}
+}
+
+@NoGc
+pub fun GfxMarkAllDirty() {
+	unsafe {
+		if gWidth > 0i32 && gHeight > 0i32 {
+			gDirtyValid = true
+			gDirtyX0 = 0i32
+			gDirtyY0 = 0i32
+			gDirtyX1 = gWidth
+			gDirtyY1 = gHeight
+		}
+	}
+}
+
+@NoGc
+pub fun GfxPresent() {
+	unsafe {
+		if !gDoubleBuf || !gDirtyValid || gFbPhys == 0u64 || gBackBuf == 0u64 {
+			gDirtyValid = false
+			return
+		}
+		let x0 = gDirtyX0
+		let y0 = gDirtyY0
+		let x1 = gDirtyX1
+		let y1 = gDirtyY1
+		gDirtyValid = false
+
+		let span = x1 - x0
+		if span <= 0i32 || y1 <= y0 {
+			return
+		}
+		var y = y0
+		for y < y1 {
+			let srcRow = gBackBuf + (((y as U64) * (gBackStride as U64) + (x0 as U64)) * 4u64)
+			let dstRow = gFbPhys + (((y as U64) * (gFbStride as U64) + (x0 as U64)) * 4u64)
+			var i = 0i32
+			// Copy 2 pixels at a time (64-bit stores).
+			let pairEnd = span - 1i32
+			for i < pairEnd {
+				let off = (i as U64) * 4u64
+				*((dstRow + off) as *U64) = *((srcRow + off) as *U64)
+				i += 2i32
+			}
+			if i < span {
+				let off = (i as U64) * 4u64
+				*((dstRow + off) as *U32) = *((srcRow + off) as *U32)
+			}
+			y += 1i32
+		}
+	}
+}
+
+@NoGc
+pub fun GfxPutPixel(x: I32, y: I32, xrgb: U32) {
+	unsafe {
+		if gBackBuf == 0u64 || x < 0i32 || y < 0i32 || x >= gWidth || y >= gHeight {
+			return
+		}
+		let addr = gBackBuf + (((y as U64) * (gBackStride as U64) + (x as U64)) * 4u64)
+		*(addr as *U32) = GfxPackColor(xrgb)
+	}
+	GfxMarkDirty(x, y, 1i32, 1i32)
+}
+
+@NoGc
+pub fun GfxFillRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	unsafe {
+		if gBackBuf == 0u64 {
+			return
+		}
+		var x0 = x
+		var y0 = y
+		var x1 = x + w
+		var y1 = y + h
+		if x0 < 0i32 {
+			x0 = 0i32
+		}
+		if y0 < 0i32 {
+			y0 = 0i32
+		}
+		if x1 > gWidth {
+			x1 = gWidth
+		}
+		if y1 > gHeight {
+			y1 = gHeight
+		}
+		if x0 >= x1 || y0 >= y1 {
+			return
+		}
+		let packed = GfxPackColor(xrgb)
+		let packed2 = (packed as U64) | ((packed as U64) << 32u64)
+		let span = x1 - x0
+		let pairEnd = span - 1i32
+		var ry = y0
+		for ry < y1 {
+			let rowBase = gBackBuf + (((ry as U64) * (gBackStride as U64) + (x0 as U64)) * 4u64)
+			var i = 0i32
+			for i < pairEnd {
+				*((rowBase + ((i as U64) * 4u64)) as *U64) = packed2
+				i += 2i32
+			}
+			if i < span {
+				*((rowBase + ((i as U64) * 4u64)) as *U32) = packed
+			}
+			ry += 1i32
+		}
+		GfxMarkDirty(x0, y0, x1 - x0, y1 - y0)
+	}
+}
+
+@NoGc
+pub fun GfxFillGradV(x: I32, y: I32, w: I32, h: I32, topXrgb: U32, botXrgb: U32) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	let r0 = ((topXrgb >> 16u32) & 0xFFu32) as I32
+	let g0 = ((topXrgb >> 8u32) & 0xFFu32) as I32
+	let b0 = (topXrgb & 0xFFu32) as I32
+	let r1 = ((botXrgb >> 16u32) & 0xFFu32) as I32
+	let g1 = ((botXrgb >> 8u32) & 0xFFu32) as I32
+	let b1 = (botXrgb & 0xFFu32) as I32
+	let denom = if h > 1i32 { h - 1i32 } else { 1i32 }
+	var row = 0i32
+	for row < h {
+		let r = (r0 + ((r1 - r0) * row) / denom) as U32
+		let g = (g0 + ((g1 - g0) * row) / denom) as U32
+		let b = (b0 + ((b1 - b0) * row) / denom) as U32
+		let col = (r << 16u32) | (g << 8u32) | b
+		GfxFillRect(x, y + row, w, 1i32, col)
+		row += 1i32
+	}
+}
+
+@NoGc
+pub fun GfxDrawRect(x: I32, y: I32, w: I32, h: I32, xrgb: U32) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	GfxFillRect(x, y, w, 1i32, xrgb)
+	if h > 1i32 {
+		GfxFillRect(x, y + h - 1i32, w, 1i32, xrgb)
+	}
+	if h > 2i32 {
+		GfxFillRect(x, y + 1i32, 1i32, h - 2i32, xrgb)
+		if w > 1i32 {
+			GfxFillRect(x + w - 1i32, y + 1i32, 1i32, h - 2i32, xrgb)
+		}
+	}
+}
+
+@NoGc
+pub fun GfxFillRoundedRect(x: I32, y: I32, w: I32, h: I32, radius: I32, xrgb: U32) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	var r = radius
+	if r <= 0i32 {
+		GfxFillRect(x, y, w, h, xrgb)
+		return
+	}
+	if r * 2i32 > w {
+		r = w / 2i32
+	}
+	if r * 2i32 > h {
+		r = h / 2i32
+	}
+	if h > r * 2i32 {
+		GfxFillRect(x, y + r, w, h - r * 2i32, xrgb)
+	}
+	let r2 = r * r
+	var row = 0i32
+	for row < r {
+		// Integer distance trim from corners.
+		let dy = r - row
+		var inset = 0i32
+		for inset < r {
+			let dx = r - inset
+			if (dx * dx + dy * dy) <= r2 {
+				break
+			}
+			inset += 1i32
+		}
+		let span = w - inset * 2i32
+		if span > 0i32 {
+			GfxFillRect(x + inset, y + row, span, 1i32, xrgb)
+			GfxFillRect(x + inset, y + h - 1i32 - row, span, 1i32, xrgb)
+		}
+		row += 1i32
+	}
+}
+
+@NoGc
+pub fun GfxDrawChar(x: I32, y: I32, ch: U8, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
+	unsafe {
+		if gBackBuf == 0u64 {
+			return
+		}
+		if x + FONT_W <= 0i32 || y + FONT_H <= 0i32 || x >= gWidth || y >= gHeight {
+			return
+		}
+		let fg = GfxPackColor(fgXrgb)
+		let bg = GfxPackColor(bgXrgb)
+		var row = 0i32
+		for row < FONT_H {
+			let py = y + row
+			if py >= 0i32 && py < gHeight {
+				let bits = FontGlyphRow(ch, row)
+				let rowAddr = gBackBuf + ((py as U64) * (gBackStride as U64) * 4u64)
+				var col = 0i32
+				for col < FONT_W {
+					let px = x + col
+					if px >= 0i32 && px < gWidth {
+						let mask = (0x80u32 >> (col as U32)) as U8
+						if (bits & mask) != 0u8 {
+							*((rowAddr + ((px as U64) * 4u64)) as *U32) = fg
+						} else if opaqueBg {
+							*((rowAddr + ((px as U64) * 4u64)) as *U32) = bg
+						}
+					}
+					col += 1i32
+				}
+			}
+			row += 1i32
+		}
+		GfxMarkDirty(x, y, FONT_W, FONT_H)
+	}
+}
+
+@NoGc
+pub fun GfxDrawText(x: I32, y: I32, s: String, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var cx = x
+	var i = 0
+	for i < n {
+		GfxDrawChar(cx, y, bs[i], fgXrgb, bgXrgb, opaqueBg)
+		cx = cx + FONT_W
+		i += 1
+	}
+}
+
+@NoGc
+pub fun GfxDrawTextPtr(x: I32, y: I32, ptr: *U8, len: U64, fgXrgb: U32, bgXrgb: U32, opaqueBg: Bool) {
+	if (ptr as U64) == 0u64 || len == 0u64 {
+		return
+	}
+	var cx = x
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			let ch = *(ptr + (i as I64))
+			GfxDrawChar(cx, y, ch, fgXrgb, bgXrgb, opaqueBg)
+			cx = cx + FONT_W
+			i += 1u64
+		}
+	}
+}
+
+@NoGc
+pub fun GfxBlitXrgbClipped(
+	dstX: I32,
+	dstY: I32,
+	src: *U32,
+	srcW: I32,
+	srcH: I32,
+	srcStridePixels: I32,
+	clipX: I32,
+	clipY: I32,
+	clipW: I32,
+	clipH: I32,
+) {
+	if (src as U64) == 0u64 || srcW <= 0i32 || srcH <= 0i32 || srcStridePixels < srcW {
+		return
+	}
+	unsafe {
+		if gBackBuf == 0u64 {
+			return
+		}
+		var minX = clipX
+		var minY = clipY
+		var maxX = clipX + clipW
+		var maxY = clipY + clipH
+		if minX < 0i32 {
+			minX = 0i32
+		}
+		if minY < 0i32 {
+			minY = 0i32
+		}
+		if maxX > gWidth {
+			maxX = gWidth
+		}
+		if maxY > gHeight {
+			maxY = gHeight
+		}
+
+		var x0 = dstX
+		var y0 = dstY
+		var x1 = dstX + srcW
+		var y1 = dstY + srcH
+		if x0 < minX {
+			x0 = minX
+		}
+		if y0 < minY {
+			y0 = minY
+		}
+		if x1 > maxX {
+			x1 = maxX
+		}
+		if y1 > maxY {
+			y1 = maxY
+		}
+		if x0 >= x1 || y0 >= y1 {
+			return
+		}
+
+		let needSwap = (gFormat == abi.FB_FMT_RGBX8888)
+		let srcBase = src as U64
+		var py = y0
+		for py < y1 {
+			let sy = py - dstY
+			let srcRow = srcBase + (((sy as U64) * (srcStridePixels as U64) + ((x0 - dstX) as U64)) * 4u64)
+			let dstRow = gBackBuf + (((py as U64) * (gBackStride as U64) + (x0 as U64)) * 4u64)
+			let span = x1 - x0
+			var i = 0i32
+			if !needSwap {
+				let pairEnd = span - 1i32
+				for i < pairEnd {
+					let off = (i as U64) * 4u64
+					*((dstRow + off) as *U64) = *((srcRow + off) as *U64) & 0x00FFFFFF00FFFFFFu64
+					i += 2i32
+				}
+				if i < span {
+					let off = (i as U64) * 4u64
+					*((dstRow + off) as *U32) = *((srcRow + off) as *U32) & 0x00FFFFFFu32
+				}
+			} else {
+				for i < span {
+					let off = (i as U64) * 4u64
+					let px = *((srcRow + off) as *U32)
+					let r = (px >> 16u32) & 0xFFu32
+					let g = (px >> 8u32) & 0xFFu32
+					let b = px & 0xFFu32
+					*((dstRow + off) as *U32) = r | (g << 8u32) | (b << 16u32)
+					i += 1i32
+				}
+			}
+			py += 1i32
+		}
+		GfxMarkDirty(x0, y0, x1 - x0, y1 - y0)
+	}
+}
+
+@NoGc
+pub fun GfxBlitXrgb(dstX: I32, dstY: I32, src: *U32, srcW: I32, srcH: I32, srcStridePixels: I32) {
+	GfxBlitXrgbClipped(dstX, dstY, src, srcW, srcH, srcStridePixels, 0i32, 0i32, unsafe gWidth, unsafe gHeight)
+}
+
+@NoGc
+pub fun GfxDrawCursor(mx: I32, my: I32) {
+	unsafe {
+		if gBackBuf == 0u64 {
+			return
+		}
+		let cOutline = GfxPackColor(0x0F172Au32)
+		let cFill = GfxPackColor(0xF8FAFCu32)
+		let cShadow = GfxPackColor(0x334155u32)
+		var ry = 0i32
+		for ry < CURSOR_H {
+			let py = my + ry
+			if py >= 0i32 && py < gHeight {
+				let rowAddr = gBackBuf + ((py as U64) * (gBackStride as U64) * 4u64)
+				var rx = 0i32
+				for rx < CURSOR_W {
+					let px = mx + rx
+					if px >= 0i32 && px < gWidth {
+						let code = CURSOR_SPRITE[(ry * CURSOR_W + rx) as I64]
+						if code == 1u8 {
+							*((rowAddr + ((px as U64) * 4u64)) as *U32) = cOutline
+						} else if code == 2u8 {
+							*((rowAddr + ((px as U64) * 4u64)) as *U32) = cFill
+						} else if code == 3u8 {
+							*((rowAddr + ((px as U64) * 4u64)) as *U32) = cShadow
+						}
+					}
+					rx += 1i32
+				}
+			}
+			ry += 1i32
+		}
+		GfxMarkDirty(mx, my, CURSOR_W, CURSOR_H)
+	}
+}

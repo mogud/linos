@@ -1,0 +1,264 @@
+@file:Bare
+
+// PIT (8254) 1000 Hz tick timer with PIT-channel-2 TSC calibration and
+// smooth monotonic/wall nanosecond clocks.
+
+import core.ffi { CFunc }
+import kernel.abi
+import kernel.boot
+
+const PIT_CH0_DATA: U16 = 0x40u16
+const PIT_CH2_DATA: U16 = 0x42u16
+const PIT_CMD: U16 = 0x43u16
+const PIT_PORT_B: U16 = 0x61u16
+
+// 1193182 Hz / 1193 ~= 1000.15 Hz (1 ms per tick)
+const PIT_DIVISOR_1000HZ: U16 = 1193u16
+// 10 ms gate for channel 2 TSC calibration: 1193182 / 100 ~= 11932
+const PIT_CAL_DIVISOR_10MS: U16 = 11932u16
+
+// Default wall-clock epoch offset: 2026-01-01T00:00:00Z in Unix nanoseconds.
+const WALL_EPOCH_2026_NS: I64 = 1767225600000000000i64
+
+const NS_PER_SEC: U64 = 1000000000u64
+const NS_PER_MS: U64 = 1000000u64
+
+unsafe var gTicks: U64 = 0u64
+unsafe var gStartTsc: U64 = 0u64
+unsafe var gTscFreqHz: U64 = 0u64
+unsafe var gLastMonoNs: I64 = 0i64
+unsafe var gPumpHookAddr: U64 = 0u64
+unsafe var gInitialized: Bool = false
+
+@NoGc
+fun ReadTsc() -> U64 {
+	var lo: U64 = 0u64
+	var hi: U64 = 0u64
+	unsafe {
+		asm(out lo, out hi, "rax", "rdx") {
+			rdtsc
+			mov ${lo}, rax
+			mov ${hi}, rdx
+		}
+	}
+	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
+}
+
+@NoGc
+fun ReadRflags() -> U64 {
+	var flags: U64 = 0u64
+	unsafe {
+		asm(out flags, "rax") {
+			pushfq
+			pop rax
+			mov ${flags}, rax
+		}
+	}
+	flags
+}
+
+@NoGc
+fun CpuPause() {
+	unsafe {
+		asm {
+			pause
+		}
+	}
+}
+
+@NoGc
+fun CpuHlt() {
+	unsafe {
+		asm {
+			hlt
+		}
+	}
+}
+
+@NoGc
+fun CalibrateTscWithPitCh2() -> U64 {
+	// Disable speaker and gate ch2 low first.
+	let prev = boot.IoIn8(PIT_PORT_B)
+	boot.IoOut8(PIT_PORT_B, prev & 0xFCu8)
+
+	// Channel 2, lobyte/hibyte, mode 0 (interrupt on terminal count), binary.
+	boot.IoOut8(PIT_CMD, 0xB0u8)
+	boot.IoOut8(PIT_CH2_DATA, (PIT_CAL_DIVISOR_10MS & 0xFFu16) as U8)
+	boot.IoOut8(PIT_CH2_DATA, ((PIT_CAL_DIVISOR_10MS >> 8u16) & 0xFFu16) as U8)
+
+	// Latch gate high (bit 0 = 1, bit 1 = 0).
+	let gateHigh = (prev & 0xFCu8) | 0x01u8
+	boot.IoOut8(PIT_PORT_B, gateHigh)
+	let t0 = ReadTsc()
+
+	// Wait for channel 2 output (port 0x61 bit 5) to go high.
+	var spin: U64 = 0u64
+	var done = false
+	for spin < 50000000u64 {
+		if (boot.IoIn8(PIT_PORT_B) & 0x20u8) != 0u8 {
+			done = true
+			break
+		}
+		CpuPause()
+		spin += 1u64
+	}
+	let t1 = ReadTsc()
+
+	// Restore port B state (gate off).
+	boot.IoOut8(PIT_PORT_B, prev & 0xFCu8)
+
+	if !done || t1 <= t0 {
+		return 0u64
+	}
+	let freq = (t1 - t0) * 100u64
+	// Sanity range: 100 MHz .. 20 GHz.
+	if freq < 100000000u64 || freq > 20000000000u64 {
+		return 0u64
+	}
+	freq
+}
+
+@NoGc
+fun TscDeltaToNs(delta: U64, freqHz: U64) -> U64 {
+	if freqHz == 0u64 {
+		return 0u64
+	}
+	let secs = delta / freqHz
+	let rem = delta % freqHz
+	var subNs: U64 = 0u64
+	if freqHz <= 18000000000u64 {
+		// rem < freqHz <= 1.8e10, so rem * 1e9 <= 1.8e19 < U64::MAX
+		subNs = (rem * NS_PER_SEC) / freqHz
+	} else {
+		let khz = freqHz / 1000u64
+		if khz > 0u64 {
+			subNs = (rem * 1000000u64) / khz
+		}
+	}
+	(secs * NS_PER_SEC) + subNs
+}
+
+@NoGc
+pub fun TimerInit() {
+	unsafe {
+		gTicks = 0u64
+		gLastMonoNs = 0i64
+
+		// Calibrate TSC before programming IRQ0 so monotonic time is smooth immediately.
+		gTscFreqHz = CalibrateTscWithPitCh2()
+
+		// Program PIT channel 0: mode 3 (square wave), lobyte/hibyte, binary.
+		boot.IoOut8(PIT_CMD, 0x36u8)
+		boot.IoOut8(PIT_CH0_DATA, (PIT_DIVISOR_1000HZ & 0xFFu16) as U8)
+		boot.IoOut8(PIT_CH0_DATA, ((PIT_DIVISOR_1000HZ >> 8u16) & 0xFFu16) as U8)
+
+		gStartTsc = ReadTsc()
+		gInitialized = true
+	}
+}
+
+@NoGc
+pub fun TimerSetPumpHook(hook: ?CFunc[() -> Unit]) {
+	unsafe {
+		match hook {
+			.Some(f) => gPumpHookAddr = f.Addr() as U64
+			.None => gPumpHookAddr = 0u64
+		}
+	}
+}
+
+@NoGc
+pub fun TimerSetPumpHookAddr(addr: U64) {
+	unsafe {
+		gPumpHookAddr = addr
+	}
+}
+
+@NoGc
+pub fun TimerOnIrq() {
+	unsafe {
+		let ticks = gTicks + 1u64
+		gTicks = ticks
+		if gTscFreqHz == 0u64 && ticks >= 100u64 {
+			let now = ReadTsc()
+			if now > gStartTsc {
+				let freq = ((now - gStartTsc) * 1000u64) / ticks
+				if freq >= 100000000u64 && freq <= 20000000000u64 {
+					gTscFreqHz = freq
+				}
+			}
+		}
+	}
+}
+
+@NoGc
+pub fun TimerGetTicks() -> U64 {
+	unsafe gTicks
+}
+
+@NoGc
+pub fun TimerGetSeconds() -> U64 {
+	unsafe gTicks / 1000u64
+}
+
+@NoGc
+pub fun TimerGetTscFreqHz() -> U64 {
+	unsafe gTscFreqHz
+}
+
+@NoGc
+pub fun TimerClockNs(kind: I32) -> I64 {
+	unsafe {
+		var monoU64: U64 = 0u64
+		if gInitialized && gTscFreqHz != 0u64 {
+			let now = ReadTsc()
+			if now >= gStartTsc {
+				monoU64 = TscDeltaToNs(now - gStartTsc, gTscFreqHz)
+			}
+		} else {
+			monoU64 = gTicks * NS_PER_MS
+		}
+		var mono = monoU64 as I64
+		if mono < gLastMonoNs {
+			mono = gLastMonoNs
+		} else {
+			gLastMonoNs = mono
+		}
+		if kind == abi.LIN_PAL_CLOCK_WALL {
+			WALL_EPOCH_2026_NS + mono
+		} else {
+			mono
+		}
+	}
+}
+
+@NoGc
+pub fun TimerSleepNs(ns: I64) {
+	if ns <= 0i64 {
+		return
+	}
+	let start = TimerClockNs(abi.LIN_PAL_CLOCK_MONOTONIC)
+	let deadline = start + ns
+	let canHlt = (ReadRflags() & 0x200u64) != 0u64
+	var spins: U64 = 0u64
+	// Safety cap for uncalibrated/stalled timer edge cases.
+	let maxSpins: U64 = 50000000u64
+
+	for spins < maxSpins {
+		let now = TimerClockNs(abi.LIN_PAL_CLOCK_MONOTONIC)
+		if now >= deadline {
+			break
+		}
+		let hookAddr = unsafe gPumpHookAddr
+		if hookAddr != 0u64 {
+			let hookFn = hookAddr as CFunc[() -> Unit]
+			unsafe hookFn.Call()
+		}
+		if canHlt {
+			CpuHlt()
+		} else {
+			CpuPause()
+		}
+		spins += 1u64
+	}
+}

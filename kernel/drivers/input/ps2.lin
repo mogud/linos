@@ -1,0 +1,534 @@
+@file:Bare
+
+// i8042 PS/2 keyboard (Scancode Set 1) and 3-byte mouse driver.
+// Supports both IRQ-driven (IRQ1/IRQ12) and safe non-blocking polling.
+
+import core.mem
+import kernel.abi
+import kernel.boot
+
+const PS2_DATA: U16 = 0x60u16
+const PS2_STATUS: U16 = 0x64u16
+const PS2_CMD: U16 = 0x64u16
+
+const PS2_STAT_OBF: U8 = 0x01u8 // Output buffer full (data ready to read)
+const PS2_STAT_IBF: U8 = 0x02u8 // Input buffer full (wait before writing)
+const PS2_STAT_AUX: U8 = 0x20u8 // Data came from mouse (auxiliary port)
+
+const EVT_QUEUE_CAP: I64 = 128
+
+// Key code values for extended navigation keys emitted in WinEvent.code.
+pub const KEY_ARROW_UP: U32 = 0xE048u32
+pub const KEY_ARROW_DOWN: U32 = 0xE050u32
+pub const KEY_ARROW_LEFT: U32 = 0xE04Bu32
+pub const KEY_ARROW_RIGHT: U32 = 0xE04Du32
+
+unsafe var gEvtQueue: Array[abi.WinEvent, 128] = mem.Uninit[Array[abi.WinEvent, 128]]()
+unsafe var gEvtHead: I64 = 0
+unsafe var gEvtTail: I64 = 0
+
+unsafe var gBoundW: I32 = 1024i32
+unsafe var gBoundH: I32 = 768i32
+unsafe var gMouseX: I32 = 512i32
+unsafe var gMouseY: I32 = 384i32
+unsafe var gMouseButtons: U32 = 0u32
+
+unsafe var gMousePacket: Array[U8, 3] = Array.Zero()
+unsafe var gMousePhase: I32 = 0i32
+
+unsafe var gExtended: Bool = false
+unsafe var gMods: U32 = 0u32
+unsafe var gCapsLock: Bool = false
+
+@NoGc
+fun IrqSaveDisable() -> U64 {
+	var flags: U64 = 0u64
+	unsafe {
+		asm(out flags, "rax") {
+			pushfq
+			pop rax
+			cli
+			mov ${flags}, rax
+		}
+	}
+	flags
+}
+
+@NoGc
+fun IrqRestore(flags: U64) {
+	if (flags & 0x200u64) != 0u64 {
+		unsafe {
+			asm {
+				sti
+			}
+		}
+	}
+}
+
+@NoGc
+fun Ps2WaitWrite() -> Bool {
+	var spin = 0
+	for spin < 100000 {
+		if (boot.IoIn8(PS2_STATUS) & PS2_STAT_IBF) == 0u8 {
+			return true
+		}
+		spin += 1
+	}
+	false
+}
+
+@NoGc
+fun Ps2WaitRead() -> Bool {
+	var spin = 0
+	for spin < 100000 {
+		if (boot.IoIn8(PS2_STATUS) & PS2_STAT_OBF) != 0u8 {
+			return true
+		}
+		spin += 1
+	}
+	false
+}
+
+@NoGc
+fun Ps2Flush() {
+	var i = 0
+	for i < 64 {
+		if (boot.IoIn8(PS2_STATUS) & PS2_STAT_OBF) == 0u8 {
+			break
+		}
+		_ = boot.IoIn8(PS2_DATA)
+		i += 1
+	}
+}
+
+@NoGc
+fun Ps2WriteCmd(cmd: U8) -> Bool {
+	if !Ps2WaitWrite() {
+		return false
+	}
+	boot.IoOut8(PS2_CMD, cmd)
+	true
+}
+
+@NoGc
+fun Ps2WriteData(val: U8) -> Bool {
+	if !Ps2WaitWrite() {
+		return false
+	}
+	boot.IoOut8(PS2_DATA, val)
+	true
+}
+
+@NoGc
+fun Ps2MouseSend(val: U8) -> Bool {
+	if !Ps2WriteCmd(0xD4u8) {
+		return false
+	}
+	if !Ps2WriteData(val) {
+		return false
+	}
+	if Ps2WaitRead() {
+		_ = boot.IoIn8(PS2_DATA)
+		return true
+	}
+	false
+}
+
+@NoGc
+fun PushEventLocked(ev: abi.WinEvent) {
+	unsafe {
+		let nextTail = (gEvtTail + 1) % EVT_QUEUE_CAP
+		if nextTail == gEvtHead {
+			// Queue full: drop oldest to keep input responsive.
+			gEvtHead = (gEvtHead + 1) % EVT_QUEUE_CAP
+		}
+		gEvtQueue[gEvtTail] = ev
+		gEvtTail = nextTail
+	}
+}
+
+@NoGc
+fun TranslateSet1Ascii(make: U8, shift: Bool, caps: Bool) -> U8 {
+	let upper = shift != caps
+	match make {
+		0x01u8 => 27u8 // Esc
+		0x02u8 => if shift { 33u8 } else { 49u8 }  // ! / 1
+		0x03u8 => if shift { 64u8 } else { 50u8 }  // @ / 2
+		0x04u8 => if shift { 35u8 } else { 51u8 }  // # / 3
+		0x05u8 => if shift { 36u8 } else { 52u8 }  // $ / 4
+		0x06u8 => if shift { 37u8 } else { 53u8 }  // % / 5
+		0x07u8 => if shift { 94u8 } else { 54u8 }  // ^ / 6
+		0x08u8 => if shift { 38u8 } else { 55u8 }  // & / 7
+		0x09u8 => if shift { 42u8 } else { 56u8 }  // * / 8
+		0x0Au8 => if shift { 40u8 } else { 57u8 }  // ( / 9
+		0x0Bu8 => if shift { 41u8 } else { 48u8 }  // ) / 0
+		0x0Cu8 => if shift { 95u8 } else { 45u8 }  // _ / -
+		0x0Du8 => if shift { 43u8 } else { 61u8 }  // + / =
+		0x0Eu8 => 8u8  // Backspace
+		0x0Fu8 => 9u8  // Tab
+		0x10u8 => if upper { 81u8 } else { 113u8 } // Q / q
+		0x11u8 => if upper { 87u8 } else { 119u8 } // W / w
+		0x12u8 => if upper { 69u8 } else { 101u8 } // E / e
+		0x13u8 => if upper { 82u8 } else { 114u8 } // R / r
+		0x14u8 => if upper { 84u8 } else { 116u8 } // T / t
+		0x15u8 => if upper { 89u8 } else { 121u8 } // Y / y
+		0x16u8 => if upper { 85u8 } else { 117u8 } // U / u
+		0x17u8 => if upper { 73u8 } else { 105u8 } // I / i
+		0x18u8 => if upper { 79u8 } else { 111u8 } // O / o
+		0x19u8 => if upper { 80u8 } else { 112u8 } // P / p
+		0x1Au8 => if shift { 123u8 } else { 91u8 } // { / [
+		0x1Bu8 => if shift { 125u8 } else { 93u8 } // } / ]
+		0x1Cu8 => 10u8 // Enter
+		0x1Eu8 => if upper { 65u8 } else { 97u8 }  // A / a
+		0x1Fu8 => if upper { 83u8 } else { 115u8 } // S / s
+		0x20u8 => if upper { 68u8 } else { 100u8 } // D / d
+		0x21u8 => if upper { 70u8 } else { 102u8 } // F / f
+		0x22u8 => if upper { 71u8 } else { 103u8 } // G / g
+		0x23u8 => if upper { 72u8 } else { 104u8 } // H / h
+		0x24u8 => if upper { 74u8 } else { 106u8 } // J / j
+		0x25u8 => if upper { 75u8 } else { 107u8 } // K / k
+		0x26u8 => if upper { 76u8 } else { 108u8 } // L / l
+		0x27u8 => if shift { 58u8 } else { 59u8 }  // : / ;
+		0x28u8 => if shift { 34u8 } else { 39u8 }  // " / '
+		0x29u8 => if shift { 126u8 } else { 96u8 } // ~ / `
+		0x2Bu8 => if shift { 124u8 } else { 92u8 } // | / \
+		0x2Cu8 => if upper { 90u8 } else { 122u8 } // Z / z
+		0x2Du8 => if upper { 88u8 } else { 120u8 } // X / x
+		0x2Eu8 => if upper { 67u8 } else { 99u8 }  // C / c
+		0x2Fu8 => if upper { 86u8 } else { 118u8 } // V / v
+		0x30u8 => if upper { 66u8 } else { 98u8 }  // B / b
+		0x31u8 => if upper { 78u8 } else { 110u8 } // N / n
+		0x32u8 => if upper { 77u8 } else { 109u8 } // M / m
+		0x33u8 => if shift { 60u8 } else { 44u8 }  // < / ,
+		0x34u8 => if shift { 62u8 } else { 46u8 }  // > / .
+		0x35u8 => if shift { 63u8 } else { 47u8 }  // ? / /
+		0x39u8 => 32u8 // Space
+		_ => 0u8
+	}
+}
+
+@NoGc
+fun ProcessKeyByteLocked(sc: U8) {
+	unsafe {
+		if sc == 0xE0u8 {
+			gExtended = true
+			return
+		}
+		if sc == 0xE1u8 {
+			// Pause/Break prefix - ignore extended sequence.
+			return
+		}
+		let ext = gExtended
+		gExtended = false
+		let released = (sc & 0x80u8) != 0u8
+		let make = sc & 0x7Fu8
+
+		// Update modifier tracking.
+		if !ext && (make == 0x2Au8 || make == 0x36u8) {
+			if released {
+				gMods = gMods & ~abi.WIN_MOD_SHIFT
+			} else {
+				gMods = gMods | abi.WIN_MOD_SHIFT
+			}
+		} else if make == 0x1Du8 {
+			if released {
+				gMods = gMods & ~abi.WIN_MOD_CTRL
+			} else {
+				gMods = gMods | abi.WIN_MOD_CTRL
+			}
+		} else if make == 0x38u8 {
+			if released {
+				gMods = gMods & ~abi.WIN_MOD_ALT
+			} else {
+				gMods = gMods | abi.WIN_MOD_ALT
+			}
+		} else if !ext && make == 0x3Au8 && !released {
+			gCapsLock = !gCapsLock
+		}
+
+		let shift = (gMods & abi.WIN_MOD_SHIFT) != 0u32
+		var ch: U8 = 0u8
+		if ext {
+			if make == 0x1Cu8 {
+				ch = 10u8 // Numpad Enter
+			} else if make == 0x35u8 {
+				ch = 47u8 // Numpad /
+			}
+		} else {
+			ch = TranslateSet1Ascii(make, shift, gCapsLock)
+		}
+
+		let code = if ext { 0xE000u32 | (make as U32) } else { make as U32 }
+		let kind = if released { abi.WIN_EVT_KEY_UP } else { abi.WIN_EVT_KEY_DOWN }
+		let ev = abi.WinEvent {
+			kind: kind
+			code: code
+			ch: ch as U32
+			mods: gMods
+			x: gMouseX
+			y: gMouseY
+			reserved0: 0u32
+			reserved1: 0u32
+		}
+		PushEventLocked(ev)
+	}
+}
+
+@NoGc
+fun ProcessMouseByteLocked(b: U8) {
+	unsafe {
+		if gMousePhase == 0i32 {
+			// Bit 3 of byte 0 is always 1 in standard PS/2 3-byte packets.
+			if (b & 0x08u8) == 0u8 {
+				return
+			}
+			gMousePacket[0] = b
+			gMousePhase = 1i32
+			return
+		}
+		if gMousePhase == 1i32 {
+			gMousePacket[1] = b
+			gMousePhase = 2i32
+			return
+		}
+		gMousePacket[2] = b
+		gMousePhase = 0i32
+
+		let b0 = gMousePacket[0]
+		let b1 = gMousePacket[1]
+		let b2 = gMousePacket[2]
+		// Drop overflowed packets.
+		if (b0 & 0xC0u8) != 0u8 {
+			return
+		}
+
+		var dx = b1 as I32
+		if (b0 & 0x10u8) != 0u8 {
+			dx = dx - 256i32
+		}
+		var dy = b2 as I32
+		if (b0 & 0x20u8) != 0u8 {
+			dy = dy - 256i32
+		}
+
+		var nx = gMouseX + dx
+		var ny = gMouseY - dy
+		if nx < 0i32 {
+			nx = 0i32
+		}
+		if nx >= gBoundW {
+			nx = gBoundW - 1i32
+		}
+		if ny < 0i32 {
+			ny = 0i32
+		}
+		if ny >= gBoundH {
+			ny = gBoundH - 1i32
+		}
+		let moved = (nx != gMouseX) || (ny != gMouseY)
+		gMouseX = nx
+		gMouseY = ny
+
+		let newBtns = (b0 & 0x07u8) as U32
+		let oldBtns = gMouseButtons
+		gMouseButtons = newBtns
+
+		if moved {
+			let mv = abi.WinEvent {
+				kind: abi.WIN_EVT_MOUSE_MOVE
+				code: 0u32
+				ch: 0u32
+				mods: gMods
+				x: gMouseX
+				y: gMouseY
+				reserved0: gMouseButtons
+				reserved1: 0u32
+			}
+			PushEventLocked(mv)
+		}
+
+		var bit: U32 = 1u32
+		for bit <= 4u32 {
+			let wasDown = (oldBtns & bit) != 0u32
+			let isDown = (newBtns & bit) != 0u32
+			if wasDown != isDown {
+				let kind = if isDown { abi.WIN_EVT_MOUSE_DOWN } else { abi.WIN_EVT_MOUSE_UP }
+				let ev = abi.WinEvent {
+					kind: kind
+					code: bit
+					ch: 0u32
+					mods: gMods
+					x: gMouseX
+					y: gMouseY
+					reserved0: gMouseButtons
+					reserved1: 0u32
+				}
+				PushEventLocked(ev)
+			}
+			bit = bit << 1u32
+		}
+	}
+}
+
+@NoGc
+pub fun InputSetBounds(width: I32, height: I32) {
+	if width <= 0i32 || height <= 0i32 {
+		return
+	}
+	let flags = IrqSaveDisable()
+	unsafe {
+		gBoundW = width
+		gBoundH = height
+		if gMouseX >= gBoundW {
+			gMouseX = gBoundW - 1i32
+		}
+		if gMouseY >= gBoundH {
+			gMouseY = gBoundH - 1i32
+		}
+		if gMouseX < 0i32 {
+			gMouseX = 0i32
+		}
+		if gMouseY < 0i32 {
+			gMouseY = 0i32
+		}
+	}
+	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputInit() {
+	let flags = IrqSaveDisable()
+	unsafe {
+		mem.Zero(&gEvtQueue[0] as *U8, SizeOf[Array[abi.WinEvent, 128]]())
+		gEvtHead = 0
+		gEvtTail = 0
+		gMousePhase = 0i32
+		gMouseButtons = 0u32
+		gExtended = false
+		gMods = 0u32
+		gCapsLock = false
+		gMouseX = gBoundW / 2i32
+		gMouseY = gBoundH / 2i32
+	}
+
+	// Disable both PS/2 ports during controller setup.
+	_ = Ps2WriteCmd(0xADu8)
+	_ = Ps2WriteCmd(0xA7u8)
+	Ps2Flush()
+
+	// Read, update, and write controller configuration byte.
+	var cfg: U8 = 0x47u8
+	if Ps2WriteCmd(0x20u8) && Ps2WaitRead() {
+		cfg = boot.IoIn8(PS2_DATA)
+	}
+	// Enable IRQ1 (bit 0), IRQ12 (bit 1), Scancode Set 1 translation (bit 6).
+	// Clear clock disable bits (bit 4 keyboard, bit 5 mouse).
+	cfg = (cfg | 0x43u8) & 0xCFu8
+	if Ps2WriteCmd(0x60u8) {
+		_ = Ps2WriteData(cfg)
+	}
+
+	// Re-enable keyboard port and auxiliary mouse port.
+	_ = Ps2WriteCmd(0xAEu8)
+	_ = Ps2WriteCmd(0xA8u8)
+
+	// Set mouse defaults (0xF6) and enable streaming data reporting (0xF4).
+	_ = Ps2MouseSend(0xF6u8)
+	_ = Ps2MouseSend(0xF4u8)
+
+	Ps2Flush()
+	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputOnKeyIrq() {
+	let flags = IrqSaveDisable()
+	var i = 0
+	for i < 8 {
+		let st = boot.IoIn8(PS2_STATUS)
+		if (st & PS2_STAT_OBF) == 0u8 {
+			break
+		}
+		let b = boot.IoIn8(PS2_DATA)
+		if (st & PS2_STAT_AUX) != 0u8 {
+			ProcessMouseByteLocked(b)
+		} else {
+			ProcessKeyByteLocked(b)
+		}
+		i += 1
+	}
+	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputOnMouseIrq() {
+	let flags = IrqSaveDisable()
+	var i = 0
+	for i < 8 {
+		let st = boot.IoIn8(PS2_STATUS)
+		if (st & PS2_STAT_OBF) == 0u8 {
+			break
+		}
+		let b = boot.IoIn8(PS2_DATA)
+		if (st & PS2_STAT_AUX) != 0u8 {
+			ProcessMouseByteLocked(b)
+		} else {
+			ProcessKeyByteLocked(b)
+		}
+		i += 1
+	}
+	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputPoll() {
+	let flags = IrqSaveDisable()
+	var i = 0
+	for i < 64 {
+		let st = boot.IoIn8(PS2_STATUS)
+		if (st & PS2_STAT_OBF) == 0u8 {
+			break
+		}
+		let b = boot.IoIn8(PS2_DATA)
+		if (st & PS2_STAT_AUX) != 0u8 {
+			ProcessMouseByteLocked(b)
+		} else {
+			ProcessKeyByteLocked(b)
+		}
+		i += 1
+	}
+	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputPopEvent(out: *abi.WinEvent) -> Bool {
+	if (out as U64) == 0u64 {
+		return false
+	}
+	let flags = IrqSaveDisable()
+	var ok = false
+	unsafe {
+		if gEvtHead != gEvtTail {
+			*out = gEvtQueue[gEvtHead]
+			gEvtHead = (gEvtHead + 1) % EVT_QUEUE_CAP
+			ok = true
+		}
+	}
+	IrqRestore(flags)
+	ok
+}
+
+@NoGc
+pub fun InputGetMouseX() -> I32 {
+	unsafe gMouseX
+}
+
+@NoGc
+pub fun InputGetMouseY() -> I32 {
+	unsafe gMouseY
+}
+
+@NoGc
+pub fun InputGetMouseButtons() -> U32 {
+	unsafe gMouseButtons
+}
