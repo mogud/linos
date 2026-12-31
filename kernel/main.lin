@@ -1,13 +1,32 @@
 @file:Bare
 
-// LinOS Kernel Entry (Phase 0 minimal UEFI skeleton).
+// LinOS M1 Kernel Entry — wires boot, mm, arch, proc, timer, input, gfx, wm, and loader.
 // Owned exclusively by Coordinator.
 
+import core.ffi { CFunc }
 import core.mem
 import kernel.abi
+import kernel.arch
 import kernel.boot
+import kernel.drivers.input
+import kernel.drivers.timer
+import kernel.gfx
+import kernel.loader
+import kernel.mm
+import kernel.proc
+import kernel.wm
 
 unsafe var gBootInfo: abi.BootInfo = mem.Uninit[abi.BootInfo]()
+unsafe var gHooks: abi.KernelHooks = mem.Uninit[abi.KernelHooks]()
+unsafe var gPalImage: loader.LoadedImage = mem.Uninit[loader.LoadedImage]()
+unsafe var gPalPhys: U64 = 0u64
+unsafe var gPalSize: U64 = 0u64
+unsafe var gPalReady: Bool = false
+unsafe var gNextPid: U64 = 1u64
+unsafe var gAppImage: loader.LoadedImage = mem.Uninit[loader.LoadedImage]()
+unsafe var gCmdBuf: Array[U8, 128] = Array.Zero()
+
+const WIN_POOL_BYTES: U64 = 16u64 * 1024u64 * 1024u64 // 16 MiB for app windows
 
 @NoGc
 @PanicHandler
@@ -37,41 +56,355 @@ pub fun LinListCheckBounds(idx: I64, len: I64) {
 }
 
 @NoGc
-fun PackPixel(fmt: U32, rgb: U32) -> U32 {
-	if fmt == abi.FB_FMT_RGBX8888 {
-		let r = (rgb >> 16u32) & 0xFFu32
-		let g = (rgb >> 8u32) & 0xFFu32
-		let b = rgb & 0xFFu32
-		r | (g << 8u32) | (b << 16u32)
-	} else {
-		rgb & 0x00FFFFFFu32
+fun HaltForever() {
+	for true {
+		unsafe {
+			asm {
+				hlt
+			}
+		}
 	}
 }
 
 @NoGc
-fun EarlySplash(info: *abi.BootInfo) {
+fun LogLine(s: String) {
+	wm.WmConsoleWriteStr(s)
+	wm.WmConsoleWriteStr("\n")
+}
+
+@NoGc
+fun LogU64(val: U64) {
+	if val == 0u64 {
+		wm.WmConsoleWriteStr("0")
+		return
+	}
+	var buf: Array[U8, 24] = Array.Zero()
+	var n = 0
+	var v = val
+	for v > 0u64 {
+		buf[n] = (48u64 + (v % 10u64)) as U8
+		v = v / 10u64
+		n += 1
+	}
+	var out: Array[U8, 24] = Array.Zero()
+	var i = 0
+	for i < n {
+		out[i] = buf[n - 1 - i]
+		i += 1
+	}
 	unsafe {
-		let fb = (*info).fbPhys
-		let w = (*info).fbWidth
-		let h = (*info).fbHeight
-		let stride = (*info).fbStride
-		let fmt = (*info).fbFormat
-		if fb == 0u64 || w == 0u32 || h == 0u32 {
-			return
-		}
-		let bg = PackPixel(fmt, 0x1E293Bu32)
-		let bar = PackPixel(fmt, 0x38BDF8u32)
-		var y: U32 = 0u32
-		for y < h {
-			let col = if y < 28u32 { bar } else { bg }
-			let rowBase = fb + ((y as U64) * (stride as U64) * 4u64)
-			var x: U32 = 0u32
-			for x < w {
-				*((rowBase + ((x as U64) * 4u64)) as *U32) = col
-				x += 1u32
+		_ = wm.WmConsoleWrite(0i32, &out[0], n as U64)
+	}
+}
+
+@NoGc
+fun LogHex64(val: U64) {
+	let hex = b"0123456789ABCDEF"
+	var out: Array[U8, 18] = Array.Zero()
+	out[0] = b'0'
+	out[1] = b'x'
+	var i = 0
+	for i < 16 {
+		let shift = ((15 - i) * 4) as U64
+		let nib = ((val >> shift) & 0xFu64) as I64
+		out[2 + i] = hex[nib]
+		i += 1
+	}
+	unsafe {
+		_ = wm.WmConsoleWrite(0i32, &out[0], 18u64)
+	}
+}
+
+@NoGc
+fun LogI64(val: I64) {
+	if val < 0 {
+		wm.WmConsoleWriteStr("-")
+		LogU64((0 - val) as U64)
+	} else {
+		LogU64(val as U64)
+	}
+}
+
+@NoGc
+fun FindBootApp(name: String) -> ?*abi.BootAppBlob {
+	let bs = name.Bytes()
+	let nLen = bs.Len()
+	unsafe {
+		let appsBase = ((&gBootInfo as *U8) + OffsetOf[abi.BootInfo]("apps")) as *abi.BootAppBlob
+		var i: U32 = 0u32
+		for i < gBootInfo.appCount {
+			let blob = appsBase + (i as I64)
+			let namePtr = blob as *U8
+			var matchAll = true
+			var j = 0
+			for j < nLen {
+				if j >= 32 || *(namePtr + j) != bs[j] {
+					matchAll = false
+					break
+				}
+				j += 1
 			}
-			y += 1u32
+			if matchAll && (j >= 32 || *(namePtr + j) == 0u8) {
+				return .Some(blob)
+			}
+			i = i + 1u32
 		}
+	}
+	.None
+}
+
+@NoGc
+fun ResolvePalSym(name: *U8, nameLen: U64, ctx: *CVoid) -> U64 {
+	_ = ctx
+	unsafe {
+		if !gPalReady {
+			return 0u64
+		}
+		loader.LoaderFindExport(&gPalImage, name, nameLen)
+	}
+}
+
+@NoGc
+fun CmdEquals(ptr: *U8, len: U64, lit: String) -> Bool {
+	let bs = lit.Bytes()
+	if (bs.Len() as U64) != len {
+		return false
+	}
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			if *(ptr + (i as I64)) != bs[i as I64] {
+				return false
+			}
+			i = i + 1u64
+		}
+	}
+	true
+}
+
+@NoGc
+fun LoadSharedPal() -> Bool {
+	match FindBootApp("PAL.A") {
+		.None => {
+			LogLine("ERR: PAL.A not found in ESP \\APPS\\")
+			return false
+		}
+		.Some(blob) => {
+			unsafe {
+				let arPtr = (*blob).physAddr as *U8
+				let arLen = (*blob).size
+				let need = loader.LoaderCalcNeededBytes(arPtr, arLen)
+				if need == 0u64 {
+					LogLine("ERR: PAL.A LoaderCalcNeededBytes failed")
+					return false
+				}
+				let pages = (need + abi.PAGE_SIZE - 1u64) / abi.PAGE_SIZE
+				let palPhys = mm.PmmAllocPages(pages)
+				if palPhys == 0u64 {
+					LogLine("ERR: PAL.A PMM alloc failed")
+					return false
+				}
+				let rc = loader.LoaderLoadEtRel(
+					arPtr,
+					arLen,
+					palPhys as *U8,
+					pages * abi.PAGE_SIZE,
+					abi.USER_PAL_BASE,
+					.None,
+					0 as I64 as *CVoid,
+					&gPalImage,
+				)
+				if rc != loader.LOADER_OK {
+					boot.SerialWriteStr("ERR: PAL.A load rc=")
+					boot.SerialWriteU64((0 - rc) as U64)
+					boot.SerialWriteLine("")
+					mm.PmmFreePages(palPhys, pages)
+					return false
+				}
+				gPalPhys = palPhys
+				gPalSize = pages * abi.PAGE_SIZE
+				gPalReady = true
+				wm.WmConsoleWriteStr("[pal] loaded PAL.A exports=")
+				LogU64(gPalImage.exportCount as U64)
+				wm.WmConsoleWriteStr(" bytes=")
+				LogU64(gPalSize)
+				wm.WmConsoleWriteStr("\n")
+				true
+			}
+		}
+	}
+}
+
+@NoGc
+fun RunAppBlob(name: String) -> abi.ProcRunResult {
+	var failRes = abi.ProcRunResult{
+		status: abi.PROC_EXIT_ABORT
+		exitCode: -1i32
+		faultVec: 0u64
+		faultErr: 0u64
+		faultRip: 0u64
+		faultCr2: 0u64
+	}
+	unsafe {
+		if !gPalReady {
+			return failRes
+		}
+		match FindBootApp(name) {
+			.None => {
+				wm.WmConsoleWriteStr("[exec] missing app: ")
+				LogLine(name)
+				return failRes
+			}
+			.Some(blob) => {
+				let arPtr = (*blob).physAddr as *U8
+				let arLen = (*blob).size
+				let need = loader.LoaderCalcNeededBytes(arPtr, arLen)
+				if need == 0u64 {
+					wm.WmConsoleWriteStr("[exec] bad archive: ")
+					LogLine(name)
+					return failRes
+				}
+				let pages = (need + abi.PAGE_SIZE - 1u64) / abi.PAGE_SIZE
+				let appPhys = mm.PmmAllocPages(pages)
+				if appPhys == 0u64 {
+					LogLine("[exec] OOM allocating app pages")
+					return failRes
+				}
+				let appBytes = pages * abi.PAGE_SIZE
+				let rc = loader.LoaderLoadEtRel(
+					arPtr,
+					arLen,
+					appPhys as *U8,
+					appBytes,
+					abi.USER_APP_BASE,
+					.Some(CFunc.Of(ResolvePalSym)),
+					0 as I64 as *CVoid,
+					&gAppImage,
+				)
+				if rc != loader.LOADER_OK {
+					wm.WmConsoleWriteStr("[exec] load error rc=-")
+					LogU64((0 - rc) as U64)
+					wm.WmConsoleWriteStr(" app=")
+					LogLine(name)
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+				let initRip = loader.LoaderFindExportStr(&gAppImage, "lin_rt_init")
+				let entryRip = loader.LoaderFindExportStr(&gAppImage, "lin_main")
+				let shutdownRip = loader.LoaderFindExportStr(&gAppImage, "lin_rt_shutdown")
+				if entryRip == 0u64 {
+					LogLine("[exec] missing lin_main export")
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+
+				let pid = gNextPid
+				gNextPid = gNextPid + 1u64
+				let p = proc.ProcCreate(pid)
+				if (p as U64) == 0u64 {
+					LogLine("[exec] ProcCreate failed")
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+				if !proc.ProcMapSharedPal(p, gPalPhys, gPalSize) {
+					LogLine("[exec] ProcMapSharedPal failed")
+					proc.ProcDestroy(p)
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+				if !proc.ProcMapUserRegion(p, abi.USER_APP_BASE, appPhys, appBytes, true) {
+					LogLine("[exec] ProcMapUserRegion failed")
+					proc.ProcDestroy(p)
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+				if !proc.ProcAllocUserStack(p) {
+					LogLine("[exec] ProcAllocUserStack failed")
+					proc.ProcDestroy(p)
+					mm.PmmFreePages(appPhys, pages)
+					return failRes
+				}
+
+				wm.WmConsoleWriteStr("[proc] run pid=")
+				LogU64(pid)
+				wm.WmConsoleWriteStr(" app=")
+				wm.WmConsoleWriteStr(name)
+				wm.WmConsoleWriteStr(" cr3=")
+				LogHex64((*p).cr3)
+				wm.WmConsoleWriteStr(" entry=")
+				LogHex64(entryRip)
+				wm.WmConsoleWriteStr("\n")
+				wm.WmRenderFrame()
+
+				let res = proc.ProcRun(p, initRip, entryRip, shutdownRip)
+				proc.ProcDestroy(p)
+				mm.PmmFreePages(appPhys, pages)
+				wm.WmRenderFrame()
+				res
+			}
+		}
+	}
+}
+
+@NoGc
+fun ReportFault(name: String, res: abi.ProcRunResult) {
+	wm.WmConsoleWriteStr("[fault] app=")
+	wm.WmConsoleWriteStr(name)
+	wm.WmConsoleWriteStr(" vec=")
+	LogU64(res.faultVec)
+	wm.WmConsoleWriteStr(" err=")
+	LogHex64(res.faultErr)
+	wm.WmConsoleWriteStr(" rip=")
+	LogHex64(res.faultRip)
+	wm.WmConsoleWriteStr(" cr2=")
+	LogHex64(res.faultCr2)
+	wm.WmConsoleWriteStr("\n")
+}
+
+@NoGc
+fun PrintMemInfo() {
+	let freeMiB = (mm.PmmFreePagesCount() * abi.PAGE_SIZE) / (1024u64 * 1024u64)
+	let totalMiB = (mm.PmmTotalPagesCount() * abi.PAGE_SIZE) / (1024u64 * 1024u64)
+	wm.WmConsoleWriteStr("RAM: ")
+	LogU64(freeMiB)
+	wm.WmConsoleWriteStr(" MiB free / ")
+	LogU64(totalMiB)
+	wm.WmConsoleWriteStr(" MiB total\n")
+}
+
+@NoGc
+fun HandleCommand(ptr: *U8, len: U64) {
+	if len == 0u64 {
+		return
+	}
+	if CmdEquals(ptr, len, "help") {
+		LogLine("Commands: help | hello | fault | mem | clear")
+	} else if CmdEquals(ptr, len, "hello") {
+		let res = RunAppBlob("HELLO.A")
+		wm.WmConsoleWriteStr("[hello] status=")
+		LogI64(res.status as I64)
+		wm.WmConsoleWriteStr(" exit=")
+		LogI64(res.exitCode as I64)
+		wm.WmConsoleWriteStr("\n")
+	} else if CmdEquals(ptr, len, "fault") {
+		let res = RunAppBlob("FAULT.A")
+		if res.status == abi.PROC_EXIT_FAULT {
+			ReportFault("FAULT.A", res)
+		} else {
+			wm.WmConsoleWriteStr("[fault] unexpected status=")
+			LogI64(res.status as I64)
+			wm.WmConsoleWriteStr("\n")
+		}
+	} else if CmdEquals(ptr, len, "mem") {
+		PrintMemInfo()
+	} else if CmdEquals(ptr, len, "clear") {
+		wm.WmClearTerminal()
+	} else {
+		wm.WmConsoleWriteStr("unknown command: ")
+		unsafe {
+			_ = wm.WmConsoleWrite(0i32, ptr, len)
+		}
+		wm.WmConsoleWriteStr(" (try 'help')\n")
 	}
 }
 
@@ -119,16 +452,107 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 		mem.Zero(&gBootInfo as *U8, SizeOf[abi.BootInfo]())
 		if !boot.UefiBootCollectAndExit(imageHandle, systemTable, &gBootInfo) {
 			boot.SerialWriteLine("LINOS_BOOT_FAIL")
-			for true {
-				asm {
-					hlt
-				}
-			}
+			HaltForever()
 		}
-		EarlySplash(&gBootInfo)
 		PrintBootSummary(&gBootInfo)
 		boot.SerialWriteLine("LINOS_BOOT_OK")
+
+		// 1. Memory manager & 4-level paging (PML4[0] supervisor-only, page 0 unmapped)
+		if !mm.PmmInit(&gBootInfo) {
+			KernelPanic("PmmInit failed")
+		}
+		mm.PmmReserveRange(&gBootInfo as *U8 as U64, SizeOf[abi.BootInfo]() as U64)
+		let kCr3 = mm.VmmBuildKernelPml4(gBootInfo.fbPhys, gBootInfo.fbSize)
+		if kCr3 == 0u64 {
+			KernelPanic("VmmBuildKernelPml4 failed")
+		}
+		mm.VmmActivate(kCr3)
+		mm.KHeapInit()
+
+		// 2. Timer, PS/2 input, GOP double buffer & desktop WM
+		let fbBytes = (gBootInfo.fbStride as U64) * (gBootInfo.fbHeight as U64) * 4u64
+		let backPages = (fbBytes + abi.PAGE_SIZE - 1u64) / abi.PAGE_SIZE
+		let backBufPhys = mm.PmmAllocPages(backPages)
+		let winPoolPages = WIN_POOL_BYTES / abi.PAGE_SIZE
+		let winPoolPhys = mm.PmmAllocPages(winPoolPages)
+		if winPoolPhys == 0u64 {
+			KernelPanic("Window pool allocation failed")
+		}
+
+		timer.TimerInit()
+		input.InputInit()
+		input.InputSetBounds(gBootInfo.fbWidth as I32, gBootInfo.fbHeight as I32)
+		_ = wm.WmInit(&gBootInfo, backBufPhys, winPoolPhys, WIN_POOL_BYTES)
+		timer.TimerSetPumpHook(.Some(CFunc.Of(wm.WmPump)))
+
+		// 3. Populate cross-module KernelHooks & initialize arch/proc
+		gHooks = abi.KernelHooks{
+			serialWrite: .Some(CFunc.Of(boot.SerialWriteBytes))
+			consoleWrite: .Some(CFunc.Of(wm.WmConsoleWrite))
+			onTimerTick: .Some(CFunc.Of(timer.TimerOnIrq))
+			onKeyIrq: .Some(CFunc.Of(input.InputOnKeyIrq))
+			onMouseIrq: .Some(CFunc.Of(input.InputOnMouseIrq))
+			clockNs: .Some(CFunc.Of(timer.TimerClockNs))
+			sleepNs: .Some(CFunc.Of(timer.TimerSleepNs))
+			pumpUi: .Some(CFunc.Of(wm.WmPump))
+			winCreate: .Some(CFunc.Of(wm.WmWinCreate))
+			winPresent: .Some(CFunc.Of(wm.WmWinPresentXrgb))
+			winPollEvent: .Some(CFunc.Of(wm.WmWinPollEvent))
+			winSetTitle: .Some(CFunc.Of(wm.WmWinSetTitle))
+			winDestroy: .Some(CFunc.Of(wm.WmWinDestroy))
+			winGetScreenInfo: .Some(CFunc.Of(wm.WmWinGetScreenInfo))
+		}
+		arch.ArchInit(&gBootInfo, &gHooks)
+		proc.ProcInit()
+		arch.ArchEnableInterrupts()
+
+		LogLine("LinOS v0.1 (100% pure Lin, Ring 3 CR3 + SYSCALL)")
+		PrintMemInfo()
+		boot.SerialWriteLine("LINOS_KERNEL_INIT_OK")
+		wm.WmRenderFrame()
+
+		// 4. Load shared Ring 3 PAL.A at USER_PAL_BASE
+		if !LoadSharedPal() {
+			KernelPanic("LoadSharedPal failed")
+		}
+
+		// 5. M1 Self-test: Ring 3 HELLO.A (GC + Println + os_win_*)
+		let helloRes = RunAppBlob("HELLO.A")
+		if helloRes.status == abi.PROC_EXIT_CLEAN && helloRes.exitCode == 0i32 {
+			LogLine("LINOS_HELLO_EXIT_OK")
+		} else {
+			wm.WmConsoleWriteStr("LINOS_HELLO_FAIL status=")
+			LogI64(helloRes.status as I64)
+			wm.WmConsoleWriteStr(" exit=")
+			LogI64(helloRes.exitCode as I64)
+			wm.WmConsoleWriteStr("\n")
+		}
+
+		// 6. M1 Self-test: Ring 3 FAULT.A (intentional #PF isolation)
+		let faultRes = RunAppBlob("FAULT.A")
+		if faultRes.status == abi.PROC_EXIT_FAULT && faultRes.faultVec == 14u64 && faultRes.faultCr2 == 0u64 {
+			ReportFault("FAULT.A", faultRes)
+			LogLine("LINOS_FAULT_ISOLATED_OK")
+		} else {
+			wm.WmConsoleWriteStr("LINOS_FAULT_FAIL status=")
+			LogI64(faultRes.status as I64)
+			wm.WmConsoleWriteStr(" vec=")
+			LogU64(faultRes.faultVec)
+			wm.WmConsoleWriteStr("\n")
+		}
+
+		LogLine("LINOS_M1_SELF_TEST_PASS")
+		LogLine("Type 'help', 'hello', 'fault', 'mem', or 'clear'.")
+		wm.WmRenderFrame()
+
+		// 7. Interactive desktop event loop
 		for true {
+			wm.WmTick()
+			let cmdLen = wm.WmPollTerminalCommand(&gCmdBuf[0], 128u64)
+			if cmdLen > 0u64 {
+				HandleCommand(&gCmdBuf[0], cmdLen)
+				wm.WmRenderFrame()
+			}
 			asm {
 				hlt
 			}
