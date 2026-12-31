@@ -1,5 +1,3 @@
-@file:Bare
-
 // Process control block, Ring 3 address space mapping, virtual anonymous pipes,
 // per-process cwd/env/argv, nested synchronous spawn/wait/kill, FS PAL routing,
 // cooperative thread scheduler (MAX_THREADS=64) with FXSAVE64 SSE context switch,

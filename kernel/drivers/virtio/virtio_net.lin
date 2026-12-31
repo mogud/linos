@@ -1,5 +1,3 @@
-@file:Bare
-
 // Legacy PCI VirtIO-net network device driver (polling mode, I/O BAR0).
 // Queue 0 = RX (32 pre-posted 2 KiB buffers), Queue 1 = TX (10-byte legacy header + frame).
 // Uses caller-supplied page-aligned physical buffers with zero dependency on kernel/mm.

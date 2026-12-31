@@ -1,5 +1,3 @@
-@file:Bare
-
 // i8042 PS/2 keyboard (Scancode Set 1) and 3-byte mouse driver.
 // Supports both IRQ-driven (IRQ1/IRQ12) and safe non-blocking polling.
 

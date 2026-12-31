@@ -1,5 +1,3 @@
-@file:Bare
-
 // 32bpp software framebuffer with optional double-buffered backbuffer,
 // dirty-rectangle tracking, 2D primitives, bitmap text, XRGB blit, and cursor.
 

@@ -1,5 +1,3 @@
-@file:Bare
-
 // Legacy PCI configuration space access (Mechanism #1: 0xCF8 / 0xCFC)
 // and Bus 0 device discovery for VirtIO-blk.
 

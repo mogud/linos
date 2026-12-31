@@ -1,5 +1,3 @@
-@file:Bare
-
 // Built-in 8x16 printable ASCII bitmap font (0x20..0x7E, 95 glyphs x 16 bytes).
 // Each row byte is MSB-left.
 

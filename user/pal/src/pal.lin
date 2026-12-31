@@ -1,5 +1,3 @@
-@file:Bare
-
 // Pure-Lin Ring 3 Platform Abstraction Layer (PAL.A) for LinOS.
 // Exports all 47 `lin_pal_*` symbols (runtime/pal/lin_pal.h) and
 // all 6 `os_win_*` symbols (docs/abi.md §4) via SysV64 `syscall`.

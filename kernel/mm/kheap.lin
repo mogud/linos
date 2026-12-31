@@ -1,5 +1,3 @@
-@file:Bare
-
 // Simple kernel bump heap backed by contiguous PMM pages.
 
 import core.mem

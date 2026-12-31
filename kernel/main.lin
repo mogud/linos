@@ -1,5 +1,3 @@
-@file:Bare
-
 // LinOS M4 Kernel Entry — wires boot, mm, arch (SSE/FXSAVE64/threads), proc,
 // timer, input, gfx, wm, PCI/VirtIO-blk+net, FAT32, TCP/IP (47/47 PAL), loader, and shell.
 // Owned exclusively by Coordinator.

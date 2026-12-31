@@ -1,5 +1,3 @@
-@file:Bare
-
 // Top-level architecture initialization and interrupt/CPU helpers.
 
 import core.mem

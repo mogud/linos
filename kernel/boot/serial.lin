@@ -1,5 +1,3 @@
-@file:Bare
-
 // COM1 (0x3F8) serial driver for early boot diagnostics and M1 log output.
 
 pub const COM1_PORT: U16 = 0x3F8u16

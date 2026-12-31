@@ -1,5 +1,3 @@
-@file:Bare
-
 // Physical page frame allocator (4 KiB bitmap) initialized from BootInfo.memRegions.
 
 import core.mem

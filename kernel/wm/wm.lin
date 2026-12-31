@@ -1,5 +1,3 @@
-@file:Bare
-
 // LinOS dark-slate desktop compositor, interactive terminal window,
 // and OS Window ABI backend (os_win_create / present_xrgb / poll_event /
 // set_title / destroy / get_screen_info).

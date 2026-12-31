@@ -1,5 +1,3 @@
-@file:Bare
-
 // PIT (8254) 1000 Hz tick timer with PIT-channel-2 TSC calibration and
 // smooth monotonic/wall nanosecond clocks.
 

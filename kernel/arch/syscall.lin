@@ -1,5 +1,3 @@
-@file:Bare
-
 // SYSCALL/SYSRET MSR setup, PerCpu GS struct, @Naked SyscallEntry, and
 // linos_syscall_dispatch (SysV64 ABI) covering Tier 0 PAL (0..9),
 // Tier 1 FS PAL (10..20), Tier 1 Process PAL (21..29), cpu_count (32),

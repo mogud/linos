@@ -1,5 +1,3 @@
-@file:Bare
-
 // Legacy 8259A PIC remap: Master IRQs -> 0x20..0x27, Slave IRQs -> 0x28..0x2F.
 // Unmasks IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade), IRQ12 (PS/2 mouse).
 

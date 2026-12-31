@@ -1,5 +1,3 @@
-@file:Bare
-
 // 256-entry 64-bit IDT using Lin's native @Interrupt handlers.
 // Handles CPU exceptions (routing Ring 3 faults to registered user-fault callback)
 // and remapped PIC IRQs: IRQ0 (32), IRQ1 (33), IRQ12 (44).

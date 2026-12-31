@@ -1,5 +1,3 @@
-@file:Bare
-
 // UEFI Boot Services handoff: GOP framebuffer, RSDP, optional ESP app preload,
 // MemoryMap capture, and ExitBootServices.
 

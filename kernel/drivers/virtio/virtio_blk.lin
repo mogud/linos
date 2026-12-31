@@ -1,5 +1,3 @@
-@file:Bare
-
 // Legacy PCI VirtIO-blk block device driver (polling mode, I/O BAR0).
 // Uses caller-supplied page-aligned physical virtqueue (>= 16 KiB) and
 // scratch/bounce buffers (>= 8 KiB) with zero dependency on kernel/mm.

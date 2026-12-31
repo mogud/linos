@@ -1,5 +1,3 @@
-@file:Bare
-
 // Shared @ReprC ABI contract for LinOS kernel modules.
 // Owned by Coordinator; keep in sync with docs/abi.md.
 
