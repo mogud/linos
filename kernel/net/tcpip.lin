@@ -1,0 +1,1863 @@
+@file:NoGc
+
+// Pure-Lin Ethernet II + ARP + IPv4 + ICMP + UDP + TCP network stack for LinOS.
+// Dual-mode: compiles cleanly in both `--bare` kernel (x86_64-uefi) and host `lin test`.
+// Implements all 10 Tier 1 Net PAL backend functions (`runtime/pal/lin_pal.h`):
+//   NetOpen, NetBindListen, NetAccept, NetConnect, NetRecv, NetSend,
+//   NetSetopt, NetGetaddr, NetClose, NetPoll
+// Plus local 127.0.0.1 loopback (both UDP and TCP without touching the NIC).
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+
+// --- Default QEMU SLIRP IPv4 Configuration ---
+const DEFAULT_LOCAL_IP: U32 = 0x0A00020Fu32   // 10.0.2.15
+const DEFAULT_NETMASK: U32 = 0xFFFFFF00u32    // 255.255.255.0
+const DEFAULT_GATEWAY_IP: U32 = 0x0A000202u32 // 10.0.2.2
+const LOOPBACK_IP: U32 = 0x7F000001u32        // 127.0.0.1
+
+// --- Ethernet / IP / Transport Protocol Constants ---
+const ETH_HDR_LEN: U64 = 14u64
+const ETH_TYPE_ARP: U16 = 0x0806u16
+const ETH_TYPE_IPV4: U16 = 0x0800u16
+
+const IP_PROTO_ICMP: U8 = 1u8
+const IP_PROTO_TCP: U8 = 6u8
+const IP_PROTO_UDP: U8 = 17u8
+
+const ARP_OP_REQ: U16 = 1u16
+const ARP_OP_REPLY: U16 = 2u16
+
+const TCP_FLAG_FIN: U8 = 0x01u8
+const TCP_FLAG_SYN: U8 = 0x02u8
+const TCP_FLAG_RST: U8 = 0x04u8
+const TCP_FLAG_PSH: U8 = 0x08u8
+const TCP_FLAG_ACK: U8 = 0x10u8
+
+const TCP_MSS: U64 = 1460u64
+const TCP_RETRANS_NS: I64 = 250000000 // 250 ms
+const TCP_MAX_RETRIES: U32 = 8u32
+const ARP_RETRY_NS: I64 = 200000000   // 200 ms
+
+// --- Socket / Table Limits ---
+const MAX_SOCKETS: I64 = 16
+const TCP_RX_CAP: I64 = 65536
+const TCP_TX_BUF_CAP: I64 = 1536
+const ACCEPT_QUEUE_CAP: I64 = 8
+const ARP_CACHE_CAP: I64 = 16
+const UDP_POOL_CAP: I64 = 32
+const UDP_MAX_DATA: I64 = 1500
+const FRAME_BUF_CAP: U64 = 1600u64
+
+// --- Socket Kinds & TCP States ---
+const SOCK_KIND_FREE: U8 = 0u8
+const SOCK_KIND_TCP: U8 = 1u8
+const SOCK_KIND_UDP: U8 = 2u8
+
+const TCP_CLOSED: U8 = 0u8
+const TCP_LISTEN: U8 = 1u8
+const TCP_SYN_SENT: U8 = 2u8
+const TCP_SYN_RCVD: U8 = 3u8
+const TCP_ESTABLISHED: U8 = 4u8
+const TCP_FIN_WAIT_1: U8 = 5u8
+const TCP_FIN_WAIT_2: U8 = 6u8
+const TCP_CLOSE_WAIT: U8 = 7u8
+const TCP_LAST_ACK: U8 = 8u8
+const TCP_TIME_WAIT: U8 = 9u8
+
+// --- Structs ---
+struct ArpEntry {
+	ip: U32
+	mac: Array[U8, 6]
+	valid: Bool
+	pad: U8
+}
+
+struct UdpDgram {
+	used: Bool
+	ownerSock: I32
+	srcIp: U32
+	srcPort: U16
+	dataLen: U16
+	data: Array[U8, 1500]
+}
+
+struct Socket {
+	kind: U8
+	tcpState: U8
+	bound: Bool
+	isLoopback: Bool
+	peerClosed: Bool
+	selfWriteClosed: Bool
+	selfReadClosed: Bool
+	reset: Bool
+	localIp: U32
+	localPort: U16
+	remoteIp: U32
+	remotePort: U16
+	loopPeer: I32        // -1 if none
+	parentSock: I32      // listener index for SYN_RCVD/accepted sockets
+	sndUna: U32
+	sndNxt: U32
+	rcvNxt: U32
+	peerWnd: U32
+	peerMss: U16
+	rxHead: I64
+	rxTail: I64
+	rxCount: I64
+	txUnackedLen: I64
+	txUnackedFlags: U8
+	txUnackedSeq: U32
+	txRetries: U32
+	txRetransAtNs: I64
+	txBuf: Array[U8, 1536]
+	acceptQueue: Array[I32, 8]
+	acceptHead: I32
+	acceptTail: I32
+	acceptCount: I32
+}
+
+// --- Static Globals (Zero dynamic heap allocations) ---
+unsafe var gMounted: Bool = false
+unsafe var gOps: abi.NetDeviceOps = mem.Uninit[abi.NetDeviceOps]()
+unsafe var gClockFn: ?CFunc[(I32) -> I64] = .None
+unsafe var gLocalIp: U32 = DEFAULT_LOCAL_IP
+unsafe var gNetmask: U32 = DEFAULT_NETMASK
+unsafe var gGatewayIp: U32 = DEFAULT_GATEWAY_IP
+unsafe var gLocalMac: Array[U8, 6] = Array.Zero()
+unsafe var gNextEphemeralPort: U16 = 49152u16
+unsafe var gNextIsn: U32 = 0x13572468u32
+unsafe var gNextIpId: U16 = 1u16
+unsafe var gFallbackNs: I64 = 0
+unsafe var gInTick: Bool = false
+
+unsafe var gArpCache: Array[ArpEntry, 16] = mem.Uninit[Array[ArpEntry, 16]]()
+unsafe var gSockets: Array[Socket, 16] = mem.Uninit[Array[Socket, 16]]()
+// Flat 1 MiB TCP RX ring backing: slot * TCP_RX_CAP + offset
+unsafe var gTcpRxRings: Array[U8, 1048576] = mem.Uninit[Array[U8, 1048576]]()
+unsafe var gUdpPool: Array[UdpDgram, 32] = mem.Uninit[Array[UdpDgram, 32]]()
+unsafe var gRxFrame: Array[U8, 1600] = Array.Zero()
+unsafe var gTxFrame: Array[U8, 1600] = Array.Zero()
+unsafe var gSegBuf: Array[U8, 1600] = Array.Zero()
+
+// --- Byte-Order & Memory Helpers ---
+@Inline
+fun ReadU8(p: *U8, off: U64) -> U8 {
+	unsafe { *(p + (off as I64)) }
+}
+
+@Inline
+fun WriteU8(p: *U8, off: U64, v: U8) {
+	unsafe { *(p + (off as I64)) = v }
+}
+
+@Inline
+fun ReadBe16(p: *U8, off: U64) -> U16 {
+	((ReadU8(p, off) as U16) << 8u16) | (ReadU8(p, off + 1u64) as U16)
+}
+
+@Inline
+fun WriteBe16(p: *U8, off: U64, v: U16) {
+	WriteU8(p, off, ((v >> 8u16) & 0xFFu16) as U8)
+	WriteU8(p, off + 1u64, (v & 0xFFu16) as U8)
+}
+
+@Inline
+fun ReadBe32(p: *U8, off: U64) -> U32 {
+	((ReadU8(p, off) as U32) << 24u32) |
+		((ReadU8(p, off + 1u64) as U32) << 16u32) |
+		((ReadU8(p, off + 2u64) as U32) << 8u32) |
+		(ReadU8(p, off + 3u64) as U32)
+}
+
+@Inline
+fun WriteBe32(p: *U8, off: U64, v: U32) {
+	WriteU8(p, off, ((v >> 24u32) & 0xFFu32) as U8)
+	WriteU8(p, off + 1u64, ((v >> 16u32) & 0xFFu32) as U8)
+	WriteU8(p, off + 2u64, ((v >> 8u32) & 0xFFu32) as U8)
+	WriteU8(p, off + 3u64, (v & 0xFFu32) as U8)
+}
+
+@Inline
+fun Be16Swap(v: U16) -> U16 {
+	((v & 0xFFu16) << 8u16) | ((v >> 8u16) & 0xFFu16)
+}
+
+@Inline
+fun IpFromArr(ip: *U8) -> U32 {
+	ReadBe32(ip, 0u64)
+}
+
+@Inline
+fun IpToArr(ip: U32, out: *U8) {
+	WriteBe32(out, 0u64, ip)
+}
+
+@Inline
+fun NowNs() -> I64 {
+	match unsafe gClockFn {
+		.Some(fn) => fn(abi.LIN_PAL_CLOCK_MONOTONIC)
+		.None => {
+			unsafe {
+				gFallbackNs = gFallbackNs + 100000
+				gFallbackNs
+			}
+		}
+	}
+}
+
+@Inline
+fun NetPause() {
+	unsafe {
+		asm {
+			pause
+		}
+	}
+}
+
+fun ChecksumAdd(sumIn: U32, ptr: *U8, len: U64) -> U32 {
+	var sum = sumIn
+	var i: U64 = 0u64
+	for i + 1u64 < len {
+		let word = ((ReadU8(ptr, i) as U32) << 8u32) | (ReadU8(ptr, i + 1u64) as U32)
+		sum = sum + word
+		i += 2u64
+	}
+	if i < len {
+		sum = sum + ((ReadU8(ptr, i) as U32) << 8u32)
+	}
+	sum
+}
+
+fun ChecksumFinish(sumIn: U32) -> U16 {
+	var sum = sumIn
+	for (sum >> 16u32) != 0u32 {
+		sum = (sum & 0xFFFFu32) + (sum >> 16u32)
+	}
+	(~sum & 0xFFFFu32) as U16
+}
+
+fun ChecksumIp(hdr: *U8, hdrLen: U64) -> U16 {
+	ChecksumFinish(ChecksumAdd(0u32, hdr, hdrLen))
+}
+
+fun ChecksumL4(srcIp: U32, dstIp: U32, proto: U8, l4Ptr: *U8, l4Len: U64) -> U16 {
+	var sum: U32 = 0u32
+	sum = sum + ((srcIp >> 16u32) & 0xFFFFu32)
+	sum = sum + (srcIp & 0xFFFFu32)
+	sum = sum + ((dstIp >> 16u32) & 0xFFFFu32)
+	sum = sum + (dstIp & 0xFFFFu32)
+	sum = sum + (proto as U32)
+	sum = sum + (l4Len as U32)
+	sum = ChecksumAdd(sum, l4Ptr, l4Len)
+	ChecksumFinish(sum)
+}
+
+fun MacEq(a: *U8, b: *U8) -> Bool {
+	var i: U64 = 0u64
+	for i < 6u64 {
+		if ReadU8(a, i) != ReadU8(b, i) {
+			return false
+		}
+		i += 1u64
+	}
+	true
+}
+
+fun MacCopy(dst: *U8, src: *U8) {
+	var i: U64 = 0u64
+	for i < 6u64 {
+		WriteU8(dst, i, ReadU8(src, i))
+		i += 1u64
+	}
+}
+
+fun IsBroadcastMac(m: *U8) -> Bool {
+	var i: U64 = 0u64
+	for i < 6u64 {
+		if ReadU8(m, i) != 0xFFu8 {
+			return false
+		}
+		i += 1u64
+	}
+	true
+}
+
+// --- Socket Helpers ---
+fun ResetSocket(idx: I64) {
+	unsafe {
+		mem.Zero((&gSockets[idx]) as *U8, SizeOf[Socket]())
+		gSockets[idx].loopPeer = -1i32
+		gSockets[idx].parentSock = -1i32
+		gSockets[idx].peerWnd = 65535u32
+		gSockets[idx].peerMss = TCP_MSS as U16
+	}
+}
+
+fun SockFromHandle(h: I64) -> I64 {
+	let idx = h - 1
+	if idx < 0 || idx >= MAX_SOCKETS {
+		return -1
+	}
+	if unsafe gSockets[idx].kind == SOCK_KIND_FREE {
+		return -1
+	}
+	idx
+}
+
+fun AllocEphemeralPort(kind: U8) -> U16 {
+	var tries = 0
+	for tries < 16384 {
+		let cand = unsafe gNextEphemeralPort
+		unsafe {
+			if gNextEphemeralPort >= 65535u16 {
+				gNextEphemeralPort = 49152u16
+			} else {
+				gNextEphemeralPort = gNextEphemeralPort + 1u16
+			}
+		}
+		var used = false
+		var i: I64 = 0
+		for i < MAX_SOCKETS {
+			unsafe {
+				if gSockets[i].kind == kind && gSockets[i].bound && gSockets[i].localPort == cand {
+					used = true
+					break
+				}
+			}
+			i += 1
+		}
+		if !used {
+			return cand
+		}
+		tries += 1
+	}
+	49152u16
+}
+
+fun AllocIsn() -> U32 {
+	let now = NowNs() as U32
+	unsafe {
+		gNextIsn = gNextIsn + 0x00010007u32 + (now & 0xFFFFu32)
+		gNextIsn
+	}
+}
+
+fun TcpRxBase(idx: I64) -> *U8 {
+	unsafe (((&gTcpRxRings) as *U8) + (idx * TCP_RX_CAP))
+}
+
+fun TcpRxPush(idx: I64, src: *U8, len: I64) -> I64 {
+	if len <= 0 {
+		return 0
+	}
+	let base = TcpRxBase(idx)
+	let free = TCP_RX_CAP - (unsafe gSockets[idx].rxCount)
+	let n = if len < free { len } else { free }
+	var i: I64 = 0
+	var tail = unsafe gSockets[idx].rxTail
+	for i < n {
+		unsafe {
+			*(base + tail) = ReadU8(src, i as U64)
+		}
+		tail += 1
+		if tail >= TCP_RX_CAP {
+			tail = 0
+		}
+		i += 1
+	}
+	unsafe {
+		gSockets[idx].rxTail = tail
+		gSockets[idx].rxCount = gSockets[idx].rxCount + n
+	}
+	n
+}
+
+fun TcpRxPop(idx: I64, dst: *U8, cap: I64) -> I64 {
+	if cap <= 0 {
+		return 0
+	}
+	let base = TcpRxBase(idx)
+	let avail = unsafe gSockets[idx].rxCount
+	let n = if cap < avail { cap } else { avail }
+	var i: I64 = 0
+	var head = unsafe gSockets[idx].rxHead
+	for i < n {
+		unsafe {
+			WriteU8(dst, i as U64, *(base + head))
+		}
+		head += 1
+		if head >= TCP_RX_CAP {
+			head = 0
+		}
+		i += 1
+	}
+	unsafe {
+		gSockets[idx].rxHead = head
+		gSockets[idx].rxCount = gSockets[idx].rxCount - n
+	}
+	n
+}
+
+fun AcceptQueuePush(listenIdx: I64, childIdx: I64) -> Bool {
+	unsafe {
+		if gSockets[listenIdx].acceptCount >= (ACCEPT_QUEUE_CAP as I32) {
+			return false
+		}
+		let tail = gSockets[listenIdx].acceptTail as I64
+		gSockets[listenIdx].acceptQueue[tail] = childIdx as I32
+		var nextTail = tail + 1
+		if nextTail >= ACCEPT_QUEUE_CAP {
+			nextTail = 0
+		}
+		gSockets[listenIdx].acceptTail = nextTail as I32
+		gSockets[listenIdx].acceptCount = gSockets[listenIdx].acceptCount + 1i32
+	}
+	true
+}
+
+fun AcceptQueuePop(listenIdx: I64) -> I64 {
+	unsafe {
+		if gSockets[listenIdx].acceptCount <= 0i32 {
+			return -1
+		}
+		let head = gSockets[listenIdx].acceptHead as I64
+		let childIdx = gSockets[listenIdx].acceptQueue[head] as I64
+		var nextHead = head + 1
+		if nextHead >= ACCEPT_QUEUE_CAP {
+			nextHead = 0
+		}
+		gSockets[listenIdx].acceptHead = nextHead as I32
+		gSockets[listenIdx].acceptCount = gSockets[listenIdx].acceptCount - 1i32
+		childIdx
+	}
+}
+
+fun UdpEnqueue(ownerSock: I64, srcIp: U32, srcPort: U16, data: *U8, len: I64) -> Bool {
+	let clamped = if len > UDP_MAX_DATA { UDP_MAX_DATA } else { len }
+	var i: I64 = 0
+	for i < UDP_POOL_CAP {
+		if !(unsafe gUdpPool[i].used) {
+			unsafe {
+				gUdpPool[i].used = true
+				gUdpPool[i].ownerSock = ownerSock as I32
+				gUdpPool[i].srcIp = srcIp
+				gUdpPool[i].srcPort = srcPort
+				gUdpPool[i].dataLen = clamped as U16
+				if clamped > 0 {
+					mem.Copy(((&gUdpPool[i].data) as *U8), data, clamped)
+				}
+			}
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun UdpHasPending(ownerSock: I64) -> Bool {
+	var i: I64 = 0
+	for i < UDP_POOL_CAP {
+		if unsafe (gUdpPool[i].used && gUdpPool[i].ownerSock == (ownerSock as I32)) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun UdpDequeue(ownerSock: I64, outSrcIp: *U32, outSrcPort: *U16, dst: *U8, cap: I64) -> I64 {
+	var i: I64 = 0
+	for i < UDP_POOL_CAP {
+		if unsafe (gUdpPool[i].used && gUdpPool[i].ownerSock == (ownerSock as I32)) {
+			let dLen = unsafe gUdpPool[i].dataLen as I64
+			let n = if cap < dLen { cap } else { dLen }
+			unsafe {
+				if (outSrcIp as U64) != 0u64 {
+					*outSrcIp = gUdpPool[i].srcIp
+				}
+				if (outSrcPort as U64) != 0u64 {
+					*outSrcPort = gUdpPool[i].srcPort
+				}
+				if n > 0 && (dst as U64) != 0u64 {
+					mem.Copy(dst, ((&gUdpPool[i].data) as *U8), n)
+				}
+				gUdpPool[i].used = false
+				gUdpPool[i].ownerSock = -1i32
+			}
+			return n
+		}
+		i += 1
+	}
+	-1
+}
+
+fun UdpPurgeSocket(ownerSock: I64) {
+	var i: I64 = 0
+	for i < UDP_POOL_CAP {
+		if unsafe (gUdpPool[i].used && gUdpPool[i].ownerSock == (ownerSock as I32)) {
+			unsafe {
+				gUdpPool[i].used = false
+				gUdpPool[i].ownerSock = -1i32
+			}
+		}
+		i += 1
+	}
+}
+
+// --- Low-Level Frame TX ---
+fun NicSendRaw(frame: *U8, len: U64) -> I32 {
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+	}
+	// Pad short Ethernet frames to 60 bytes (minimum wire frame without FCS).
+	var sendLen = len
+	var sendPtr = frame
+	if len < 60u64 {
+		let tx = unsafe ((&gTxFrame) as *U8)
+		unsafe {
+			if (frame as U64) == (tx as U64) {
+				// Frame is already in gTxFrame: only zero the trailing pad bytes.
+				mem.Zero(tx + (len as I64), (60u64 - len) as I64)
+			} else {
+				mem.Zero(tx, 60)
+				mem.Copy(tx, frame, len as I64)
+			}
+		}
+		sendPtr = tx
+		sendLen = 60u64
+	}
+	match unsafe gOps.sendFrame {
+		.Some(fn) => fn(unsafe gOps.ctx, sendPtr, sendLen)
+		.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+	}
+}
+
+// --- ARP ---
+fun ArpLookup(ip: U32, outMac: *U8) -> Bool {
+	var i: I64 = 0
+	for i < ARP_CACHE_CAP {
+		if unsafe (gArpCache[i].valid && gArpCache[i].ip == ip) {
+			MacCopy(outMac, unsafe ((&gArpCache[i].mac) as *U8))
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ArpInsert(ip: U32, mac: *U8) {
+	var i: I64 = 0
+	for i < ARP_CACHE_CAP {
+		if unsafe (gArpCache[i].valid && gArpCache[i].ip == ip) {
+			MacCopy(unsafe ((&gArpCache[i].mac) as *U8), mac)
+			return
+		}
+		i += 1
+	}
+	i = 0
+	for i < ARP_CACHE_CAP {
+		if !(unsafe gArpCache[i].valid) {
+			unsafe {
+				gArpCache[i].valid = true
+				gArpCache[i].ip = ip
+				MacCopy(((&gArpCache[i].mac) as *U8), mac)
+			}
+			return
+		}
+		i += 1
+	}
+	// Overwrite slot 0 when full
+	unsafe {
+		gArpCache[0].ip = ip
+		MacCopy(((&gArpCache[0].mac) as *U8), mac)
+	}
+}
+
+fun NextHopIp(dstIp: U32) -> U32 {
+	let mask = unsafe gNetmask
+	if (dstIp & mask) == ((unsafe gLocalIp) & mask) {
+		dstIp
+	} else {
+		unsafe gGatewayIp
+	}
+}
+
+fun SendArpPacket(op: U16, dstMac: *U8, targetIp: U32) -> I32 {
+	let tx = unsafe ((&gTxFrame) as *U8)
+	unsafe { mem.Zero(tx, 60) }
+	// Ethernet II header
+	MacCopy(tx, dstMac)
+	MacCopy(tx + 6, unsafe ((&gLocalMac) as *U8))
+	WriteBe16(tx, 12u64, ETH_TYPE_ARP)
+	// ARP payload (28 bytes)
+	WriteBe16(tx, 14u64, 1u16)         // HTYPE = Ethernet
+	WriteBe16(tx, 16u64, ETH_TYPE_IPV4)// PTYPE = IPv4
+	WriteU8(tx, 18u64, 6u8)            // HLEN
+	WriteU8(tx, 19u64, 4u8)            // PLEN
+	WriteBe16(tx, 20u64, op)
+	MacCopy(tx + 22, unsafe ((&gLocalMac) as *U8))
+	WriteBe32(tx, 28u64, unsafe gLocalIp)
+	if op == ARP_OP_REQ {
+		var zi: U64 = 0u64
+		for zi < 6u64 { WriteU8(tx, 32u64 + zi, 0u8); zi += 1u64 }
+	} else {
+		MacCopy(tx + 32, dstMac)
+	}
+	WriteBe32(tx, 38u64, targetIp)
+	NicSendRaw(tx, 42u64)
+}
+
+fun SendArpRequest(targetIp: U32) -> I32 {
+	var bcast: Array[U8, 6] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	SendArpPacket(ARP_OP_REQ, unsafe ((&bcast) as *U8), targetIp)
+}
+
+fun ResolveMac(dstIp: U32, deadlineNs: I64, hasDeadline: Bool, outMac: *U8) -> Bool {
+	let hopIp = NextHopIp(dstIp)
+	if ArpLookup(hopIp, outMac) {
+		return true
+	}
+	_ = SendArpRequest(hopIp)
+	var nextRetryNs = NowNs() + ARP_RETRY_NS
+	var spins: U64 = 0u64
+	for true {
+		NetTick()
+		if ArpLookup(hopIp, outMac) {
+			return true
+		}
+		let now = NowNs()
+		if hasDeadline && now >= deadlineNs {
+			return false
+		}
+		if now >= nextRetryNs {
+			_ = SendArpRequest(hopIp)
+			nextRetryNs = now + ARP_RETRY_NS
+		}
+		spins += 1u64
+		if !hasDeadline && spins > 50000000u64 {
+			return false
+		}
+		NetPause()
+	}
+	false
+}
+
+// --- IPv4 Packet TX ---
+fun SendIpv4(dstMac: *U8, dstIp: U32, proto: U8, payload: *U8, payloadLen: U64) -> I32 {
+	if 14u64 + 20u64 + payloadLen > FRAME_BUF_CAP {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let tx = unsafe ((&gTxFrame) as *U8)
+	MacCopy(tx, dstMac)
+	MacCopy(tx + 6, unsafe ((&gLocalMac) as *U8))
+	WriteBe16(tx, 12u64, ETH_TYPE_IPV4)
+
+	let ipPtr = unsafe (tx + 14)
+	let totalLen = 20u64 + payloadLen
+	let ipId = unsafe gNextIpId
+	unsafe { gNextIpId = gNextIpId + 1u16 }
+	WriteU8(ipPtr, 0u64, 0x45u8) // Version 4, IHL 5
+	WriteU8(ipPtr, 1u64, 0u8)
+	WriteBe16(ipPtr, 2u64, totalLen as U16)
+	WriteBe16(ipPtr, 4u64, ipId)
+	WriteBe16(ipPtr, 6u64, 0x4000u16) // Don't Fragment
+	WriteU8(ipPtr, 8u64, 64u8)        // TTL
+	WriteU8(ipPtr, 9u64, proto)
+	WriteBe16(ipPtr, 10u64, 0u16)
+	WriteBe32(ipPtr, 12u64, unsafe gLocalIp)
+	WriteBe32(ipPtr, 16u64, dstIp)
+	let ipCsum = ChecksumIp(ipPtr, 20u64)
+	WriteBe16(ipPtr, 10u64, ipCsum)
+
+	if payloadLen > 0u64 {
+		unsafe { mem.Copy(ipPtr + 20, payload, payloadLen as I64) }
+	}
+	NicSendRaw(tx, 14u64 + totalLen)
+}
+
+// --- TCP Segment TX ---
+fun TcpSendSegmentRaw(
+	dstMac: *U8,
+	dstIp: U32,
+	srcPort: U16,
+	dstPort: U16,
+	seq: U32,
+	ack: U32,
+	flags: U8,
+	wnd: U16,
+	payload: *U8,
+	payloadLen: U64,
+	includeMss: Bool,
+) -> I32 {
+	let optLen: U64 = if includeMss { 4u64 } else { 0u64 }
+	let hdrLen = 20u64 + optLen
+	let seg = unsafe ((&gSegBuf) as *U8)
+	WriteBe16(seg, 0u64, srcPort)
+	WriteBe16(seg, 2u64, dstPort)
+	WriteBe32(seg, 4u64, seq)
+	WriteBe32(seg, 8u64, ack)
+	WriteU8(seg, 12u64, (((hdrLen / 4u64) as U8) << 4u8))
+	WriteU8(seg, 13u64, flags)
+	WriteBe16(seg, 14u64, wnd)
+	WriteBe16(seg, 16u64, 0u16)
+	WriteBe16(seg, 18u64, 0u16)
+	if includeMss {
+		WriteU8(seg, 20u64, 2u8) // Kind = MSS
+		WriteU8(seg, 21u64, 4u8) // Len = 4
+		WriteBe16(seg, 22u64, TCP_MSS as U16)
+	}
+	if payloadLen > 0u64 && (payload as U64) != 0u64 {
+		unsafe { mem.Copy(seg + (hdrLen as I64), payload, payloadLen as I64) }
+	}
+	let totalLen = hdrLen + payloadLen
+	let csum = ChecksumL4(unsafe gLocalIp, dstIp, IP_PROTO_TCP, seg, totalLen)
+	WriteBe16(seg, 16u64, csum)
+	SendIpv4(dstMac, dstIp, IP_PROTO_TCP, seg, totalLen)
+}
+
+fun TcpAdvertiseWnd(idx: I64) -> U16 {
+	let free = TCP_RX_CAP - (unsafe gSockets[idx].rxCount)
+	if free <= 0 {
+		0u16
+	} else if free > 65535 {
+		65535u16
+	} else {
+		free as U16
+	}
+}
+
+fun TcpSendForSocket(idx: I64, flags: U8, seq: U32, payload: *U8, payloadLen: U64, includeMss: Bool) -> I32 {
+	var mac: Array[U8, 6] = Array.Zero()
+	let dstIp = unsafe gSockets[idx].remoteIp
+	let hopIp = NextHopIp(dstIp)
+	if !ArpLookup(hopIp, unsafe ((&mac) as *U8)) {
+		_ = SendArpRequest(hopIp)
+		return abi.LIN_PAL_ERR_WOULD_BLOCK as I32
+	}
+	let srcPort = unsafe gSockets[idx].localPort
+	let dstPort = unsafe gSockets[idx].remotePort
+	let ack = unsafe gSockets[idx].rcvNxt
+	let wnd = TcpAdvertiseWnd(idx)
+	TcpSendSegmentRaw(unsafe ((&mac) as *U8), dstIp, srcPort, dstPort, seq, ack, flags, wnd, payload, payloadLen, includeMss)
+}
+
+fun TcpSendRst(dstMac: *U8, dstIp: U32, srcPort: U16, dstPort: U16, seq: U32, ack: U32, hasAck: Bool) {
+	let flags = if hasAck { TCP_FLAG_RST | TCP_FLAG_ACK } else { TCP_FLAG_RST }
+	_ = TcpSendSegmentRaw(dstMac, dstIp, srcPort, dstPort, seq, ack, flags, 0u16, (0u64 as *U8), 0u64, false)
+}
+
+// --- Incoming Frame Handlers ---
+fun HandleArp(frame: *U8, len: U64) {
+	if len < 42u64 {
+		return
+	}
+	let htype = ReadBe16(frame, 14u64)
+	let ptype = ReadBe16(frame, 16u64)
+	let hlen = ReadU8(frame, 18u64)
+	let plen = ReadU8(frame, 19u64)
+	if htype != 1u16 || ptype != ETH_TYPE_IPV4 || hlen != 6u8 || plen != 4u8 {
+		return
+	}
+	let op = ReadBe16(frame, 20u64)
+	let senderMac = unsafe (frame + 22)
+	let senderIp = ReadBe32(frame, 28u64)
+	let targetIp = ReadBe32(frame, 38u64)
+
+	if senderIp != 0u32 {
+		ArpInsert(senderIp, senderMac)
+	}
+	if op == ARP_OP_REQ && targetIp == (unsafe gLocalIp) {
+		_ = SendArpPacket(ARP_OP_REPLY, senderMac, senderIp)
+	}
+}
+
+fun HandleIcmp(srcMac: *U8, srcIp: U32, payload: *U8, payloadLen: U64) {
+	if payloadLen < 8u64 {
+		return
+	}
+	let icmpType = ReadU8(payload, 0u64)
+	let icmpCode = ReadU8(payload, 1u64)
+	if icmpType == 8u8 && icmpCode == 0u8 {
+		// Echo Request -> Echo Reply
+		let reply = unsafe ((&gSegBuf) as *U8)
+		let copyLen = if payloadLen <= 1500u64 { payloadLen } else { 1500u64 }
+		unsafe { mem.Copy(reply, payload, copyLen as I64) }
+		WriteU8(reply, 0u64, 0u8) // Echo Reply
+		WriteBe16(reply, 2u64, 0u16)
+		let csum = ChecksumIp(reply, copyLen)
+		WriteBe16(reply, 2u64, csum)
+		_ = SendIpv4(srcMac, srcIp, IP_PROTO_ICMP, reply, copyLen)
+	}
+}
+
+fun HandleUdp(srcIp: U32, payload: *U8, payloadLen: U64) {
+	if payloadLen < 8u64 {
+		return
+	}
+	let srcPort = ReadBe16(payload, 0u64)
+	let dstPort = ReadBe16(payload, 2u64)
+	let udpLen = ReadBe16(payload, 4u64) as U64
+	if udpLen < 8u64 || udpLen > payloadLen {
+		return
+	}
+	let dataPtr = unsafe (payload + 8)
+	let dataLen = (udpLen - 8u64) as I64
+
+	var i: I64 = 0
+	for i < MAX_SOCKETS {
+		unsafe {
+			if gSockets[i].kind == SOCK_KIND_UDP && gSockets[i].bound && gSockets[i].localPort == dstPort {
+				let lip = gSockets[i].localIp
+				if lip == 0u32 || lip == gLocalIp {
+					_ = UdpEnqueue(i, srcIp, srcPort, dataPtr, dataLen)
+					return
+				}
+			}
+		}
+		i += 1
+	}
+}
+
+fun FindTcpSocket(srcIp: U32, srcPort: U16, dstPort: U16) -> I64 {
+	// First check exact 4-tuple active sockets
+	var i: I64 = 0
+	for i < MAX_SOCKETS {
+		unsafe {
+			if gSockets[i].kind == SOCK_KIND_TCP && !gSockets[i].isLoopback &&
+				gSockets[i].tcpState != TCP_CLOSED && gSockets[i].tcpState != TCP_LISTEN &&
+				gSockets[i].localPort == dstPort && gSockets[i].remotePort == srcPort && gSockets[i].remoteIp == srcIp {
+				return i
+			}
+		}
+		i += 1
+	}
+	// Fallback: listening socket on dstPort
+	i = 0
+	for i < MAX_SOCKETS {
+		unsafe {
+			if gSockets[i].kind == SOCK_KIND_TCP && gSockets[i].tcpState == TCP_LISTEN && gSockets[i].localPort == dstPort {
+				let lip = gSockets[i].localIp
+				if lip == 0u32 || lip == gLocalIp {
+					return i
+				}
+			}
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ClearAcked(idx: I64, ackNum: U32) {
+	unsafe {
+		if gSockets[idx].txUnackedLen == 0 && gSockets[idx].txUnackedFlags == 0u8 {
+			return
+		}
+		let seqLen = (gSockets[idx].txUnackedLen as U32) +
+			(if (gSockets[idx].txUnackedFlags & TCP_FLAG_SYN) != 0u8 { 1u32 } else { 0u32 }) +
+			(if (gSockets[idx].txUnackedFlags & TCP_FLAG_FIN) != 0u8 { 1u32 } else { 0u32 })
+		let endSeq = gSockets[idx].txUnackedSeq + seqLen
+		let diff = (ackNum - endSeq) as I32
+		if diff >= 0i32 {
+			gSockets[idx].sndUna = ackNum
+			gSockets[idx].txUnackedLen = 0
+			gSockets[idx].txUnackedFlags = 0u8
+			gSockets[idx].txRetries = 0u32
+		}
+	}
+}
+
+fun TcpParseMssOption(tcpPtr: *U8, hdrLen: U64) -> U16 {
+	var off: U64 = 20u64
+	for off + 1u64 < hdrLen {
+		let kind = ReadU8(tcpPtr, off)
+		if kind == 0u8 {
+			break
+		}
+		if kind == 1u8 {
+			off += 1u64
+			continue
+		}
+		let optLen = ReadU8(tcpPtr, off + 1u64) as U64
+		if optLen < 2u64 || off + optLen > hdrLen {
+			break
+		}
+		if kind == 2u8 && optLen == 4u64 {
+			let mss = ReadBe16(tcpPtr, off + 2u64)
+			if mss >= 256u16 && mss <= (TCP_MSS as U16) {
+				return mss
+			}
+		}
+		off += optLen
+	}
+	TCP_MSS as U16
+}
+
+fun HandleTcp(srcMac: *U8, srcIp: U32, payload: *U8, payloadLen: U64) {
+	if payloadLen < 20u64 {
+		return
+	}
+	let srcPort = ReadBe16(payload, 0u64)
+	let dstPort = ReadBe16(payload, 2u64)
+	let seq = ReadBe32(payload, 4u64)
+	let ack = ReadBe32(payload, 8u64)
+	let dataOff = ((ReadU8(payload, 12u64) >> 4u8) as U64) * 4u64
+	let flags = ReadU8(payload, 13u64)
+	let wnd = ReadBe16(payload, 14u64) as U32
+	if dataOff < 20u64 || dataOff > payloadLen {
+		return
+	}
+	let dataPtr = unsafe (payload + (dataOff as I64))
+	let dataLen = (payloadLen - dataOff) as I64
+
+	let idx = FindTcpSocket(srcIp, srcPort, dstPort)
+	if idx < 0 {
+		if (flags & TCP_FLAG_RST) == 0u8 {
+			if (flags & TCP_FLAG_ACK) != 0u8 {
+				TcpSendRst(srcMac, srcIp, dstPort, srcPort, ack, 0u32, false)
+			} else {
+				let segLen = (dataLen as U32) +
+					(if (flags & TCP_FLAG_SYN) != 0u8 { 1u32 } else { 0u32 }) +
+					(if (flags & TCP_FLAG_FIN) != 0u8 { 1u32 } else { 0u32 })
+				TcpSendRst(srcMac, srcIp, dstPort, srcPort, 0u32, seq + segLen, true)
+			}
+		}
+		return
+	}
+
+	let st = unsafe gSockets[idx].tcpState
+
+	if st == TCP_LISTEN {
+		if (flags & TCP_FLAG_SYN) != 0u8 && (flags & TCP_FLAG_ACK) == 0u8 {
+			// Allocate child socket for incoming connection
+			var child: I64 = -1
+			var ci: I64 = 0
+			for ci < MAX_SOCKETS {
+				if unsafe gSockets[ci].kind == SOCK_KIND_FREE {
+					child = ci
+					break
+				}
+				ci += 1
+			}
+			if child < 0 {
+				return
+			}
+			ResetSocket(child)
+			let isn = AllocIsn()
+			unsafe {
+				gSockets[child].kind = SOCK_KIND_TCP
+				gSockets[child].tcpState = TCP_SYN_RCVD
+				gSockets[child].bound = true
+				gSockets[child].localIp = gLocalIp
+				gSockets[child].localPort = dstPort
+				gSockets[child].remoteIp = srcIp
+				gSockets[child].remotePort = srcPort
+				gSockets[child].parentSock = idx as I32
+				gSockets[child].sndUna = isn
+				gSockets[child].sndNxt = isn + 1u32
+				gSockets[child].rcvNxt = seq + 1u32
+				gSockets[child].peerWnd = wnd
+				gSockets[child].peerMss = TcpParseMssOption(payload, dataOff)
+				gSockets[child].txUnackedFlags = TCP_FLAG_SYN | TCP_FLAG_ACK
+				gSockets[child].txUnackedSeq = isn
+				gSockets[child].txRetransAtNs = NowNs() + TCP_RETRANS_NS
+			}
+			_ = TcpSendForSocket(child, TCP_FLAG_SYN | TCP_FLAG_ACK, isn, (0u64 as *U8), 0u64, true)
+		}
+		return
+	}
+
+	if (flags & TCP_FLAG_RST) != 0u8 {
+		unsafe {
+			gSockets[idx].reset = true
+			gSockets[idx].peerClosed = true
+			gSockets[idx].txUnackedLen = 0
+			gSockets[idx].txUnackedFlags = 0u8
+			gSockets[idx].tcpState = TCP_CLOSED
+		}
+		return
+	}
+
+	unsafe {
+		gSockets[idx].peerWnd = wnd
+	}
+
+	if st == TCP_SYN_SENT {
+		if (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK) {
+			ClearAcked(idx, ack)
+			unsafe {
+				gSockets[idx].rcvNxt = seq + 1u32
+				gSockets[idx].peerMss = TcpParseMssOption(payload, dataOff)
+				gSockets[idx].tcpState = TCP_ESTABLISHED
+			}
+			let sndNxt = unsafe gSockets[idx].sndNxt
+			_ = TcpSendForSocket(idx, TCP_FLAG_ACK, sndNxt, (0u64 as *U8), 0u64, false)
+		} else if (flags & TCP_FLAG_SYN) != 0u8 {
+			unsafe {
+				gSockets[idx].rcvNxt = seq + 1u32
+				gSockets[idx].peerMss = TcpParseMssOption(payload, dataOff)
+				gSockets[idx].tcpState = TCP_SYN_RCVD
+			}
+			let sndNxt = unsafe gSockets[idx].sndNxt
+			_ = TcpSendForSocket(idx, TCP_FLAG_SYN | TCP_FLAG_ACK, sndNxt - 1u32, (0u64 as *U8), 0u64, true)
+		}
+		return
+	}
+
+	if (flags & TCP_FLAG_ACK) != 0u8 {
+		ClearAcked(idx, ack)
+	}
+
+	if st == TCP_SYN_RCVD {
+		if (flags & TCP_FLAG_ACK) != 0u8 {
+			let parentIdx = unsafe gSockets[idx].parentSock as I64
+			unsafe {
+				gSockets[idx].tcpState = TCP_ESTABLISHED
+			}
+			if parentIdx >= 0 && parentIdx < MAX_SOCKETS &&
+				unsafe (gSockets[parentIdx].kind == SOCK_KIND_TCP && gSockets[parentIdx].tcpState == TCP_LISTEN) {
+				if !AcceptQueuePush(parentIdx, idx) {
+					ResetSocket(idx)
+				}
+			}
+		}
+		return
+	}
+
+	// Process incoming payload bytes for ESTABLISHED / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT.
+	var needAck = false
+	if dataLen > 0 && (st == TCP_ESTABLISHED || st == TCP_FIN_WAIT_1 || st == TCP_FIN_WAIT_2) {
+		let rcvNxt = unsafe gSockets[idx].rcvNxt
+		let diff = (rcvNxt - seq) as I32
+		if diff >= 0i32 && diff < (dataLen as I32) {
+			let skip = diff as I64
+			let freshPtr = unsafe (dataPtr + skip)
+			let freshLen = dataLen - skip
+			let pushed = TcpRxPush(idx, freshPtr, freshLen)
+			unsafe {
+				gSockets[idx].rcvNxt = gSockets[idx].rcvNxt + (pushed as U32)
+			}
+			needAck = true
+		} else {
+			// Out-of-order or duplicate: send duplicate ACK with our rcvNxt.
+			needAck = true
+		}
+	}
+
+	// Process FIN flag (only when in sequence right after any accepted payload).
+	if (flags & TCP_FLAG_FIN) != 0u8 {
+		let finSeq = seq + (dataLen as U32)
+		if finSeq == (unsafe gSockets[idx].rcvNxt) {
+			unsafe {
+				gSockets[idx].rcvNxt = gSockets[idx].rcvNxt + 1u32
+				gSockets[idx].peerClosed = true
+				let curSt = gSockets[idx].tcpState
+				if curSt == TCP_ESTABLISHED {
+					gSockets[idx].tcpState = TCP_CLOSE_WAIT
+				} else if curSt == TCP_FIN_WAIT_1 {
+					gSockets[idx].tcpState = TCP_TIME_WAIT
+				} else if curSt == TCP_FIN_WAIT_2 {
+					gSockets[idx].tcpState = TCP_TIME_WAIT
+				}
+			}
+			needAck = true
+		} else {
+			needAck = true
+		}
+	}
+
+	// State advances on ACK of our FIN.
+	if (flags & TCP_FLAG_ACK) != 0u8 && (unsafe gSockets[idx].txUnackedFlags == 0u8) {
+		unsafe {
+			let curSt = gSockets[idx].tcpState
+			if curSt == TCP_FIN_WAIT_1 {
+				gSockets[idx].tcpState = TCP_FIN_WAIT_2
+			} else if curSt == TCP_LAST_ACK {
+				gSockets[idx].tcpState = TCP_CLOSED
+			}
+		}
+	}
+
+	if needAck {
+		let sndNxt = unsafe gSockets[idx].sndNxt
+		_ = TcpSendForSocket(idx, TCP_FLAG_ACK, sndNxt, (0u64 as *U8), 0u64, false)
+	}
+}
+
+fun HandleFrame(frame: *U8, len: U64) {
+	if len < ETH_HDR_LEN {
+		return
+	}
+	let dstMac = frame
+	let myMac = unsafe ((&gLocalMac) as *U8)
+	if !IsBroadcastMac(dstMac) && !MacEq(dstMac, myMac) {
+		return
+	}
+	let ethType = ReadBe16(frame, 12u64)
+	if ethType == ETH_TYPE_ARP {
+		HandleArp(frame, len)
+		return
+	}
+	if ethType != ETH_TYPE_IPV4 {
+		return
+	}
+	if len < ETH_HDR_LEN + 20u64 {
+		return
+	}
+	let ipPtr = unsafe (frame + 14)
+	let verIhl = ReadU8(ipPtr, 0u64)
+	if (verIhl >> 4u8) != 4u8 {
+		return
+	}
+	let ihl = ((verIhl & 0x0Fu8) as U64) * 4u64
+	let totalLen = ReadBe16(ipPtr, 2u64) as U64
+	if ihl < 20u64 || totalLen < ihl || ETH_HDR_LEN + totalLen > len {
+		return
+	}
+	let dstIp = ReadBe32(ipPtr, 16u64)
+	if dstIp != (unsafe gLocalIp) && dstIp != 0xFFFFFFFFu32 {
+		return
+	}
+	let srcIp = ReadBe32(ipPtr, 12u64)
+	let proto = ReadU8(ipPtr, 9u64)
+	let l4Ptr = unsafe (ipPtr + (ihl as I64))
+	let l4Len = totalLen - ihl
+
+	if proto == IP_PROTO_ICMP {
+		HandleIcmp(unsafe (frame + 6), srcIp, l4Ptr, l4Len)
+	} else if proto == IP_PROTO_UDP {
+		HandleUdp(srcIp, l4Ptr, l4Len)
+	} else if proto == IP_PROTO_TCP {
+		HandleTcp(unsafe (frame + 6), srcIp, l4Ptr, l4Len)
+	}
+}
+
+fun RetransmitCheck() {
+	let now = NowNs()
+	var i: I64 = 0
+	for i < MAX_SOCKETS {
+		unsafe {
+			if gSockets[i].kind == SOCK_KIND_TCP && !gSockets[i].isLoopback &&
+				(gSockets[i].txUnackedLen > 0 || gSockets[i].txUnackedFlags != 0u8) &&
+				now >= gSockets[i].txRetransAtNs {
+				if gSockets[i].txRetries >= TCP_MAX_RETRIES {
+					gSockets[i].reset = true
+					gSockets[i].peerClosed = true
+					gSockets[i].txUnackedLen = 0
+					gSockets[i].txUnackedFlags = 0u8
+					gSockets[i].tcpState = TCP_CLOSED
+				} else {
+					let flags = gSockets[i].txUnackedFlags
+					let seq = gSockets[i].txUnackedSeq
+					let pLen = gSockets[i].txUnackedLen as U64
+					let isSyn = (flags & TCP_FLAG_SYN) != 0u8
+					_ = TcpSendForSocket(i, flags, seq, ((&gSockets[i].txBuf) as *U8), pLen, isSyn)
+					gSockets[i].txRetries = gSockets[i].txRetries + 1u32
+					gSockets[i].txRetransAtNs = now + TCP_RETRANS_NS
+				}
+			}
+		}
+		i += 1
+	}
+}
+
+// --- Public Lifecycle & Diagnostic API ---
+pub fun NetMount(ops: *abi.NetDeviceOps, clockFn: ?CFunc[(I32) -> I64]) -> Bool {
+	unsafe {
+		mem.Zero((&gArpCache) as *U8, SizeOf[Array[ArpEntry, 16]]())
+		mem.Zero((&gSockets) as *U8, SizeOf[Array[Socket, 16]]())
+		mem.Zero((&gUdpPool) as *U8, SizeOf[Array[UdpDgram, 32]]())
+		var i: I64 = 0
+		for i < MAX_SOCKETS {
+			gSockets[i].loopPeer = -1i32
+			gSockets[i].parentSock = -1i32
+			i += 1
+		}
+		gClockFn = clockFn
+		gLocalIp = DEFAULT_LOCAL_IP
+		gNetmask = DEFAULT_NETMASK
+		gGatewayIp = DEFAULT_GATEWAY_IP
+		gNextEphemeralPort = 49152u16
+		gNextIpId = 1u16
+		gInTick = false
+		gMounted = false
+	}
+	if (ops as U64) == 0u64 {
+		return false
+	}
+	unsafe {
+		gOps = *ops
+		gLocalMac = gOps.mac
+		gMounted = true
+	}
+	true
+}
+
+pub fun NetIsMounted() -> Bool {
+	unsafe gMounted
+}
+
+pub fun NetGetLocalIp() -> U32 {
+	unsafe gLocalIp
+}
+
+pub fun NetGetMac(out: *U8) {
+	if (out as U64) == 0u64 {
+		return
+	}
+	MacCopy(out, unsafe ((&gLocalMac) as *U8))
+}
+
+pub fun NetTick() {
+	if !(unsafe gMounted) || (unsafe gInTick) {
+		return
+	}
+	unsafe { gInTick = true }
+	match unsafe gOps.recvFrame {
+		.Some(fn) => {
+			var budget = 0
+			for budget < 64 {
+				let rxPtr = unsafe ((&gRxFrame) as *U8)
+				let n = fn(unsafe gOps.ctx, rxPtr, FRAME_BUF_CAP)
+				if n <= 0 {
+					break
+				}
+				HandleFrame(rxPtr, n as U64)
+				budget += 1
+			}
+		}
+		.None => {}
+	}
+	RetransmitCheck()
+	unsafe { gInTick = false }
+}
+
+// --- Tier 1 Networking PAL Backend (10 functions) ---
+
+pub fun NetOpen(protoFlags: U32) -> I64 {
+	let wantTcp = (protoFlags & abi.LIN_PAL_NET_TCP) != 0u32
+	let wantUdp = (protoFlags & abi.LIN_PAL_NET_UDP) != 0u32
+	let wantV4 = (protoFlags & abi.LIN_PAL_NET_IPV4) != 0u32
+	let wantV6 = (protoFlags & abi.LIN_PAL_NET_IPV6) != 0u32
+	if (wantTcp == wantUdp) || (!wantV4 && wantV6) {
+		return abi.LIN_PAL_ERR_UNSUPPORTED
+	}
+	var i: I64 = 0
+	for i < MAX_SOCKETS {
+		if unsafe gSockets[i].kind == SOCK_KIND_FREE {
+			ResetSocket(i)
+			unsafe {
+				gSockets[i].kind = if wantTcp { SOCK_KIND_TCP } else { SOCK_KIND_UDP }
+				gSockets[i].tcpState = TCP_CLOSED
+			}
+			return i + 1
+		}
+		i += 1
+	}
+	abi.LIN_PAL_ERR_OTHER
+}
+
+pub fun NetBindListen(sock: I64, addr: *abi.LinPalAddr, backlog: I32) -> I32 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 || (addr as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if unsafe (*addr).family != abi.LIN_PAL_AF_INET {
+		return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+	}
+	let bindIp = IpFromArr(unsafe ((&(*addr).ip) as *U8))
+	var port = Be16Swap(unsafe (*addr).portBe)
+	let kind = unsafe gSockets[idx].kind
+	if port == 0u16 {
+		port = AllocEphemeralPort(kind)
+	} else {
+		var i: I64 = 0
+		for i < MAX_SOCKETS {
+			if i != idx && unsafe (gSockets[i].kind == kind && gSockets[i].bound && gSockets[i].localPort == port) {
+				if unsafe (gSockets[i].localIp == bindIp || gSockets[i].localIp == 0u32 || bindIp == 0u32) {
+					if unsafe (kind == SOCK_KIND_UDP || gSockets[i].tcpState == TCP_LISTEN) {
+						return abi.LIN_PAL_ERR_ADDR_IN_USE as I32
+					}
+				}
+			}
+			i += 1
+		}
+	}
+	unsafe {
+		gSockets[idx].localIp = bindIp
+		gSockets[idx].localPort = port
+		gSockets[idx].bound = true
+		if kind == SOCK_KIND_TCP && backlog >= 0i32 {
+			gSockets[idx].tcpState = TCP_LISTEN
+		}
+	}
+	0i32
+}
+
+pub fun NetAccept(listener: I64, outPeer: *abi.LinPalAddr, timeoutNs: I64) -> I64 {
+	let idx = SockFromHandle(listener)
+	if idx < 0 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	if unsafe (gSockets[idx].kind != SOCK_KIND_TCP || gSockets[idx].tcpState != TCP_LISTEN) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	let hasDeadline = timeoutNs > 0
+	let nonBlock = timeoutNs < 0
+	let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { 0 }
+
+	for true {
+		NetTick()
+		let child = AcceptQueuePop(idx)
+		if child >= 0 {
+			if (outPeer as U64) != 0u64 {
+				unsafe {
+					(*outPeer).family = abi.LIN_PAL_AF_INET
+					(*outPeer).pad = 0u8
+					(*outPeer).portBe = Be16Swap(gSockets[child].remotePort)
+					(*outPeer).ip = Array.Zero()
+					IpToArr(gSockets[child].remoteIp, ((&(*outPeer).ip) as *U8))
+				}
+			}
+			return child + 1
+		}
+		if nonBlock {
+			return abi.LIN_PAL_ERR_WOULD_BLOCK
+		}
+		if hasDeadline && NowNs() >= deadlineNs {
+			return abi.LIN_PAL_ERR_TIMED_OUT
+		}
+		NetPause()
+	}
+	abi.LIN_PAL_ERR_TIMED_OUT
+}
+
+pub fun NetConnect(sock: I64, addr: *abi.LinPalAddr, timeoutNs: I64) -> I32 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 || (addr as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if unsafe (*addr).family != abi.LIN_PAL_AF_INET {
+		return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+	}
+	let dstIp = IpFromArr(unsafe ((&(*addr).ip) as *U8))
+	let dstPort = Be16Swap(unsafe (*addr).portBe)
+	let kind = unsafe gSockets[idx].kind
+
+	if !(unsafe gSockets[idx].bound) {
+		let p = AllocEphemeralPort(kind)
+		unsafe {
+			gSockets[idx].localIp = if dstIp == LOOPBACK_IP { LOOPBACK_IP } else { gLocalIp }
+			gSockets[idx].localPort = p
+			gSockets[idx].bound = true
+		}
+	}
+
+	if kind == SOCK_KIND_UDP {
+		unsafe {
+			gSockets[idx].remoteIp = dstIp
+			gSockets[idx].remotePort = dstPort
+			gSockets[idx].isLoopback = (dstIp == LOOPBACK_IP)
+		}
+		return 0i32
+	}
+
+	// TCP loopback fast path (127.0.0.1)
+	if dstIp == LOOPBACK_IP {
+		var listenIdx: I64 = -1
+		var i: I64 = 0
+		for i < MAX_SOCKETS {
+			if unsafe (gSockets[i].kind == SOCK_KIND_TCP && gSockets[i].tcpState == TCP_LISTEN && gSockets[i].localPort == dstPort) {
+				let lip = unsafe gSockets[i].localIp
+				if lip == 0u32 || lip == LOOPBACK_IP {
+					listenIdx = i
+					break
+				}
+			}
+			i += 1
+		}
+		if listenIdx < 0 {
+			return abi.LIN_PAL_ERR_CONN_REFUSED as I32
+		}
+		var srvIdx: I64 = -1
+		i = 0
+		for i < MAX_SOCKETS {
+			if unsafe gSockets[i].kind == SOCK_KIND_FREE {
+				srvIdx = i
+				break
+			}
+			i += 1
+		}
+		if srvIdx < 0 {
+			return abi.LIN_PAL_ERR_OTHER as I32
+		}
+		ResetSocket(srvIdx)
+		let cliPort = unsafe gSockets[idx].localPort
+		unsafe {
+			gSockets[srvIdx].kind = SOCK_KIND_TCP
+			gSockets[srvIdx].tcpState = TCP_ESTABLISHED
+			gSockets[srvIdx].bound = true
+			gSockets[srvIdx].isLoopback = true
+			gSockets[srvIdx].localIp = LOOPBACK_IP
+			gSockets[srvIdx].localPort = dstPort
+			gSockets[srvIdx].remoteIp = LOOPBACK_IP
+			gSockets[srvIdx].remotePort = cliPort
+			gSockets[srvIdx].loopPeer = idx as I32
+			gSockets[srvIdx].parentSock = listenIdx as I32
+
+			gSockets[idx].tcpState = TCP_ESTABLISHED
+			gSockets[idx].isLoopback = true
+			gSockets[idx].localIp = LOOPBACK_IP
+			gSockets[idx].remoteIp = LOOPBACK_IP
+			gSockets[idx].remotePort = dstPort
+			gSockets[idx].loopPeer = srvIdx as I32
+		}
+		if !AcceptQueuePush(listenIdx, srvIdx) {
+			ResetSocket(srvIdx)
+			unsafe {
+				gSockets[idx].tcpState = TCP_CLOSED
+				gSockets[idx].loopPeer = -1i32
+			}
+			return abi.LIN_PAL_ERR_CONN_REFUSED as I32
+		}
+		return 0i32
+	}
+
+	// TCP over VirtIO-net
+	if !(unsafe gMounted) {
+		return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+	}
+	let hasDeadline = timeoutNs > 0
+	let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { NowNs() + 10000000000 }
+	var mac: Array[U8, 6] = Array.Zero()
+	if !ResolveMac(dstIp, deadlineNs, true, unsafe ((&mac) as *U8)) {
+		return abi.LIN_PAL_ERR_TIMED_OUT as I32
+	}
+
+	let isn = AllocIsn()
+	unsafe {
+		gSockets[idx].isLoopback = false
+		gSockets[idx].localIp = gLocalIp
+		gSockets[idx].remoteIp = dstIp
+		gSockets[idx].remotePort = dstPort
+		gSockets[idx].tcpState = TCP_SYN_SENT
+		gSockets[idx].sndUna = isn
+		gSockets[idx].sndNxt = isn + 1u32
+		gSockets[idx].rcvNxt = 0u32
+		gSockets[idx].txUnackedLen = 0
+		gSockets[idx].txUnackedFlags = TCP_FLAG_SYN
+		gSockets[idx].txUnackedSeq = isn
+		gSockets[idx].txRetries = 0u32
+		gSockets[idx].txRetransAtNs = NowNs() + TCP_RETRANS_NS
+	}
+	_ = TcpSendForSocket(idx, TCP_FLAG_SYN, isn, (0u64 as *U8), 0u64, true)
+
+	if timeoutNs < 0 {
+		return abi.LIN_PAL_ERR_WOULD_BLOCK as I32
+	}
+	for true {
+		NetTick()
+		let st = unsafe gSockets[idx].tcpState
+		if st == TCP_ESTABLISHED {
+			return 0i32
+		}
+		if unsafe gSockets[idx].reset {
+			return abi.LIN_PAL_ERR_CONN_REFUSED as I32
+		}
+		if st == TCP_CLOSED {
+			return abi.LIN_PAL_ERR_CONN_RESET as I32
+		}
+		if hasDeadline && NowNs() >= deadlineNs {
+			return abi.LIN_PAL_ERR_TIMED_OUT as I32
+		}
+		if !hasDeadline && NowNs() >= deadlineNs {
+			return abi.LIN_PAL_ERR_TIMED_OUT as I32
+		}
+		NetPause()
+	}
+	abi.LIN_PAL_ERR_TIMED_OUT as I32
+}
+
+pub fun NetRecv(sock: I64, dst: *U8, cap: U64, outFrom: *abi.LinPalAddr, timeoutNs: I64) -> I64 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 || (cap > 0u64 && (dst as U64) == 0u64) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	if cap == 0u64 {
+		return 0
+	}
+	let hasDeadline = timeoutNs > 0
+	let nonBlock = timeoutNs < 0
+	let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { 0 }
+	let kind = unsafe gSockets[idx].kind
+
+	if kind == SOCK_KIND_UDP {
+		for true {
+			NetTick()
+			var sIp: U32 = 0u32
+			var sPort: U16 = 0u16
+			let n = UdpDequeue(idx, &sIp, &sPort, dst, cap as I64)
+			if n >= 0 {
+				if (outFrom as U64) != 0u64 {
+					unsafe {
+						(*outFrom).family = abi.LIN_PAL_AF_INET
+						(*outFrom).pad = 0u8
+						(*outFrom).portBe = Be16Swap(sPort)
+						(*outFrom).ip = Array.Zero()
+						IpToArr(sIp, ((&(*outFrom).ip) as *U8))
+					}
+				}
+				return n
+			}
+			if nonBlock {
+				return abi.LIN_PAL_ERR_WOULD_BLOCK
+			}
+			if hasDeadline && NowNs() >= deadlineNs {
+				return abi.LIN_PAL_ERR_TIMED_OUT
+			}
+			NetPause()
+		}
+		return abi.LIN_PAL_ERR_TIMED_OUT
+	}
+
+	// TCP
+	for true {
+		NetTick()
+		if unsafe gSockets[idx].rxCount > 0 {
+			let n = TcpRxPop(idx, dst, cap as I64)
+			if (outFrom as U64) != 0u64 {
+				unsafe {
+					(*outFrom).family = abi.LIN_PAL_AF_INET
+					(*outFrom).pad = 0u8
+					(*outFrom).portBe = Be16Swap(gSockets[idx].remotePort)
+					(*outFrom).ip = Array.Zero()
+					IpToArr(gSockets[idx].remoteIp, ((&(*outFrom).ip) as *U8))
+				}
+			}
+			return n
+		}
+		if unsafe (gSockets[idx].peerClosed || gSockets[idx].selfReadClosed) {
+			return 0
+		}
+		if unsafe gSockets[idx].reset {
+			return abi.LIN_PAL_ERR_CONN_RESET
+		}
+		if nonBlock {
+			return abi.LIN_PAL_ERR_WOULD_BLOCK
+		}
+		if hasDeadline && NowNs() >= deadlineNs {
+			return abi.LIN_PAL_ERR_TIMED_OUT
+		}
+		NetPause()
+	}
+	abi.LIN_PAL_ERR_TIMED_OUT
+}
+
+pub fun NetSend(sock: I64, src: *U8, len: U64, to: *abi.LinPalAddr, timeoutNs: I64) -> I64 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 || (len > 0u64 && (src as U64) == 0u64) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	if len == 0u64 {
+		return 0
+	}
+	let kind = unsafe gSockets[idx].kind
+
+	if kind == SOCK_KIND_UDP {
+		var dstIp = unsafe gSockets[idx].remoteIp
+		var dstPort = unsafe gSockets[idx].remotePort
+		if (to as U64) != 0u64 {
+			if unsafe (*to).family != abi.LIN_PAL_AF_INET {
+				return abi.LIN_PAL_ERR_UNSUPPORTED
+			}
+			dstIp = IpFromArr(unsafe ((&(*to).ip) as *U8))
+			dstPort = Be16Swap(unsafe (*to).portBe)
+		}
+		if !(unsafe gSockets[idx].bound) {
+			unsafe {
+				gSockets[idx].localIp = if dstIp == LOOPBACK_IP { LOOPBACK_IP } else { gLocalIp }
+				gSockets[idx].localPort = AllocEphemeralPort(SOCK_KIND_UDP)
+				gSockets[idx].bound = true
+			}
+		}
+		if dstIp == LOOPBACK_IP {
+			let srcPort = unsafe gSockets[idx].localPort
+			var i: I64 = 0
+			for i < MAX_SOCKETS {
+				if unsafe (gSockets[i].kind == SOCK_KIND_UDP && gSockets[i].bound && gSockets[i].localPort == dstPort) {
+					let lip = unsafe gSockets[i].localIp
+					if lip == 0u32 || lip == LOOPBACK_IP {
+						_ = UdpEnqueue(i, LOOPBACK_IP, srcPort, src, len as I64)
+						return len as I64
+					}
+				}
+				i += 1
+			}
+			return len as I64
+		}
+		if len > (UDP_MAX_DATA as U64) {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		let hasDeadline = timeoutNs > 0
+		let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { NowNs() + 5000000000 }
+		var mac: Array[U8, 6] = Array.Zero()
+		if !ResolveMac(dstIp, deadlineNs, true, unsafe ((&mac) as *U8)) {
+			return abi.LIN_PAL_ERR_TIMED_OUT
+		}
+		let seg = unsafe ((&gSegBuf) as *U8)
+		let srcPort = unsafe gSockets[idx].localPort
+		WriteBe16(seg, 0u64, srcPort)
+		WriteBe16(seg, 2u64, dstPort)
+		WriteBe16(seg, 4u64, (8u64 + len) as U16)
+		WriteBe16(seg, 6u64, 0u16)
+		unsafe { mem.Copy(seg + 8, src, len as I64) }
+		let csum = ChecksumL4(unsafe gLocalIp, dstIp, IP_PROTO_UDP, seg, 8u64 + len)
+		WriteBe16(seg, 6u64, csum)
+		let rc = SendIpv4(unsafe ((&mac) as *U8), dstIp, IP_PROTO_UDP, seg, 8u64 + len)
+		if rc != 0i32 {
+			return rc as I64
+		}
+		return len as I64
+	}
+
+	// TCP
+	if unsafe (gSockets[idx].selfWriteClosed || gSockets[idx].reset || gSockets[idx].tcpState == TCP_CLOSED) {
+		return abi.LIN_PAL_ERR_PIPE
+	}
+	if unsafe gSockets[idx].isLoopback {
+		let peer = unsafe gSockets[idx].loopPeer as I64
+		if peer < 0 || peer >= MAX_SOCKETS || unsafe gSockets[peer].kind != SOCK_KIND_TCP {
+			return abi.LIN_PAL_ERR_CONN_RESET
+		}
+		let pushed = TcpRxPush(peer, src, len as I64)
+		if pushed == 0 {
+			if timeoutNs < 0 {
+				return abi.LIN_PAL_ERR_WOULD_BLOCK
+			}
+			return 0
+		}
+		return pushed
+	}
+
+	let hasDeadline = timeoutNs > 0
+	let nonBlock = timeoutNs < 0
+	let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { NowNs() + 15000000000 }
+	var sent: U64 = 0u64
+
+	for sent < len {
+		NetTick()
+		if unsafe (gSockets[idx].reset || gSockets[idx].tcpState == TCP_CLOSED) {
+			return if sent > 0u64 { sent as I64 } else { abi.LIN_PAL_ERR_CONN_RESET }
+		}
+		if unsafe (gSockets[idx].txUnackedLen > 0 || gSockets[idx].txUnackedFlags != 0u8) {
+			if nonBlock {
+				return if sent > 0u64 { sent as I64 } else { abi.LIN_PAL_ERR_WOULD_BLOCK }
+			}
+			if NowNs() >= deadlineNs {
+				return if sent > 0u64 { sent as I64 } else { abi.LIN_PAL_ERR_TIMED_OUT }
+			}
+			NetPause()
+			continue
+		}
+		let peerMss = unsafe gSockets[idx].peerMss as U64
+		let maxChunk = if peerMss > 0u64 && peerMss < TCP_MSS { peerMss } else { TCP_MSS }
+		let rem = len - sent
+		let chunk = if rem < maxChunk { rem } else { maxChunk }
+		let seq = unsafe gSockets[idx].sndNxt
+		unsafe {
+			mem.Copy(((&gSockets[idx].txBuf) as *U8), src + (sent as I64), chunk as I64)
+			gSockets[idx].txUnackedLen = chunk as I64
+			gSockets[idx].txUnackedFlags = TCP_FLAG_PSH | TCP_FLAG_ACK
+			gSockets[idx].txUnackedSeq = seq
+			gSockets[idx].txRetries = 0u32
+			gSockets[idx].txRetransAtNs = NowNs() + TCP_RETRANS_NS
+			gSockets[idx].sndNxt = seq + (chunk as U32)
+		}
+		_ = TcpSendForSocket(idx, TCP_FLAG_PSH | TCP_FLAG_ACK, seq, unsafe ((&gSockets[idx].txBuf) as *U8), chunk, false)
+		sent += chunk
+
+		if nonBlock {
+			break
+		}
+		// Wait for ACK of this chunk so the single retransmit slot stays clean.
+		for unsafe gSockets[idx].txUnackedLen > 0 {
+			NetTick()
+			if unsafe (gSockets[idx].reset || gSockets[idx].tcpState == TCP_CLOSED) {
+				return sent as I64
+			}
+			if NowNs() >= deadlineNs {
+				return sent as I64
+			}
+			NetPause()
+		}
+	}
+	sent as I64
+}
+
+pub fun NetSetopt(sock: I64, opt: U32, val: I64) -> I32 {
+	_ = val
+	let idx = SockFromHandle(sock)
+	if idx < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if opt == abi.LIN_PAL_SOCKOPT_NODELAY ||
+		opt == abi.LIN_PAL_SOCKOPT_KEEPALIVE ||
+		opt == abi.LIN_PAL_SOCKOPT_REUSEADDR ||
+		opt == abi.LIN_PAL_SOCKOPT_V6ONLY {
+		return 0i32
+	}
+	if opt == abi.LIN_PAL_SOCKOPT_SHUTDOWN_READ {
+		unsafe { gSockets[idx].selfReadClosed = true }
+		return 0i32
+	}
+	if opt == abi.LIN_PAL_SOCKOPT_SHUTDOWN_WRITE || opt == abi.LIN_PAL_SOCKOPT_SHUTDOWN_BOTH {
+		unsafe {
+			if opt == abi.LIN_PAL_SOCKOPT_SHUTDOWN_BOTH {
+				gSockets[idx].selfReadClosed = true
+			}
+			if !gSockets[idx].selfWriteClosed {
+				gSockets[idx].selfWriteClosed = true
+				if gSockets[idx].kind == SOCK_KIND_TCP {
+					if gSockets[idx].isLoopback {
+						let peer = gSockets[idx].loopPeer as I64
+						if peer >= 0 && peer < MAX_SOCKETS && gSockets[peer].kind == SOCK_KIND_TCP {
+							gSockets[peer].peerClosed = true
+						}
+					} else if gSockets[idx].tcpState == TCP_ESTABLISHED || gSockets[idx].tcpState == TCP_CLOSE_WAIT {
+						let seq = gSockets[idx].sndNxt
+						gSockets[idx].sndNxt = seq + 1u32
+						gSockets[idx].txUnackedFlags = TCP_FLAG_FIN | TCP_FLAG_ACK
+						gSockets[idx].txUnackedSeq = seq
+						gSockets[idx].txRetransAtNs = NowNs() + TCP_RETRANS_NS
+						gSockets[idx].tcpState = if gSockets[idx].tcpState == TCP_ESTABLISHED { TCP_FIN_WAIT_1 } else { TCP_LAST_ACK }
+						_ = TcpSendForSocket(idx, TCP_FLAG_FIN | TCP_FLAG_ACK, seq, (0u64 as *U8), 0u64, false)
+					}
+				}
+			}
+		}
+		return 0i32
+	}
+	abi.LIN_PAL_ERR_UNSUPPORTED as I32
+}
+
+pub fun NetGetaddr(sock: I64, peer: I32, outAddr: *abi.LinPalAddr) -> I32 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 || (outAddr as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		(*outAddr).family = abi.LIN_PAL_AF_INET
+		(*outAddr).pad = 0u8
+		(*outAddr).ip = Array.Zero()
+		if peer != 0i32 {
+			(*outAddr).portBe = Be16Swap(gSockets[idx].remotePort)
+			IpToArr(gSockets[idx].remoteIp, ((&(*outAddr).ip) as *U8))
+		} else {
+			(*outAddr).portBe = Be16Swap(gSockets[idx].localPort)
+			IpToArr(gSockets[idx].localIp, ((&(*outAddr).ip) as *U8))
+		}
+	}
+	0i32
+}
+
+pub fun NetClose(sock: I64) -> I32 {
+	let idx = SockFromHandle(sock)
+	if idx < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let kind = unsafe gSockets[idx].kind
+	if kind == SOCK_KIND_UDP {
+		UdpPurgeSocket(idx)
+	} else if kind == SOCK_KIND_TCP {
+		if unsafe gSockets[idx].isLoopback {
+			let peer = unsafe gSockets[idx].loopPeer as I64
+			if peer >= 0 && peer < MAX_SOCKETS && unsafe gSockets[peer].kind == SOCK_KIND_TCP {
+				unsafe {
+					gSockets[peer].peerClosed = true
+					gSockets[peer].loopPeer = -1i32
+				}
+			}
+		} else {
+			let st = unsafe gSockets[idx].tcpState
+			if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT) && !(unsafe gSockets[idx].selfWriteClosed) {
+				let seq = unsafe gSockets[idx].sndNxt
+				_ = TcpSendForSocket(idx, TCP_FLAG_FIN | TCP_FLAG_ACK, seq, (0u64 as *U8), 0u64, false)
+			}
+		}
+	}
+	ResetSocket(idx)
+	0i32
+}
+
+pub fun NetPoll(items: *abi.LinPalPollItem, count: U64, timeoutNs: I64) -> I32 {
+	if count > 0u64 && (items as U64) == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if count == 0u64 {
+		return 0i32
+	}
+	let hasDeadline = timeoutNs > 0
+	let immediate = timeoutNs == 0
+	let deadlineNs = if hasDeadline { NowNs() + timeoutNs } else { 0 }
+
+	for true {
+		NetTick()
+		var ready: I32 = 0i32
+		var i: U64 = 0u64
+		for i < count {
+			let item = unsafe (items + (i as I64))
+			let s = unsafe (*item).sock
+			let ev = unsafe (*item).events
+			var rev: U32 = 0u32
+			let idx = SockFromHandle(s)
+			if idx < 0 {
+				rev = abi.LIN_PAL_POLL_ERR
+			} else if unsafe gSockets[idx].kind == SOCK_KIND_UDP {
+				if (ev & abi.LIN_PAL_POLL_IN) != 0u32 && UdpHasPending(idx) {
+					rev = rev | abi.LIN_PAL_POLL_IN
+				}
+				if (ev & abi.LIN_PAL_POLL_OUT) != 0u32 {
+					rev = rev | abi.LIN_PAL_POLL_OUT
+				}
+			} else {
+				unsafe {
+					let st = gSockets[idx].tcpState
+					if gSockets[idx].reset {
+						rev = rev | abi.LIN_PAL_POLL_ERR
+					}
+					if gSockets[idx].peerClosed {
+						rev = rev | abi.LIN_PAL_POLL_HUP
+					}
+					if (ev & abi.LIN_PAL_POLL_IN) != 0u32 {
+						if (st == TCP_LISTEN && gSockets[idx].acceptCount > 0i32) ||
+							gSockets[idx].rxCount > 0 || gSockets[idx].peerClosed ||
+							gSockets[idx].reset || st == TCP_CLOSED {
+							rev = rev | abi.LIN_PAL_POLL_IN
+						}
+					}
+					if (ev & abi.LIN_PAL_POLL_OUT) != 0u32 {
+						if st == TCP_ESTABLISHED && (gSockets[idx].isLoopback || gSockets[idx].txUnackedLen == 0) {
+							rev = rev | abi.LIN_PAL_POLL_OUT
+						}
+					}
+				}
+			}
+			unsafe {
+				(*item).revents = rev
+			}
+			if rev != 0u32 {
+				ready += 1i32
+			}
+			i += 1u64
+		}
+		if ready > 0i32 || immediate {
+			return ready
+		}
+		if hasDeadline && NowNs() >= deadlineNs {
+			return 0i32
+		}
+		NetPause()
+	}
+	0i32
+}

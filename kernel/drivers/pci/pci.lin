@@ -7,7 +7,9 @@ const PCI_CFG_ADDR: U16 = 0xCF8u16
 const PCI_CFG_DATA: U16 = 0xCFCu16
 
 pub const PCI_VENDOR_VIRTIO: U16 = 0x1AF4u16
+pub const PCI_DEV_VIRTIO_NET_LEGACY: U16 = 0x1000u16
 pub const PCI_DEV_VIRTIO_BLK_LEGACY: U16 = 0x1001u16
+pub const PCI_DEV_VIRTIO_NET_MODERN: U16 = 0x1041u16
 pub const PCI_DEV_VIRTIO_BLK_MODERN: U16 = 0x1042u16
 
 @ReprC
@@ -168,6 +170,39 @@ pub fun PciFindVirtioBlk(out: *PciDevice) -> Bool {
 				let v = (id & 0xFFFFu32) as U16
 				let d = ((id >> 16u32) & 0xFFFFu32) as U16
 				if v == PCI_VENDOR_VIRTIO && (d == PCI_DEV_VIRTIO_BLK_LEGACY || d == PCI_DEV_VIRTIO_BLK_MODERN) {
+					let bar0 = PciCfgRead32(0u8, slot, func, 0x10u8)
+					// Legacy VirtIO I/O BAR0 has bit 0 set.
+					if (bar0 & 1u32) != 0u32 && (bar0 & 0xFFFFFFFCu32) != 0u32 {
+						FillPciDevice(0u8, slot, func, id, out)
+						return true
+					}
+				}
+				func += 1u8
+			}
+		}
+		slot += 1u8
+	}
+	false
+}
+
+@NoGc
+pub fun PciFindVirtioNet(out: *PciDevice) -> Bool {
+	if (out as U64) == 0u64 {
+		return false
+	}
+	var slot: U8 = 0u8
+	for slot < 32u8 {
+		let id0 = PciCfgRead32(0u8, slot, 0u8, 0x00u8)
+		let v0 = (id0 & 0xFFFFu32) as U16
+		if v0 != 0xFFFFu16 {
+			let hdr0 = PciCfgRead8(0u8, slot, 0u8, 0x0Eu8)
+			let maxFunc: U8 = if (hdr0 & 0x80u8) != 0u8 { 8u8 } else { 1u8 }
+			var func: U8 = 0u8
+			for func < maxFunc {
+				let id = if func == 0u8 { id0 } else { PciCfgRead32(0u8, slot, func, 0x00u8) }
+				let v = (id & 0xFFFFu32) as U16
+				let d = ((id >> 16u32) & 0xFFFFu32) as U16
+				if v == PCI_VENDOR_VIRTIO && (d == PCI_DEV_VIRTIO_NET_LEGACY || d == PCI_DEV_VIRTIO_NET_MODERN) {
 					let bar0 = PciCfgRead32(0u8, slot, func, 0x10u8)
 					// Legacy VirtIO I/O BAR0 has bit 0 set.
 					if (bar0 & 1u32) != 0u32 && (bar0 & 0xFFFFFFFCu32) != 0u32 {

@@ -1,0 +1,406 @@
+@file:Bare
+
+// Legacy PCI VirtIO-net network device driver (polling mode, I/O BAR0).
+// Queue 0 = RX (32 pre-posted 2 KiB buffers), Queue 1 = TX (10-byte legacy header + frame).
+// Uses caller-supplied page-aligned physical buffers with zero dependency on kernel/mm.
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import kernel.boot
+import kernel.drivers.pci
+
+// Legacy VirtIO PCI I/O register offset for MAC (common VIO_REG_* / VIO_STATUS_* / VRING_DESC_F_WRITE live in virtio_blk.lin)
+const VIO_REG_NET_MAC0: U16 = 0x14u16
+
+// Feature bit: keep only MAC; clear MRG_RXBUF, offloads, INDIRECT_DESC, EVENT_IDX.
+const VIRTIO_NET_F_MAC: U32 = 1u32 << 5u32
+
+// Legacy virtio_net_hdr size (without num_buffers since MRG_RXBUF is disabled)
+const VIRTIO_NET_HDR_SIZE: U64 = 10u64
+
+// Buffer pool layout inside caller's >= 128 KiB bufPoolPhys:
+//   [0 .. 32*2048)        : 32 RX buffers (2048B each)
+//   [65536 .. 65536+2048) : TX bounce buffer
+const RX_BUF_COUNT: U16 = 32u16
+const RX_BUF_STRIDE: U64 = 2048u64
+const TX_BUF_OFF: U64 = 65536u64
+const MAX_FRAME_LEN: U64 = 1600u64
+const MAX_TX_POLL_SPINS: U64 = 50000000u64
+
+@ReprC
+struct NetVringDesc {
+	addr: U64
+	len: U32
+	flags: U16
+	next: U16
+}
+
+unsafe var gNetReady: Bool = false
+unsafe var gNetIoBase: U16 = 0u16
+unsafe var gNetMac: Array[U8, 6] = Array.Zero()
+
+unsafe var gRxQSize: U16 = 0u16
+unsafe var gRxVqPhys: U64 = 0u64
+unsafe var gRxAvailAddr: U64 = 0u64
+unsafe var gRxUsedAddr: U64 = 0u64
+unsafe var gRxAvailIdx: U16 = 0u16
+unsafe var gRxLastUsedIdx: U16 = 0u16
+
+unsafe var gTxQSize: U16 = 0u16
+unsafe var gTxVqPhys: U64 = 0u64
+unsafe var gTxAvailAddr: U64 = 0u64
+unsafe var gTxUsedAddr: U64 = 0u64
+unsafe var gTxAvailIdx: U16 = 0u16
+unsafe var gTxLastUsedIdx: U16 = 0u16
+
+unsafe var gBufPoolPhys: U64 = 0u64
+
+@NoGc
+fun NetIoOut16(port: U16, val: U16) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, ax
+		}
+	}
+}
+
+@NoGc
+fun NetIoIn16(port: U16) -> U16 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in ax, dx
+			mov ${res}, rax
+		}
+	}
+	res as U16
+}
+
+@NoGc
+fun NetIoOut32(port: U16, val: U32) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, eax
+		}
+	}
+}
+
+@NoGc
+fun NetIoIn32(port: U16) -> U32 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in eax, dx
+			mov ${res}, rax
+		}
+	}
+	res as U32
+}
+
+@NoGc
+fun NetMfence() {
+	unsafe {
+		asm {
+			mfence
+		}
+	}
+}
+
+@NoGc
+fun NetCpuPause() {
+	unsafe {
+		asm {
+			pause
+		}
+	}
+}
+
+@NoGc
+fun NetAlignUp4K(val: U64) -> U64 {
+	(val + 4095u64) & ~4095u64
+}
+
+@NoGc
+fun NetCopyBytes(dst: *U8, src: *U8, len: U64) {
+	if len == 0u64 {
+		return
+	}
+	var i: U64 = 0u64
+	unsafe {
+		let qEnd = len & ~7u64
+		for i < qEnd {
+			*((dst + (i as I64)) as *U64) = *((src + (i as I64)) as *U64)
+			i += 8u64
+		}
+		for i < len {
+			*(dst + (i as I64)) = *(src + (i as I64))
+			i += 1u64
+		}
+	}
+}
+
+// Initialize legacy PCI VirtIO-net.
+// rxVqPhys & txVqPhys must each be 4 KiB-aligned and >= 16 KiB.
+// bufPoolPhys must be 4 KiB-aligned and >= 128 KiB.
+@NoGc
+pub fun VirtioNetInit(rxVqPhys: U64, txVqPhys: U64, bufPoolPhys: U64) -> Bool {
+	unsafe {
+		gNetReady = false
+	}
+	if rxVqPhys == 0u64 || txVqPhys == 0u64 || bufPoolPhys == 0u64 {
+		return false
+	}
+	if (rxVqPhys & 4095u64) != 0u64 || (txVqPhys & 4095u64) != 0u64 || (bufPoolPhys & 4095u64) != 0u64 {
+		return false
+	}
+
+	var dev: pci.PciDevice = mem.Uninit[pci.PciDevice]()
+	if !pci.PciFindVirtioNet(&dev) {
+		return false
+	}
+	pci.PciEnableBusMasterIo(&dev)
+	let ioBase = pci.PciReadBar0IoBase(&dev)
+	if ioBase == 0u16 {
+		return false
+	}
+
+	// Reset device, then ACKNOWLEDGE | DRIVER.
+	boot.IoOut8(ioBase + VIO_REG_STATUS, 0u8)
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK)
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK | VIO_STATUS_DRIVER)
+
+	// Negotiate features: keep only VIRTIO_NET_F_MAC.
+	let devFeat = NetIoIn32(ioBase + VIO_REG_DEV_FEATURES)
+	let guestFeat = devFeat & VIRTIO_NET_F_MAC
+	NetIoOut32(ioBase + VIO_REG_GUEST_FEATURES, guestFeat)
+
+	// Read 6-byte hardware MAC address.
+	var mac: Array[U8, 6] = Array.Zero()
+	if (devFeat & VIRTIO_NET_F_MAC) != 0u32 {
+		var mi: I64 = 0
+		for mi < 6 {
+			mac[mi] = boot.IoIn8(ioBase + VIO_REG_NET_MAC0 + (mi as U16))
+			mi += 1
+		}
+	} else {
+		// Fallback locally administered MAC
+		mac[0] = 0x52u8; mac[1] = 0x54u8; mac[2] = 0x00u8
+		mac[3] = 0x12u8; mac[4] = 0x34u8; mac[5] = 0x56u8
+	}
+
+	// Zero virtqueues and buffer pool.
+	unsafe {
+		mem.Zero(rxVqPhys as *U8, 16384)
+		mem.Zero(txVqPhys as *U8, 16384)
+		mem.Zero(bufPoolPhys as *U8, 131072)
+	}
+
+	// Configure Queue 0 (RX).
+	NetIoOut16(ioBase + VIO_REG_QUEUE_SELECT, 0u16)
+	let rxQSize = NetIoIn16(ioBase + VIO_REG_QUEUE_SIZE)
+	if rxQSize < 4u16 || rxQSize > 256u16 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+	let rxDescBytes = (rxQSize as U64) * 16u64
+	let rxAvailBytes = 6u64 + (rxQSize as U64) * 2u64
+	let rxUsedOff = NetAlignUp4K(rxDescBytes + rxAvailBytes)
+	if rxUsedOff + 6u64 + (rxQSize as U64) * 8u64 > 16384u64 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+	NetIoOut32(ioBase + VIO_REG_QUEUE_PFN, (rxVqPhys >> 12u64) as U32)
+
+	// Configure Queue 1 (TX).
+	NetIoOut16(ioBase + VIO_REG_QUEUE_SELECT, 1u16)
+	let txQSize = NetIoIn16(ioBase + VIO_REG_QUEUE_SIZE)
+	if txQSize < 4u16 || txQSize > 256u16 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+	let txDescBytes = (txQSize as U64) * 16u64
+	let txAvailBytes = 6u64 + (txQSize as U64) * 2u64
+	let txUsedOff = NetAlignUp4K(txDescBytes + txAvailBytes)
+	if txUsedOff + 6u64 + (txQSize as U64) * 8u64 > 16384u64 {
+		boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_FAILED)
+		return false
+	}
+	NetIoOut32(ioBase + VIO_REG_QUEUE_PFN, (txVqPhys >> 12u64) as U32)
+
+	let rxAvailAddr = rxVqPhys + rxDescBytes
+	let rxUsedAddr = rxVqPhys + rxUsedOff
+	let txAvailAddr = txVqPhys + txDescBytes
+	let txUsedAddr = txVqPhys + txUsedOff
+
+	// Pre-post up to 32 RX descriptors into Queue 0.
+	let postCount: U16 = if rxQSize < RX_BUF_COUNT { rxQSize } else { RX_BUF_COUNT }
+	unsafe {
+		let descs = rxVqPhys as *NetVringDesc
+		var i: U16 = 0u16
+		for i < postCount {
+			let d = descs + (i as I64)
+			(*d).addr = bufPoolPhys + (i as U64) * RX_BUF_STRIDE
+			(*d).len = RX_BUF_STRIDE as U32
+			(*d).flags = VRING_DESC_F_WRITE
+			(*d).next = 0u16
+			let slotPtr = (rxAvailAddr + 4u64 + (i as U64) * 2u64) as *U16
+			mem.VolatileWrite(slotPtr, i)
+			i += 1u16
+		}
+		NetMfence()
+		mem.VolatileWrite((rxAvailAddr + 2u64) as *U16, postCount)
+		NetMfence()
+	}
+
+	// Signal DRIVER_OK before notifying RX queue.
+	boot.IoOut8(ioBase + VIO_REG_STATUS, VIO_STATUS_ACK | VIO_STATUS_DRIVER | VIO_STATUS_DRIVER_OK)
+	NetIoOut16(ioBase + VIO_REG_QUEUE_NOTIFY, 0u16)
+
+	unsafe {
+		gNetIoBase = ioBase
+		gNetMac = mac
+		gRxQSize = rxQSize
+		gRxVqPhys = rxVqPhys
+		gRxAvailAddr = rxAvailAddr
+		gRxUsedAddr = rxUsedAddr
+		gRxAvailIdx = postCount
+		gRxLastUsedIdx = 0u16
+		gTxQSize = txQSize
+		gTxVqPhys = txVqPhys
+		gTxAvailAddr = txAvailAddr
+		gTxUsedAddr = txUsedAddr
+		gTxAvailIdx = 0u16
+		gTxLastUsedIdx = 0u16
+		gBufPoolPhys = bufPoolPhys
+		gNetReady = true
+	}
+	true
+}
+
+// Poll for one received Ethernet II frame (without 10-byte virtio_net_hdr).
+// Returns frame length (> 0), 0 if no frame pending, or negative on error.
+@NoGc
+pub fun VirtioNetRecvFrame(ctx: *CVoid, dst: *U8, cap: U64) -> I64 {
+	_ = ctx
+	if !(unsafe gNetReady) || (dst as U64) == 0u64 || cap == 0u64 {
+		return 0
+	}
+	unsafe {
+		let usedIdxPtr = (gRxUsedAddr + 2u64) as *U16
+		let curUsed = mem.VolatileRead(usedIdxPtr)
+		if curUsed == gRxLastUsedIdx {
+			return 0
+		}
+		let slot = (gRxLastUsedIdx % gRxQSize) as U64
+		let elemAddr = gRxUsedAddr + 4u64 + slot * 8u64
+		let descId = mem.VolatileRead(elemAddr as *U32)
+		let totalLen = mem.VolatileRead((elemAddr + 4u64) as *U32) as U64
+		gRxLastUsedIdx = gRxLastUsedIdx + 1u16
+
+		var copied: U64 = 0u64
+		if descId < (gRxQSize as U32) && (descId as U16) < RX_BUF_COUNT && totalLen > VIRTIO_NET_HDR_SIZE {
+			let frameLen = totalLen - VIRTIO_NET_HDR_SIZE
+			copied = if frameLen <= cap { frameLen } else { cap }
+			let srcPtr = (gBufPoolPhys + (descId as U64) * RX_BUF_STRIDE + VIRTIO_NET_HDR_SIZE) as *U8
+			NetCopyBytes(dst, srcPtr, copied)
+		}
+
+		// Re-post descriptor back onto RX available ring.
+		if descId < (gRxQSize as U32) && (descId as U16) < RX_BUF_COUNT {
+			let aSlot = (gRxAvailIdx % gRxQSize) as U64
+			mem.VolatileWrite((gRxAvailAddr + 4u64 + aSlot * 2u64) as *U16, descId as U16)
+			NetMfence()
+			gRxAvailIdx = gRxAvailIdx + 1u16
+			mem.VolatileWrite((gRxAvailAddr + 2u64) as *U16, gRxAvailIdx)
+			NetMfence()
+			NetIoOut16(gNetIoBase + VIO_REG_QUEUE_NOTIFY, 0u16)
+		}
+
+		_ = boot.IoIn8(gNetIoBase + VIO_REG_ISR)
+		copied as I64
+	}
+}
+
+// Transmit one Ethernet II frame (prepends zeroed 10-byte legacy virtio_net_hdr).
+// Returns 0 on success or negative LIN_PAL_ERR_* on error.
+@NoGc
+pub fun VirtioNetSendFrame(ctx: *CVoid, src: *U8, len: U64) -> I32 {
+	_ = ctx
+	if !(unsafe gNetReady) || (src as U64) == 0u64 || len == 0u64 || len > MAX_FRAME_LEN {
+		return -7i32 // LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		let txBufPhys = gBufPoolPhys + TX_BUF_OFF
+		let txBufPtr = txBufPhys as *U8
+		mem.Zero(txBufPtr, VIRTIO_NET_HDR_SIZE as I64)
+		NetCopyBytes(txBufPtr + (VIRTIO_NET_HDR_SIZE as I64), src, len)
+
+		let descs = gTxVqPhys as *NetVringDesc
+		(*descs).addr = txBufPhys
+		(*descs).len = (VIRTIO_NET_HDR_SIZE + len) as U32
+		(*descs).flags = 0u16
+		(*descs).next = 0u16
+
+		let slot = (gTxAvailIdx % gTxQSize) as U64
+		mem.VolatileWrite((gTxAvailAddr + 4u64 + slot * 2u64) as *U16, 0u16)
+		NetMfence()
+		gTxAvailIdx = gTxAvailIdx + 1u16
+		mem.VolatileWrite((gTxAvailAddr + 2u64) as *U16, gTxAvailIdx)
+		NetMfence()
+		NetIoOut16(gNetIoBase + VIO_REG_QUEUE_NOTIFY, 1u16)
+
+		let usedIdxPtr = (gTxUsedAddr + 2u64) as *U16
+		var spin: U64 = 0u64
+		var done = false
+		for spin < MAX_TX_POLL_SPINS {
+			let curUsed = mem.VolatileRead(usedIdxPtr)
+			if curUsed != gTxLastUsedIdx {
+				gTxLastUsedIdx = curUsed
+				done = true
+				break
+			}
+			NetCpuPause()
+			spin += 1u64
+		}
+		_ = boot.IoIn8(gNetIoBase + VIO_REG_ISR)
+		if !done {
+			return -12i32 // LIN_PAL_ERR_TIMED_OUT
+		}
+		0i32
+	}
+}
+
+@NoGc
+pub fun VirtioNetIsReady() -> Bool {
+	unsafe gNetReady
+}
+
+@NoGc
+pub fun VirtioNetGetOps(out: *abi.NetDeviceOps) -> Bool {
+	if (out as U64) == 0u64 || !(unsafe gNetReady) {
+		return false
+	}
+	unsafe {
+		(*out).ctx = 0 as I64 as *CVoid
+		(*out).mac = gNetMac
+		(*out).pad = 0u16
+		(*out).sendFrame = .Some(CFunc.Of(VirtioNetSendFrame))
+		(*out).recvFrame = .Some(CFunc.Of(VirtioNetRecvFrame))
+	}
+	true
+}

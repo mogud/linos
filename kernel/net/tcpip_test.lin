@@ -1,0 +1,368 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import std.testing
+
+// --- Mock NIC queues for wire-level testing (zero-GC fixed buffers) ---
+const MOCK_Q_CAP: I64 = 32
+const MOCK_FRAME_CAP: I64 = 1600
+
+unsafe var gMockClockNs: I64 = 1000000000
+unsafe var gMockTxData: Array[U8, 51200] = Array.Zero() // 32 * 1600
+unsafe var gMockTxLens: Array[U64, 32] = Array.Zero()
+unsafe var gMockTxCount: I64 = 0
+
+unsafe var gMockRxData: Array[U8, 51200] = Array.Zero() // 32 * 1600
+unsafe var gMockRxLens: Array[U64, 32] = Array.Zero()
+unsafe var gMockRxHead: I64 = 0
+unsafe var gMockRxTail: I64 = 0
+unsafe var gMockRxCount: I64 = 0
+
+@NoGc
+fun MockClock(kind: I32) -> I64 {
+	_ = kind
+	unsafe {
+		gMockClockNs = gMockClockNs + 1000000 // +1ms per query
+		gMockClockNs
+	}
+}
+
+@NoGc
+fun MockSend(ctx: *CVoid, src: *U8, len: U64) -> I32 {
+	_ = ctx
+	unsafe {
+		if gMockTxCount >= MOCK_Q_CAP {
+			return -9i32
+		}
+		let n = if len <= (MOCK_FRAME_CAP as U64) { len } else { MOCK_FRAME_CAP as U64 }
+		let base = ((&gMockTxData) as *U8) + (gMockTxCount * MOCK_FRAME_CAP)
+		mem.Copy(base, src, n as I64)
+		gMockTxLens[gMockTxCount] = n
+		gMockTxCount = gMockTxCount + 1
+	}
+	0i32
+}
+
+@NoGc
+fun MockRecv(ctx: *CVoid, dst: *U8, cap: U64) -> I64 {
+	_ = ctx
+	unsafe {
+		if gMockRxCount == 0 {
+			return 0
+		}
+		let slot = gMockRxHead
+		let fLen = gMockRxLens[slot]
+		let n = if fLen < cap { fLen } else { cap }
+		let base = ((&gMockRxData) as *U8) + (slot * MOCK_FRAME_CAP)
+		mem.Copy(dst, base, n as I64)
+		gMockRxHead = (gMockRxHead + 1) % MOCK_Q_CAP
+		gMockRxCount = gMockRxCount - 1
+		n as I64
+	}
+}
+
+fun MockResetAndMount() {
+	unsafe {
+		gMockClockNs = 1000000000
+		gMockTxCount = 0
+		gMockRxHead = 0
+		gMockRxTail = 0
+		gMockRxCount = 0
+		mem.Zero(((&gMockTxLens) as *U8), SizeOf[Array[U64, 32]]())
+		mem.Zero(((&gMockRxLens) as *U8), SizeOf[Array[U64, 32]]())
+	}
+	var ops = abi.NetDeviceOps{
+		ctx: (0u64 as *CVoid)
+		mac: [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+		pad: 0u16
+		sendFrame: .Some(CFunc.Of(MockSend))
+		recvFrame: .Some(CFunc.Of(MockRecv))
+	}
+	_ = NetMount(&ops, .Some(CFunc.Of(MockClock)))
+}
+
+fun PushMockRx(frame: List[U8]) {
+	unsafe {
+		let slot = gMockRxTail
+		let n = if frame.Len() <= MOCK_FRAME_CAP { frame.Len() } else { MOCK_FRAME_CAP }
+		let base = ((&gMockRxData) as *U8) + (slot * MOCK_FRAME_CAP)
+		var i: I64 = 0
+		for i < n {
+			*(base + i) = frame[i]
+			i += 1
+		}
+		gMockRxLens[slot] = n as U64
+		gMockRxTail = (gMockRxTail + 1) % MOCK_Q_CAP
+		gMockRxCount = gMockRxCount + 1
+	}
+}
+
+fun MockTxByte(idx: I64, off: I64) -> U8 {
+	unsafe {
+		*(((&gMockTxData) as *U8) + (idx * MOCK_FRAME_CAP) + off)
+	}
+}
+
+fun MakeAddr(b0: U8, b1: U8, b2: U8, b3: U8, portHost: U16) -> abi.LinPalAddr {
+	var ip: Array[U8, 16] = Array.Zero()
+	ip[0] = b0; ip[1] = b1; ip[2] = b2; ip[3] = b3
+	abi.LinPalAddr{
+		family: abi.LIN_PAL_AF_INET
+		pad: 0u8
+		portBe: Be16Swap(portHost)
+		ip: ip
+	}
+}
+
+fun BuildEthIpv4Frame(
+	dstMac: Array[U8, 6],
+	srcMac: Array[U8, 6],
+	srcIp: U32,
+	dstIp: U32,
+	proto: U8,
+	l4: List[U8],
+) -> List[U8] {
+	var f: List[U8] = []
+	var i = 0
+	for i < 6 { f.Push(dstMac[i]); i += 1 }
+	i = 0
+	for i < 6 { f.Push(srcMac[i]); i += 1 }
+	f.Push(0x08u8); f.Push(0x00u8)
+	let totalLen = (20 + l4.Len()) as U16
+	f.Push(0x45u8); f.Push(0u8)
+	f.Push(((totalLen >> 8u16) & 0xFFu16) as U8); f.Push((totalLen & 0xFFu16) as U8)
+	f.Push(0u8); f.Push(1u8); f.Push(0x40u8); f.Push(0u8)
+	f.Push(64u8); f.Push(proto); f.Push(0u8); f.Push(0u8)
+	f.Push(((srcIp >> 24u32) & 0xFFu32) as U8)
+	f.Push(((srcIp >> 16u32) & 0xFFu32) as U8)
+	f.Push(((srcIp >> 8u32) & 0xFFu32) as U8)
+	f.Push((srcIp & 0xFFu32) as U8)
+	f.Push(((dstIp >> 24u32) & 0xFFu32) as U8)
+	f.Push(((dstIp >> 16u32) & 0xFFu32) as U8)
+	f.Push(((dstIp >> 8u32) & 0xFFu32) as U8)
+	f.Push((dstIp & 0xFFu32) as U8)
+	fixed (f) {
+		let csum = ChecksumIp(unsafe (f.AsPtr() + 14), 20u64)
+		f[24] = ((csum >> 8u16) & 0xFFu16) as U8
+		f[25] = (csum & 0xFFu16) as U8
+	}
+	for b in l4 { f.Push(b) }
+	f
+}
+
+fun BuildTcpL4(srcPort: U16, dstPort: U16, seq: U32, ack: U32, flags: U8, payload: Slice[U8]) -> List[U8] {
+	var l4: List[U8] = []
+	l4.Push(((srcPort >> 8u16) & 0xFFu16) as U8); l4.Push((srcPort & 0xFFu16) as U8)
+	l4.Push(((dstPort >> 8u16) & 0xFFu16) as U8); l4.Push((dstPort & 0xFFu16) as U8)
+	l4.Push(((seq >> 24u32) & 0xFFu32) as U8)
+	l4.Push(((seq >> 16u32) & 0xFFu32) as U8)
+	l4.Push(((seq >> 8u32) & 0xFFu32) as U8)
+	l4.Push((seq & 0xFFu32) as U8)
+	l4.Push(((ack >> 24u32) & 0xFFu32) as U8)
+	l4.Push(((ack >> 16u32) & 0xFFu32) as U8)
+	l4.Push(((ack >> 8u32) & 0xFFu32) as U8)
+	l4.Push((ack & 0xFFu32) as U8)
+	l4.Push(0x50u8) // dataOff = 20B
+	l4.Push(flags)
+	l4.Push(0xFFu8); l4.Push(0xFFu8) // wnd = 65535
+	l4.Push(0u8); l4.Push(0u8) // csum
+	l4.Push(0u8); l4.Push(0u8) // urg
+	var i: I64 = 0
+	for i < payload.Len() {
+		l4.Push(payload[i])
+		i += 1
+	}
+	l4
+}
+
+@Test
+fun TestArpReplyAndIcmpEchoReply(t: ^testing.Test) {
+	MockResetAndMount()
+	let ourMac: Array[U8, 6] = [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+	let gwMac: Array[U8, 6] = [0x52u8, 0x55u8, 0x0Au8, 0x00u8, 0x02u8, 0x02u8]
+
+	// 1. ARP request for 10.0.2.15 from gateway 10.0.2.2
+	var arpReq: List[U8] = []
+	var i = 0
+	for i < 6 { arpReq.Push(0xFFu8); i += 1 }
+	i = 0
+	for i < 6 { arpReq.Push(gwMac[i]); i += 1 }
+	arpReq.Push(0x08u8); arpReq.Push(0x06u8) // ETH_TYPE_ARP
+	arpReq.Push(0u8); arpReq.Push(1u8)       // HTYPE
+	arpReq.Push(0x08u8); arpReq.Push(0x00u8) // PTYPE
+	arpReq.Push(6u8); arpReq.Push(4u8)
+	arpReq.Push(0u8); arpReq.Push(1u8)       // ARP_OP_REQ
+	i = 0
+	for i < 6 { arpReq.Push(gwMac[i]); i += 1 }
+	arpReq.Push(10u8); arpReq.Push(0u8); arpReq.Push(2u8); arpReq.Push(2u8)
+	i = 0
+	for i < 6 { arpReq.Push(0u8); i += 1 }
+	arpReq.Push(10u8); arpReq.Push(0u8); arpReq.Push(2u8); arpReq.Push(15u8)
+	PushMockRx(arpReq)
+	NetTick()
+
+	t.Equal(unsafe gMockTxCount, 1)
+	t.Equal(MockTxByte(0, 12) as I64, 0x08)
+	t.Equal(MockTxByte(0, 13) as I64, 0x06)
+	t.Equal(MockTxByte(0, 21) as I64, 2) // ARP reply
+	t.Equal(MockTxByte(0, 38) as I64, 10)
+	t.Equal(MockTxByte(0, 41) as I64, 2) // target = 10.0.2.2
+
+	// 2. ICMP Echo Request -> Reply
+	var icmp: List[U8] = [8u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0x41u8, 0x42u8]
+	fixed (icmp) {
+		let cs = ChecksumIp(icmp.AsPtr(), icmp.Len() as U64)
+		icmp[2] = ((cs >> 8u16) & 0xFFu16) as U8
+		icmp[3] = (cs & 0xFFu16) as U8
+	}
+	PushMockRx(BuildEthIpv4Frame(ourMac, gwMac, 0x0A000202u32, 0x0A00020Fu32, IP_PROTO_ICMP, icmp))
+	NetTick()
+
+	t.Equal(unsafe gMockTxCount, 2)
+	t.Equal(MockTxByte(1, 34) as I64, 0) // Echo Reply type = 0
+	t.Equal(MockTxByte(1, 34 + 8) as I64, 0x41)
+	t.Equal(MockTxByte(1, 34 + 9) as I64, 0x42)
+}
+
+@Test
+fun TestUdpLoopbackAndPoll(t: ^testing.Test) {
+	MockResetAndMount()
+	let srv = NetOpen(abi.LIN_PAL_NET_UDP | abi.LIN_PAL_NET_IPV4)
+	let cli = NetOpen(abi.LIN_PAL_NET_UDP | abi.LIN_PAL_NET_IPV4)
+	t.Assert(srv >= 1 && cli >= 1, "open udp sockets")
+
+	var bindAddr = MakeAddr(127u8, 0u8, 0u8, 1u8, 9001u16)
+	t.Equal(NetBindListen(srv, &bindAddr, -1i32) as I64, 0)
+
+	// Poll before send -> not readable
+	var pi = abi.LinPalPollItem{ sock: srv; events: abi.LIN_PAL_POLL_IN; revents: 0u32 }
+	t.Equal(NetPoll(&pi, 1u64, 0) as I64, 0)
+
+	let msg = "HELLO_UDP_LOOP"
+	fixed (msg) {
+		t.Equal(NetSend(cli, msg.AsPtr(), msg.Len() as U64, &bindAddr, 0), msg.Len())
+	}
+
+	t.Equal(NetPoll(&pi, 1u64, 0) as I64, 1)
+	t.Assert((pi.revents & abi.LIN_PAL_POLL_IN) != 0u32, "POLL_IN set")
+
+	var rxBuf: Array[U8, 64] = Array.Zero()
+	var from = MakeAddr(0u8, 0u8, 0u8, 0u8, 0u16)
+	let got = NetRecv(srv, rxBuf.AsPtr(), 64u64, &from, -1)
+	t.Equal(got, msg.Len())
+	t.Equal(from.ip[0] as I64, 127)
+	t.Equal(from.ip[3] as I64, 1)
+
+	var localOut = MakeAddr(0u8, 0u8, 0u8, 0u8, 0u16)
+	t.Equal(NetGetaddr(srv, 0i32, &localOut) as I64, 0)
+	t.Equal(Be16Swap(localOut.portBe) as I64, 9001)
+
+	t.Equal(NetClose(srv) as I64, 0)
+	t.Equal(NetClose(cli) as I64, 0)
+}
+
+@Test
+fun TestTcpLoopbackStreamAndFinEof(t: ^testing.Test) {
+	MockResetAndMount()
+	let lst = NetOpen(abi.LIN_PAL_NET_TCP | abi.LIN_PAL_NET_IPV4)
+	let cli = NetOpen(abi.LIN_PAL_NET_TCP | abi.LIN_PAL_NET_IPV4)
+	t.Assert(lst >= 1 && cli >= 1, "open tcp sockets")
+
+	var bindAddr = MakeAddr(127u8, 0u8, 0u8, 1u8, 9002u16)
+	t.Equal(NetBindListen(lst, &bindAddr, 4i32) as I64, 0)
+	t.Equal(NetConnect(cli, &bindAddr, 0) as I64, 0)
+
+	var peer = MakeAddr(0u8, 0u8, 0u8, 0u8, 0u16)
+	let acc = NetAccept(lst, &peer, -1)
+	t.Assert(acc >= 1, "accept returned child")
+
+	// Send 16 KiB deterministic payload client -> server
+	let totalLen: I64 = 16384
+	var tx: List[U8] = []
+	var i: I64 = 0
+	for i < totalLen {
+		tx.Push(((i * 37 + 11) & 0xFF) as U8)
+		i += 1
+	}
+	fixed (tx) {
+		t.Equal(NetSend(cli, tx.AsPtr(), tx.Len() as U64, (0u64 as *abi.LinPalAddr), 0), totalLen)
+	}
+	// Half-close write -> EOF after draining
+	t.Equal(NetSetopt(cli, abi.LIN_PAL_SOCKOPT_SHUTDOWN_WRITE, 1) as I64, 0)
+
+	var rx: List[U8] = []
+	var tmp: Array[U8, 2048] = Array.Zero()
+	for true {
+		let n = NetRecv(acc, tmp.AsPtr(), 2048u64, (0u64 as *abi.LinPalAddr), -1)
+		if n == 0 {
+			break
+		}
+		t.Assert(n > 0, "expected positive recv or EOF")
+		var k: I64 = 0
+		for k < n {
+			rx.Push(tmp[k])
+			k += 1
+		}
+	}
+	t.Equal(rx.Len(), totalLen)
+	i = 0
+	for i < totalLen {
+		t.Equal(rx[i] as I64, tx[i] as I64)
+		i += 1
+	}
+
+	t.Equal(NetClose(acc) as I64, 0)
+	t.Equal(NetClose(cli) as I64, 0)
+	t.Equal(NetClose(lst) as I64, 0)
+}
+
+@Test
+fun TestTcpMockNicHandshakeDataRetransAndFin(t: ^testing.Test) {
+	MockResetAndMount()
+	let ourMac: Array[U8, 6] = [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+	let gwMac: Array[U8, 6] = [0x52u8, 0x55u8, 0x0Au8, 0x00u8, 0x02u8, 0x02u8]
+	ArpInsert(0x0A000202u32, unsafe ((&gwMac) as *U8))
+
+	let cli = NetOpen(abi.LIN_PAL_NET_TCP | abi.LIN_PAL_NET_IPV4)
+	t.Assert(cli >= 1, "open tcp")
+	var dstAddr = MakeAddr(10u8, 0u8, 2u8, 2u8, 8080u16)
+	// Non-blocking connect sends SYN
+	t.Equal(NetConnect(cli, &dstAddr, -1) as I64, abi.LIN_PAL_ERR_WOULD_BLOCK)
+	t.Equal(unsafe gMockTxCount, 1)
+	let cliPort = ((MockTxByte(0, 34) as U16) << 8u16) | (MockTxByte(0, 35) as U16)
+	let cliSeq = ((MockTxByte(0, 38) as U32) << 24u32) | ((MockTxByte(0, 39) as U32) << 16u32) | ((MockTxByte(0, 40) as U32) << 8u32) | (MockTxByte(0, 41) as U32)
+	t.Equal(MockTxByte(0, 47) as I64, TCP_FLAG_SYN as I64)
+
+	// Feed SYN-ACK from server (isn=0x5000)
+	let emptySlice: List[U8] = []
+	let synAck = BuildTcpL4(8080u16, cliPort, 0x5000u32, cliSeq + 1u32, TCP_FLAG_SYN | TCP_FLAG_ACK, emptySlice[0..0])
+	PushMockRx(BuildEthIpv4Frame(ourMac, gwMac, 0x0A000202u32, 0x0A00020Fu32, IP_PROTO_TCP, synAck))
+	NetTick()
+	t.Equal(unsafe gSockets[cli - 1].tcpState as I64, TCP_ESTABLISHED as I64)
+
+	// Send "GET /" non-blocking, then advance clock 300ms to verify retransmit!
+	let req = "GET /"
+	fixed (req) {
+		t.Equal(NetSend(cli, req.AsPtr(), req.Len() as U64, (0u64 as *abi.LinPalAddr), -1), req.Len())
+	}
+	let txBeforeRetrans = unsafe gMockTxCount
+	unsafe { gMockClockNs = gMockClockNs + 300000000 }
+	NetTick()
+	t.Assert(unsafe gMockTxCount > txBeforeRetrans, "expected TCP retransmit after 250ms")
+
+	// Server ACKs request and replies "OK" + FIN
+	let replyBytes: List[U8] = [0x4Fu8, 0x4Bu8]
+	let dataSeg = BuildTcpL4(8080u16, cliPort, 0x5001u32, cliSeq + 6u32, TCP_FLAG_PSH | TCP_FLAG_ACK | TCP_FLAG_FIN, replyBytes[0..2])
+	PushMockRx(BuildEthIpv4Frame(ourMac, gwMac, 0x0A000202u32, 0x0A00020Fu32, IP_PROTO_TCP, dataSeg))
+	NetTick()
+
+	var rxBuf: Array[U8, 16] = Array.Zero()
+	t.Equal(NetRecv(cli, rxBuf.AsPtr(), 16u64, (0u64 as *abi.LinPalAddr), -1), 2)
+	t.Equal(rxBuf[0] as I64, 0x4F)
+	t.Equal(rxBuf[1] as I64, 0x4B)
+	t.Equal(NetRecv(cli, rxBuf.AsPtr(), 16u64, (0u64 as *abi.LinPalAddr), -1), 0) // FIN EOF
+
+	t.Equal(NetClose(cli) as I64, 0)
+}
