@@ -65,6 +65,29 @@ pub const LIN_PAL_STDIO_STDOUT_SHIFT: U32 = 2u32
 pub const LIN_PAL_STDIO_STDERR_SHIFT: U32 = 4u32
 pub const LIN_PAL_STDIO_MASK: U32 = 0x3u32
 
+// --- PAL Networking Constants (matching runtime/pal/lin_pal.h) ---
+pub const LIN_PAL_AF_UNSPEC: U8 = 0u8
+pub const LIN_PAL_AF_INET: U8 = 4u8
+pub const LIN_PAL_AF_INET6: U8 = 6u8
+
+pub const LIN_PAL_NET_TCP: U32 = 0x01u32
+pub const LIN_PAL_NET_UDP: U32 = 0x02u32
+pub const LIN_PAL_NET_IPV4: U32 = 0x04u32
+pub const LIN_PAL_NET_IPV6: U32 = 0x08u32
+
+pub const LIN_PAL_SOCKOPT_NODELAY: U32 = 1u32
+pub const LIN_PAL_SOCKOPT_KEEPALIVE: U32 = 2u32
+pub const LIN_PAL_SOCKOPT_REUSEADDR: U32 = 3u32
+pub const LIN_PAL_SOCKOPT_V6ONLY: U32 = 4u32
+pub const LIN_PAL_SOCKOPT_SHUTDOWN_READ: U32 = 5u32
+pub const LIN_PAL_SOCKOPT_SHUTDOWN_WRITE: U32 = 6u32
+pub const LIN_PAL_SOCKOPT_SHUTDOWN_BOTH: U32 = 7u32
+
+pub const LIN_PAL_POLL_IN: U32 = 0x01u32
+pub const LIN_PAL_POLL_OUT: U32 = 0x02u32
+pub const LIN_PAL_POLL_ERR: U32 = 0x04u32
+pub const LIN_PAL_POLL_HUP: U32 = 0x08u32
+
 // --- PAL Error Codes ---
 pub const LIN_PAL_ERR_NOT_FOUND: I64 = -1
 pub const LIN_PAL_ERR_PERM: I64 = -2
@@ -268,6 +291,31 @@ pub struct DiskBlockOps {
 	pub writeSectors: ?CFunc[(*CVoid, U64, U32, *U8) -> I32]
 }
 
+// --- Network PAL Structs & Device Ops (VirtIO-net <-> TCP/IP) ---
+@ReprC
+pub struct LinPalAddr {
+	pub family: U8
+	pub pad: U8
+	pub portBe: U16
+	pub ip: Array[U8, 16]
+}
+
+@ReprC
+pub struct LinPalPollItem {
+	pub sock: I64
+	pub events: U32
+	pub revents: U32
+}
+
+@ReprC
+pub struct NetDeviceOps {
+	pub ctx: *CVoid
+	pub mac: Array[U8, 6]
+	pub pad: U16
+	pub sendFrame: ?CFunc[(*CVoid, *U8, U64) -> I32]
+	pub recvFrame: ?CFunc[(*CVoid, *U8, U64) -> I64]
+}
+
 // --- Cross-module Hook Table (wired by kernel/main.lin) ---
 @ReprC
 pub struct KernelHooks {
@@ -298,4 +346,16 @@ pub struct KernelHooks {
 	pub fsSeek: ?CFunc[(I64, I64, I32) -> I64]
 	pub fsSync: ?CFunc[(I64) -> I32]
 	pub loadAppFromPath: ?CFunc[(*U8, U64, *U64, *U64, *U64, *U64, *U64) -> I32]
+	// Wave 4: Tier 1 Net PAL backend (47/47 PAL complete)
+	pub netOpen: ?CFunc[(U32) -> I64]
+	pub netBindListen: ?CFunc[(I64, *LinPalAddr, I32) -> I32]
+	pub netAccept: ?CFunc[(I64, *LinPalAddr, I64) -> I64]
+	pub netConnect: ?CFunc[(I64, *LinPalAddr, I64) -> I32]
+	pub netRecv: ?CFunc[(I64, *U8, U64, *LinPalAddr, I64) -> I64]
+	pub netSend: ?CFunc[(I64, *U8, U64, *LinPalAddr, I64) -> I64]
+	pub netSetopt: ?CFunc[(I64, U32, I64) -> I32]
+	pub netGetaddr: ?CFunc[(I64, I32, *LinPalAddr) -> I32]
+	pub netClose: ?CFunc[(I64) -> I32]
+	pub netPoll: ?CFunc[(*LinPalPollItem, U64, I64) -> I32]
+	pub netTick: ?CFunc[() -> Unit]
 }

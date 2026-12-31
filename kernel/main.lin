@@ -1173,6 +1173,17 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 			fsSeek: .Some(CFunc.Of(fs.FsSeek))
 			fsSync: .Some(CFunc.Of(fs.FsSync))
 			loadAppFromPath: .Some(CFunc.Of(LoadAppFromDisk))
+			netOpen: .None
+			netBindListen: .None
+			netAccept: .None
+			netConnect: .None
+			netRecv: .None
+			netSend: .None
+			netSetopt: .None
+			netGetaddr: .None
+			netClose: .None
+			netPoll: .None
+			netTick: .None
 		}
 		arch.ArchInit(&gBootInfo, &gHooks)
 		proc.ProcInit()

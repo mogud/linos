@@ -34,6 +34,16 @@
   - `rv32-scope`: in-place changes in `rv32` and `scope` repositories
   - `gfx-wm` (Wave 3 integrator): merges approved branches, wires `kernel/main.lin` & `justfile`, runs QEMU M3 acceptance verification.
 
+### Wave 4 (M4) Extensions — Full 47/47 PAL
+- **PAL Net types & constants** (`kernel/abi/types.lin`): `LIN_PAL_AF_*`, `LIN_PAL_NET_*`, `LIN_PAL_SOCKOPT_*`, `LIN_PAL_POLL_*`, `LinPalAddr` (20B), `LinPalPollItem` (16B), `NetDeviceOps`.
+- **`KernelHooks` Wave 4 fields**: `netOpen`, `netBindListen`, `netAccept`, `netConnect`, `netRecv`, `netSend`, `netSetopt`, `netGetaddr`, `netClose`, `netPoll`, `netTick`.
+- **PAL coverage**: M4 lights up `pal_net` (10 syscalls: `37..46`), completing **47 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
+- **Wave 4 ownership**:
+  - `loader-pal` (`wt/net-stack`): `kernel/drivers/pci/`, `kernel/drivers/virtio/`, `kernel/net/`
+  - `arch-mm` (`wt/arch-mm`): `kernel/arch/`, `kernel/mm/`, `kernel/proc/`
+  - `browser-cli` (`wt/browser-cli`): `apps/net_test/`, `apps/browser/`, `apps/fetch/`
+  - `gfx-wm` (Wave 4 integrator): merges approved branches, wires `kernel/main.lin` & `justfile`, runs QEMU M4 HTTPS/browser verification.
+
 ---
 
 ## 2. Virtual Memory Layout (4-Level x86_64 Paging)
