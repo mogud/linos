@@ -101,6 +101,27 @@ pub struct ComputedStyle {
 	pub flexGrow: F64
 	pub flexNone: Bool
 	pub gridCols: List[GridTrack]
+	pub shadowValid: Bool
+	pub shadowX: I32
+	pub shadowY: I32
+	pub shadowBlur: I32
+	pub shadowSpread: I32
+	pub shadowColor: CssColor
+	pub bgGradValid: Bool
+	pub bgGradAngleDeg: I32
+	pub bgGradC0: CssColor
+	pub bgGradC1: CssColor
+	pub bgImageUrl: String
+	pub bgSizeCover: Bool
+	pub hasTop: Bool
+	pub topPx: I32
+	pub hasLeft: Bool
+	pub leftPx: I32
+	pub hasRight: Bool
+	pub rightPx: I32
+	pub hasBottom: Bool
+	pub bottomPx: I32
+	pub zIndex: I32
 }
 
 pub struct CssDecl {
@@ -1434,6 +1455,27 @@ fun CssDefaultRootStyle() -> ComputedStyle {
 		flexGrow: 0.0
 		flexNone: false
 		gridCols: []
+		shadowValid: false
+		shadowX: 0i32
+		shadowY: 0i32
+		shadowBlur: 0i32
+		shadowSpread: 0i32
+		shadowColor: CssNoColor()
+		bgGradValid: false
+		bgGradAngleDeg: 180i32
+		bgGradC0: CssNoColor()
+		bgGradC1: CssNoColor()
+		bgImageUrl: ""
+		bgSizeCover: false
+		hasTop: false
+		topPx: 0i32
+		hasLeft: false
+		leftPx: 0i32
+		hasRight: false
+		rightPx: 0i32
+		hasBottom: false
+		bottomPx: 0i32
+		zIndex: 0i32
 	}
 }
 
@@ -1584,6 +1626,137 @@ fun CssApplyBox4(val: String, fs: I32, vw: I32, var tOut: I32, var rOut: I32, va
 	}
 }
 
+fun CssFindSubFunc(s: String, name: String) -> ?String {
+	let bs = s.Bytes()
+	let nb = name.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i + nb.Len() + 1 <= n {
+		var ok = true
+		var k: I64 = 0
+		for k < nb.Len() {
+			if AsciiLowerByte(bs[i + k]) != AsciiLowerByte(nb[k]) {
+				ok = false
+				break
+			}
+			k += 1
+		}
+		if ok && bs[i + nb.Len()] == 0x28u8 {
+			if i == 0 || (!CssIsIdentChar(bs[i - 1]) && bs[i - 1] != 0x2Du8) {
+				var p = i + nb.Len() + 1
+				let bodyStart = p
+				var depth: I64 = 1
+				for p < n && depth > 0 {
+					if bs[p] == 0x28u8 { depth += 1 } else if bs[p] == 0x29u8 { depth -= 1 }
+					if depth > 0 { p += 1 }
+				}
+				return .Some(String.FromBytes(bs[bodyStart..p]))
+			}
+		}
+		i += 1
+	}
+	.None
+}
+
+fun CssExtractUrlValue(val: String) -> String {
+	match CssFindSubFunc(val, "url") {
+		.Some(body) => CssStripQuotes(body)
+		.None => ""
+	}
+}
+
+fun CssParseLinearGradient(val: String, curColor: U32, var st: ComputedStyle) {
+	match CssFindSubFunc(val, "linear-gradient") {
+		.Some(body) => {
+			let parts = CssSplitTopLevel(body, 0x2Cu8)
+			if parts.Len() < 2 { return }
+			var angle: I32 = 180i32
+			var startIdx: I64 = 0
+			let p0 = CssToLower(StrTrim(parts[0]))
+			if CssEndsWithCI(p0, "deg") {
+				angle = CssRoundPx(CssParseFloatPrefix(p0).0)
+				startIdx = 1
+			} else if CssStartsWithCI(p0, "to ") {
+				let hasR = StrContainsCI(p0, "right")
+				let hasL = StrContainsCI(p0, "left")
+				let hasT = StrContainsCI(p0, "top")
+				let hasB = StrContainsCI(p0, "bottom")
+				if hasB && hasR { angle = 135i32 } else if hasT && hasR { angle = 45i32 } else if hasB && hasL { angle = 225i32 } else if hasT && hasL { angle = 315i32 } else if hasR { angle = 90i32 } else if hasL { angle = 270i32 } else if hasT { angle = 0i32 } else { angle = 180i32 }
+				startIdx = 1
+			}
+			var stops: List[CssColor] = []
+			var pi = startIdx
+			for pi < parts.Len() {
+				let toks = CssSplitWhitespaceTopLevel(parts[pi])
+				if toks.Len() > 0 {
+					let c = CssParseColor(toks[0], curColor, 0i32)
+					if c.valid {
+						stops.Push(c)
+					}
+				}
+				pi += 1
+			}
+			if stops.Len() >= 2 {
+				st.bgGradValid = true
+				st.bgGradAngleDeg = angle
+				st.bgGradC0 = stops[0]
+				st.bgGradC1 = stops[stops.Len() - 1]
+			} else if stops.Len() == 1 {
+				st.bgGradValid = true
+				st.bgGradAngleDeg = angle
+				st.bgGradC0 = stops[0]
+				st.bgGradC1 = stops[0]
+			}
+		}
+		.None => {}
+	}
+}
+
+fun CssParseBoxShadow(val: String, curColor: U32, fs: I32, vw: I32, var st: ComputedStyle) {
+	let vl = CssToLower(StrTrim(val))
+	if vl == "none" || vl.Len() == 0 {
+		st.shadowValid = false
+		return
+	}
+	let items = CssSplitTopLevel(val, 0x2Cu8)
+	var ii: I64 = 0
+	for ii < items.Len() {
+		let toks = CssSplitWhitespaceTopLevel(items[ii])
+		var isInset = false
+		var nums: List[I32] = []
+		var col = CssNoColor()
+		var ti: I64 = 0
+		for ti < toks.Len() {
+			let tok = toks[ti]
+			let tl = CssToLower(tok)
+			if tl == "inset" {
+				isInset = true
+				break
+			}
+			let c = CssParseColor(tok, curColor, 0i32)
+			if c.valid {
+				col = c
+			} else {
+				match CssEvalLengthPx(tok, fs, vw, 0.0) {
+					.Some(px) => { nums.Push(CssRoundPx(px)) }
+					.None => {}
+				}
+			}
+			ti += 1
+		}
+		if !isInset && nums.Len() >= 2 {
+			st.shadowValid = true
+			st.shadowX = nums[0]
+			st.shadowY = nums[1]
+			st.shadowBlur = if nums.Len() >= 3 && nums[2] > 0i32 { nums[2] } else { 0i32 }
+			st.shadowSpread = if nums.Len() >= 4 { nums[3] } else { 0i32 }
+			st.shadowColor = if col.valid { col } else { CssRgbaColor(0u8, 0u8, 0u8, 56u8) }
+			return
+		}
+		ii += 1
+	}
+}
+
 fun CssApplyDecl(var st: ComputedStyle, prop: String, val: String, parentFs: I32, viewportW: I32) {
 	let vl = CssToLower(StrTrim(val))
 	let fs = st.fontSizePx
@@ -1604,26 +1777,130 @@ fun CssApplyDecl(var st: ComputedStyle, prop: String, val: String, parentFs: I32
 		if c.valid { st.color = c.rgb }
 	} else if prop == "background-color" {
 		let c = CssParseColor(val, st.color, 0i32)
-		if c.valid { st.bg = c }
+		if c.valid {
+			st.bg = c
+			st.bgGradValid = false
+		}
+	} else if prop == "background-image" {
+		if vl == "none" {
+			st.bgGradValid = false
+			st.bgImageUrl = ""
+		} else {
+			let u = CssExtractUrlValue(val)
+			if u.Len() > 0 {
+				st.bgImageUrl = u
+			}
+			CssParseLinearGradient(val, st.color, var st)
+		}
+	} else if prop == "background-size" {
+		st.bgSizeCover = StrContainsCI(vl, "cover")
 	} else if prop == "background" {
 		if vl == "none" || vl == "transparent" {
 			st.bg = CssRgbaColor(0u8, 0u8, 0u8, 0u8)
+			st.bgGradValid = false
+			st.bgImageUrl = ""
 		} else {
-			let c = CssParseColor(val, st.color, 0i32)
-			if c.valid {
-				st.bg = c
+			let u = CssExtractUrlValue(val)
+			if u.Len() > 0 {
+				st.bgImageUrl = u
+			}
+			if StrContainsCI(val, "linear-gradient(") {
+				CssParseLinearGradient(val, st.color, var st)
+				if st.bgGradValid {
+					st.bg = st.bgGradC0
+				}
 			} else {
-				let toks = CssSplitWhitespaceTopLevel(val)
-				var ti: I64 = 0
-				for ti < toks.Len() {
-					let tc = CssParseColor(toks[ti], st.color, 0i32)
-					if tc.valid {
-						st.bg = tc
-						break
+				let c = CssParseColor(val, st.color, 0i32)
+				if c.valid {
+					st.bg = c
+					st.bgGradValid = false
+				} else {
+					let toks = CssSplitWhitespaceTopLevel(val)
+					var ti: I64 = 0
+					for ti < toks.Len() {
+						let tc = CssParseColor(toks[ti], st.color, 0i32)
+						if tc.valid {
+							st.bg = tc
+							st.bgGradValid = false
+							break
+						}
+						ti += 1
 					}
-					ti += 1
 				}
 			}
+		}
+	} else if prop == "box-shadow" {
+		CssParseBoxShadow(val, st.color, fs, viewportW, var st)
+	} else if prop == "top" {
+		if vl == "auto" { st.hasTop = false } else {
+			match CssEvalLengthPx(val, fs, viewportW, 0.0) {
+				.Some(px) => { st.hasTop = true; st.topPx = CssRoundPx(px) }
+				.None => {}
+			}
+		}
+	} else if prop == "left" {
+		if vl == "auto" { st.hasLeft = false } else {
+			match CssEvalLengthPx(val, fs, viewportW, 0.0) {
+				.Some(px) => { st.hasLeft = true; st.leftPx = CssRoundPx(px) }
+				.None => {}
+			}
+		}
+	} else if prop == "right" {
+		if vl == "auto" { st.hasRight = false } else {
+			match CssEvalLengthPx(val, fs, viewportW, 0.0) {
+				.Some(px) => { st.hasRight = true; st.rightPx = CssRoundPx(px) }
+				.None => {}
+			}
+		}
+	} else if prop == "bottom" {
+		if vl == "auto" { st.hasBottom = false } else {
+			match CssEvalLengthPx(val, fs, viewportW, 0.0) {
+				.Some(px) => { st.hasBottom = true; st.bottomPx = CssRoundPx(px) }
+				.None => {}
+			}
+		}
+	} else if prop == "inset" {
+		let toks = CssSplitWhitespaceTopLevel(val)
+		if toks.Len() > 0 {
+			var vals: Array[I32, 4] = Array.Zero()
+			var has: Array[Bool, 4] = Array.Zero()
+			let cnt: I64 = if toks.Len() < 4 { toks.Len() } else { 4 }
+			var ii: I64 = 0
+			for ii < cnt {
+				if !StrEqCI(toks[ii], "auto") {
+					match CssEvalLengthPx(toks[ii], fs, viewportW, 0.0) {
+						.Some(px) => { vals[ii] = CssRoundPx(px); has[ii] = true }
+						.None => {}
+					}
+				}
+				ii += 1
+			}
+			if cnt == 1 {
+				st.hasTop = has[0]; st.topPx = vals[0]
+				st.hasRight = has[0]; st.rightPx = vals[0]
+				st.hasBottom = has[0]; st.bottomPx = vals[0]
+				st.hasLeft = has[0]; st.leftPx = vals[0]
+			} else if cnt == 2 {
+				st.hasTop = has[0]; st.topPx = vals[0]
+				st.hasBottom = has[0]; st.bottomPx = vals[0]
+				st.hasRight = has[1]; st.rightPx = vals[1]
+				st.hasLeft = has[1]; st.leftPx = vals[1]
+			} else if cnt == 3 {
+				st.hasTop = has[0]; st.topPx = vals[0]
+				st.hasRight = has[1]; st.rightPx = vals[1]
+				st.hasLeft = has[1]; st.leftPx = vals[1]
+				st.hasBottom = has[2]; st.bottomPx = vals[2]
+			} else {
+				st.hasTop = has[0]; st.topPx = vals[0]
+				st.hasRight = has[1]; st.rightPx = vals[1]
+				st.hasBottom = has[2]; st.bottomPx = vals[2]
+				st.hasLeft = has[3]; st.leftPx = vals[3]
+			}
+		}
+	} else if prop == "z-index" {
+		if vl != "auto" {
+			let pf = CssParseFloatPrefix(vl)
+			if pf.1 > 0 { st.zIndex = CssRoundPx(pf.0) }
 		}
 	} else if prop == "font-size" {
 		match CssEvalLengthPx(val, parentFs, viewportW, parentFs as F64) {
@@ -1913,7 +2190,12 @@ fun CssApplyDecl(var st: ComputedStyle, prop: String, val: String, parentFs: I32
 fun BuildUaStylesheet(viewportW: I32) -> CssStylesheet {
 	let ua = "head,script,style,meta,link,title,template,noscript{display:none!important}" +
 		"[hidden]{display:none!important}" +
-		"html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,table,tr,ul,ol,li,p,pre,blockquote,hr,h1,h2,h3,h4,h5,h6{display:block}" +
+		"html,body,div,section,article,header,footer,nav,main,aside,figure,figcaption,form,table,thead,tbody,ul,ol,li,p,pre,blockquote,hr,h1,h2,h3,h4,h5,h6{display:block}" +
+		"dialog[open]{display:block}" +
+		"tr{display:flex;flex-direction:row}" +
+		"th,td{display:block;flex-grow:1;padding:6px 10px;border-bottom:1px solid rgba(128,128,128,0.235)}" +
+		"th{font-weight:bold}" +
+		"textarea{display:block;min-height:72px;padding:8px;border:1px solid rgba(128,128,128,0.35);background-color:rgba(128,128,128,0.08);border-radius:6px}" +
 		"body{color:#0f172a;background-color:#f8fafc;font-size:16px;line-height:24px;margin:0;padding:0}" +
 		"h1{font-size:32px;line-height:40px;font-weight:bold;margin:14px 0 10px 0}" +
 		"h2{font-size:24px;line-height:32px;font-weight:bold;margin:16px 0 8px 0;color:#1e3a8a}" +
@@ -1923,7 +2205,7 @@ fun BuildUaStylesheet(viewportW: I32) -> CssStylesheet {
 		"a{color:#2563eb;text-decoration:underline}" +
 		"strong,b{font-weight:bold}" +
 		"em,i{font-style:italic}" +
-		"code,kbd,samp{font-family:monospace;font-size:14px;background-color:#e2e8f0;padding:1px 4px;border-radius:4px}" +
+		"code,kbd,samp{font-family:monospace;font-size:14px;background-color:rgba(128,128,128,0.165);padding:1px 4px;border-radius:4px}" +
 		"pre{font-family:monospace;font-size:14px;line-height:20px;white-space:pre;background-color:#0f172a;color:#e2e8f0;padding:12px 14px;border:1px solid #334155;border-radius:6px;margin:8px 0 12px 0}" +
 		"pre code{background-color:transparent;color:#e2e8f0;padding:0}" +
 		"ul,ol{margin:6px 0 10px 0;padding-left:24px}" +
@@ -1995,6 +2277,9 @@ fun ComputeNodeRecursive(
 	}
 
 	var st = CssInheritStyle(parentStyle)
+	if node.tag == "dialog" && !DomHasAttr(node, "open") {
+		st.display = DISP_NONE
+	}
 	var matched: List[MatchedDecl] = []
 
 	var si: I64 = 0

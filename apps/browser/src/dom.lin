@@ -20,6 +20,10 @@ pub struct DomNode {
 	pub text: String
 	pub parent: I64
 	pub children: List[I64]
+	pub svgUseHref: String
+	pub svgInnerMarkup: String
+	pub svgViewBoxW: F64
+	pub svgViewBoxH: F64
 }
 
 pub struct DomDocument {
@@ -29,6 +33,7 @@ pub struct DomDocument {
 	pub title: String
 	pub stylesheetHrefs: List[String]
 	pub inlineStyles: List[String]
+	pub svgSpriteHrefs: List[String]
 }
 
 pub fun DomGetAttr(node: DomNode, name: String) -> ?String {
@@ -169,6 +174,10 @@ fun DomNewNode(id: I64, kind: I32, tag: String, parent: I64) -> DomNode {
 		text: ""
 		parent: parent
 		children: []
+		svgUseHref: ""
+		svgInnerMarkup: ""
+		svgViewBoxW: 24.0
+		svgViewBoxH: 24.0
 	}
 }
 
@@ -215,7 +224,120 @@ fun DomFindCloseTag(raw: Slice[U8], start: I64, tag: String) -> struct(I64, I64)
 	.(n, n)
 }
 
-fun DomSkipSvgInner(raw: Slice[U8], start: I64) -> I64 {
+fun DomParseSvgFloat(bs: Slice[U8], start: I64) -> struct(F64, I64) {
+	let n = bs.Len()
+	var i = start
+	for i < n && (DomIsWs(bs[i]) || bs[i] == 0x2Cu8) {
+		i += 1
+	}
+	var neg = false
+	if i < n && bs[i] == 0x2Du8 {
+		neg = true
+		i += 1
+	} else if i < n && bs[i] == 0x2Bu8 {
+		i += 1
+	}
+	var val: F64 = 0.0
+	var saw = false
+	for i < n && bs[i] >= 0x30u8 && bs[i] <= 0x39u8 {
+		val = val * 10.0 + ((bs[i] - 0x30u8) as F64)
+		saw = true
+		i += 1
+	}
+	if i < n && bs[i] == 0x2Eu8 {
+		i += 1
+		var frac: F64 = 0.1
+		for i < n && bs[i] >= 0x30u8 && bs[i] <= 0x39u8 {
+			val = val + ((bs[i] - 0x30u8) as F64) * frac
+			frac = frac * 0.1
+			saw = true
+			i += 1
+		}
+	}
+	if !saw {
+		return .(0.0, start)
+	}
+	if neg { val = -val }
+	.(val, i)
+}
+
+fun DomParseViewBox(vb: String) -> struct(F64, F64) {
+	let bs = vb.Bytes()
+	let r0 = DomParseSvgFloat(bs, 0)
+	if r0.1 == 0 { return .(24.0, 24.0) }
+	let r1 = DomParseSvgFloat(bs, r0.1)
+	if r1.1 == r0.1 { return .(24.0, 24.0) }
+	let r2 = DomParseSvgFloat(bs, r1.1)
+	if r2.1 == r1.1 { return .(24.0, 24.0) }
+	let r3 = DomParseSvgFloat(bs, r2.1)
+	if r3.1 == r2.1 { return .(24.0, 24.0) }
+	if r2.0 > 0.0 && r3.0 > 0.0 {
+		return .(r2.0, r3.0)
+	}
+	.(24.0, 24.0)
+}
+
+fun DomExtractSvgUseHref(inner: Slice[U8]) -> String {
+	let n = inner.Len()
+	var i: I64 = 0
+	for i < n {
+		if inner[i] == 0x3Cu8 && DomMatchLitCI(inner, i, "<use") {
+			var p = i + 4
+			if p < n && (DomIsWs(inner[p]) || inner[p] == 0x3Eu8 || inner[p] == 0x2Fu8) {
+				for p < n && inner[p] != 0x3Eu8 {
+					for p < n && DomIsWs(inner[p]) { p += 1 }
+					if p >= n || inner[p] == 0x3Eu8 { break }
+					if inner[p] == 0x2Fu8 { p += 1; continue }
+					let aStart = p
+					for p < n && !DomIsWs(inner[p]) && inner[p] != 0x3Du8 && inner[p] != 0x3Eu8 && inner[p] != 0x2Fu8 {
+						p += 1
+					}
+					let aName = DomLowerSlice(inner, aStart, p)
+					for p < n && DomIsWs(inner[p]) { p += 1 }
+					var aVal = ""
+					if p < n && inner[p] == 0x3Du8 {
+						p += 1
+						for p < n && DomIsWs(inner[p]) { p += 1 }
+						if p < n && (inner[p] == 0x22u8 || inner[p] == 0x27u8) {
+							let q = inner[p]
+							p += 1
+							let vStart = p
+							for p < n && inner[p] != q { p += 1 }
+							aVal = DomDecodeSliceEntities(inner, vStart, p)
+							if p < n { p += 1 }
+						} else {
+							let vStart = p
+							for p < n && !DomIsWs(inner[p]) && inner[p] != 0x3Eu8 && inner[p] != 0x2Fu8 {
+								p += 1
+							}
+							aVal = DomDecodeSliceEntities(inner, vStart, p)
+						}
+					}
+					if (aName == "href" || aName == "xlink:href") && aVal.Len() > 0 {
+						return StrTrim(aVal)
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	""
+}
+
+fun DomPushUniqueStr(var list: List[String], val: String) {
+	if val.Len() == 0 { return }
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == val {
+			return
+		}
+		i += 1
+	}
+	list.Push(val)
+}
+
+fun DomFindSvgClose(raw: Slice[U8], start: I64) -> struct(I64, I64) {
+	// Returns (innerEnd, afterCloseTag)
 	let n = raw.Len()
 	var depth: I64 = 1
 	var i = start
@@ -228,6 +350,10 @@ fun DomSkipSvgInner(raw: Slice[U8], start: I64) -> I64 {
 						p += 1
 					}
 					depth -= 1
+					if depth == 0 {
+						let after = if p < n { p + 1 } else { n }
+						return .(i, after)
+					}
 					i = if p < n { p + 1 } else { n }
 					continue
 				}
@@ -251,7 +377,7 @@ fun DomSkipSvgInner(raw: Slice[U8], start: I64) -> I64 {
 		}
 		i += 1
 	}
-	i
+	.(n, n)
 }
 
 fun DomWordEqCI(s: String, word: String) -> Bool {
@@ -281,6 +407,7 @@ pub fun ParseHtmlDom(raw: Slice[U8]) -> DomDocument {
 		title: ""
 		stylesheetHrefs: []
 		inlineStyles: []
+		svgSpriteHrefs: []
 	}
 	doc.nodes.Push(DomNewNode(0, NODE_DOCUMENT, "#document", -1))
 
@@ -525,8 +652,39 @@ pub fun ParseHtmlDom(raw: Slice[U8]) -> DomDocument {
 		}
 
 		if tagName == "svg" {
+			match DomGetAttr(doc.nodes[id], "viewBox") {
+				.Some(vb) => {
+					let sz = DomParseViewBox(vb)
+					doc.nodes[id].svgViewBoxW = sz.0
+					doc.nodes[id].svgViewBoxH = sz.1
+				}
+				.None => {}
+			}
 			if !selfClose {
-				i = DomSkipSvgInner(raw, i)
+				let res = DomFindSvgClose(raw, i)
+				if res.0 > i {
+					let innerSlice = raw[i..res.0]
+					doc.nodes[id].svgInnerMarkup = String.FromBytes(innerSlice)
+					let useHref = DomExtractSvgUseHref(innerSlice)
+					if useHref.Len() > 0 {
+						doc.nodes[id].svgUseHref = useHref
+						let ubs = useHref.Bytes()
+						var hashIdx: I64 = -1
+						var hi: I64 = 0
+						for hi < ubs.Len() {
+							if ubs[hi] == 0x23u8 { // '#'
+								hashIdx = hi
+								break
+							}
+							hi += 1
+						}
+						if hashIdx > 0 {
+							let spriteFile = StrTrim(String.FromBytes(ubs[0..hashIdx]))
+							DomPushUniqueStr(var doc.svgSpriteHrefs, spriteFile)
+						}
+					}
+				}
+				i = res.1
 				textStart = i
 			}
 			continue
