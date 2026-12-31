@@ -1,5 +1,5 @@
 // LinOS Wave 4 (M4) Ring 3 networking & TLS 1.3 test (`NET_TEST.A`).
-// Built with: lin build --target x86_64-custom --static -P pal_net=true apps/net_test -o build/esp/APPS/NET_TEST.A
+// Built with: lin build --target x86_64-custom --static -P pal_net=true apps/net_test -o build/desktop/APPS/NET_TEST.A
 //
 // Tests:
 //   1. Loopback UDP echo (127.0.0.1)           -> NET_UDP_LOOPBACK_OK

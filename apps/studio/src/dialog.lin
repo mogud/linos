@@ -1,0 +1,188 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import std.fs
+import ui
+
+fun RequestClose(a: ^App) {
+	if a.mode == ui.EDIT && Changed(a.doc) {
+		OpenDialog(a, DISCARD)
+	} else {
+		a.running = false
+	}
+}
+
+fun OpenDialog(a: ^App, kind: I32) {
+	if a.mode == ui.FILES && (kind == COPY || kind == RENAME || kind == REMOVE) && Selected(a) == "" {
+		return
+	}
+	a.dialog = kind
+	a.value = ""
+	a.selectName = false
+	a.dialogError = ""
+	a.redraw = true
+	if kind == RENAME || kind == REMOVE {
+		a.value = Selected(a)
+		a.selectName = true
+	}
+	if kind == COPY {
+		a.value = "copy-" + Selected(a)
+		a.selectName = true
+	}
+	if kind == SAVE_AS {
+		a.value = Base(a.path)
+		a.selectName = true
+	}
+	if kind == DISCARD {
+		a.value = Base(a.path)
+	}
+}
+
+fun Confirm(a: ^App) {
+	let kind = a.dialog
+	if kind == DISCARD {
+		if Save(a, a.path, false) {
+			a.running = false
+		} else {
+			a.dialogError = a.message
+		}
+		return
+	}
+	if kind == SAVE_AS {
+		if !Leaf(a.value) {
+			a.dialogError = ui.Label("无效的文件名", "Invalid file name")
+			return
+		}
+		if !Save(a, Join(Parent(a.path), a.value), true) {
+			a.dialogError = a.message
+			return
+		}
+	} else {
+		let path = Join(a.path, Selected(a))
+		if kind == REMOVE {
+			match fs.Remove(path) {
+				.Err(e) => {
+					a.dialogError = e.ToString()
+					return
+				}
+				.Ok(_) => {}
+			}
+		} else {
+			let msg = CreateEntry(kind, path, a.path, a.value)
+			if msg != "" {
+				a.dialogError = msg
+				return
+			}
+		}
+		LoadFolder(a, a.path, a.value)
+	}
+	a.dialog = 0
+	a.redraw = true
+}
+
+fun DialogEvent(a: ^App, e: ui.Event) {
+	let kind = a.dialog
+	let x = e.x - (a.w - 450) / 2
+	let y = e.y - (a.h - 196) / 2
+	if e.kind == ui.PRESS {
+		if y >= 143 && y <= 177 {
+			if x >= 343 && x <= 426 {
+				Confirm(a)
+			}
+			if x >= 246 && x <= 334 {
+				a.dialog = 0
+			}
+			if kind == DISCARD && x >= 23 && x <= 165 {
+				a.running = false
+			}
+		}
+		return
+	}
+	if e.kind != ui.KEY {
+		return
+	}
+	if e.code == 0x01u32 {
+		a.dialog = 0
+		return
+	}
+	if e.ch == 10u32 {
+		Confirm(a)
+		return
+	}
+	if kind == DISCARD && e.code == 0x20u32 {
+		a.running = false
+		return
+	}
+	if kind == REMOVE || kind == DISCARD {
+		return
+	}
+	if e.code == 0x1Eu32 && (e.mods & ui.CTRL) != 0u32 {
+		a.selectName = true
+		return
+	}
+	if e.code == ui.END || e.code == ui.RIGHT {
+		a.selectName = false
+		return
+	}
+	if e.ch == 8u32 || (e.ch >= 32u32 && e.ch < 127u32) {
+		if a.selectName {
+			a.value = ""
+			a.selectName = false
+		}
+		a.dialogError = ""
+		if e.ch == 8u32 {
+			a.value = a.value.Slice(0, PrevChar(a.value, a.value.Len()))
+		} else if a.value.Len() < 128 {
+			a.value = a.value + Ascii(e.ch)
+		}
+	}
+}
+
+fun DrawDialog(a: ^App) {
+	let kind = a.dialog
+	let x = (a.w - 450) / 2
+	let y = (a.h - 196) / 2
+	let title = if kind == NEW_FILE {
+		ui.Label("新建文件", "New file")
+	} else if kind == NEW_DIR {
+		ui.Label("新建文件夹", "New folder")
+	} else if kind == RENAME {
+		ui.Label("重命名", "Rename")
+	} else if kind == COPY {
+		ui.Label("复制文件", "Duplicate file")
+	} else if kind == DISCARD {
+		ui.Label("关闭前保存更改？", "Save changes before closing?")
+	} else if kind == REMOVE {
+		ui.Label("永久删除所选项目？", "Permanently delete this item?")
+	} else {
+		ui.Label("另存为", "Save as")
+	}
+	ui.Box(x - 1, y - 1, 452, 198, 12, ui.Mint())
+	ui.Box(x, y, 450, 196, 11, ui.Bar())
+	ui.Text(x + 24, y + 21, title, ui.BOLD, ui.Ink())
+	ui.Box(x + 24, y + 57, 402, 38, 6, if a.selectName && kind != REMOVE {
+		ui.Hover()
+	} else {
+		ui.Canvas()
+	})
+	var text = a.value
+	for text.Len() > 0 && ui.Width(text, ui.MONO) > 365 {
+		text = text.Slice(NextChar(text, 0), text.Len())
+	}
+	ui.Text(x + 36, y + 64, text, ui.MONO, ui.Ink())
+	if kind != DISCARD && kind != REMOVE {
+		ui.Fill(x + 37 + ui.Width(text, ui.MONO), y + 68, 2, 16, ui.Mint())
+	}
+	ui.TextFit(x + 24, y + 101, a.dialogError, ui.NORMAL, ui.Red(), 400)
+	if kind == DISCARD {
+		ui.Button(x + 24, y + 143, 140, -1, ui.Label("不保存  D", "Discard  D"), false, false)
+	}
+	ui.Button(x + 246, y + 143, 88, -1, ui.Label("取消", "Cancel"), false, false)
+	let accept = if kind == DISCARD || kind == SAVE_AS {
+		ui.Label("保存", "Save")
+	} else if kind == REMOVE {
+		ui.Label("删除", "Delete")
+	} else {
+		ui.Label("确认", "OK")
+	}
+	ui.Button(x + 343, y + 143, 83, -1, accept, true, false)
+}

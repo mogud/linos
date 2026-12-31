@@ -1,0 +1,202 @@
+// Integer-only XRGB/BGRX painting. No allocation or FP state required in Ring 0.
+unsafe var gBuffer: U64 = 0u64
+unsafe var gW: I32 = 0
+unsafe var gH: I32 = 0
+unsafe var gStride: I32 = 0
+unsafe var gFlip: Bool = false
+unsafe var gLight: Bool = false
+
+pub fun Surface(base: *U32, w: I32, h: I32, stride: I32, flip: Bool) {
+	unsafe {
+		gBuffer = base as U64
+		gW = w
+		gH = h
+		gStride = stride
+		gFlip = flip
+	}
+}
+
+pub fun SetLight(light: Bool) {
+	unsafe {
+		gLight = light
+	}
+}
+
+pub fun Light() -> Bool {
+	unsafe gLight
+}
+
+pub fun Tint(dark: U32, light: U32) -> U32 {
+	if Light() { light } else { dark }
+}
+
+pub fun Canvas() -> U32 {
+	Tint(0x0D1E28u32, 0xFAFCFDu32)
+}
+
+pub fun Pane() -> U32 {
+	Tint(0x132731u32, 0xEFF4F7u32)
+}
+
+pub fun Bar() -> U32 {
+	Tint(0x10232Du32, 0xF9FBFDu32)
+}
+
+pub fun Line() -> U32 {
+	Tint(0x2A424Du32, 0xCFDCE2u32)
+}
+
+pub fun Hover() -> U32 {
+	Tint(0x203A46u32, 0xDAE8EEu32)
+}
+
+pub fun Ink() -> U32 {
+	Tint(0xF2F7FAu32, 0x142D3Au32)
+}
+
+pub fun Dim() -> U32 {
+	Tint(0xA4BBC8u32, 0x4B6877u32)
+}
+
+pub fun Mint() -> U32 {
+	Tint(0x60EDCBu32, 0x007761u32)
+}
+
+pub fun Gold() -> U32 {
+	Tint(0xFFBE79u32, 0xA14B13u32)
+}
+
+pub fun Blue() -> U32 {
+	Tint(0x78CBFFu32, 0x196CA5u32)
+}
+
+pub fun Lilac() -> U32 {
+	Tint(0xC6A0FFu32, 0x7A42BAu32)
+}
+
+pub fun Red() -> U32 {
+	Tint(0xFF978Eu32, 0xB52639u32)
+}
+
+pub fun IconColor(id: I32) -> U32 {
+	if id == EDIT || id == DOC || id == IMAGE {
+		return Blue()
+	}
+	if id == SCOPE || id == BRAND || id == INFO {
+		return Mint()
+	}
+	if id == FILES || id == STAR {
+		return Gold()
+	}
+	if id == WEB {
+		return Lilac()
+	}
+	Dim()
+}
+
+fun Packed(c: U32) -> U32 {
+	if unsafe gFlip {
+		return (c & 0xFF00u32) | ((c & 255u32) << 16u32) | (c >> 16u32)
+	}
+	c
+}
+
+pub fun Blend(bg: U32, fg: U32, alpha: U32) -> U32 {
+	if alpha >= 255u32 {
+		return fg
+	}
+	if alpha == 0u32 {
+		return bg
+	}
+	let inv = 256u32 - alpha
+	let rb = ((bg & 0xFF00FFu32) * inv + (fg & 0xFF00FFu32) * alpha) >> 8u32
+	let g = ((bg & 0xFF00u32) * inv + (fg & 0xFF00u32) * alpha) >> 8u32
+	(rb & 0xFF00FFu32) | (g & 0xFF00u32)
+}
+
+pub fun Pixel(x: I32, y: I32, fg: U32, alpha: U32) {
+	unsafe {
+		if x < 0 || y < 0 || x >= gW || y >= gH {
+			return
+		}
+		let p = gBuffer as *U32 + (y * gStride + x) as I64
+		*p = Blend(*p, Packed(fg), alpha)
+	}
+}
+
+pub fun Fill(x: I32, y: I32, w: I32, h: I32, fg: U32) {
+	let color = Packed(fg)
+	unsafe {
+		let left = if x > 0 { x } else { 0i32 }
+		let right = if x + w < gW { x + w } else { gW }
+		let bottom = if y + h < gH { y + h } else { gH }
+		var iy = if y > 0 { y } else { 0i32 }
+		for iy < bottom {
+			let row = gBuffer as *U32 + (iy * gStride) as I64
+			var ix = left
+			for ix < right {
+				*(row + ix as I64) = color
+				ix += 1
+			}
+			iy += 1
+		}
+	}
+}
+
+pub fun Box(x: I32, y: I32, w: I32, h: I32, radius: I32, fg: U32) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	var r = radius
+	if r > w / 2 {
+		r = w / 2
+	}
+	if r > h / 2 {
+		r = h / 2
+	}
+	if r <= 0 {
+		Fill(x, y, w, h, fg)
+		return
+	}
+	Fill(x + r, y, w - r * 2, h, fg)
+	Fill(x, y + r, r, h - r * 2, fg)
+	Fill(x + w - r, y + r, r, h - r * 2, fg)
+	var dy = 0i32
+	for dy < r {
+		let b = (r - dy) * 2 - 1
+		var dx = 0i32
+		for dx < r {
+			let a = (r - dx) * 2 - 1
+			let cov = 128 + (4 * r * r - a * a - b * b) * 64 / r
+			if cov > 0 {
+				let k = cov as U32
+				Pixel(x + dx, y + dy, fg, k)
+				Pixel(x + w - dx - 1, y + dy, fg, k)
+				Pixel(x + dx, y + h - dy - 1, fg, k)
+				Pixel(x + w - dx - 1, y + h - dy - 1, fg, k)
+			}
+			dx += 1
+		}
+		dy += 1
+	}
+}
+
+pub fun Button(x: I32, y: I32, w: I32, id: I32, label: String, primary: Bool, hover: Bool) {
+	let bg = if primary {
+		if hover { 0x91F8DFu32 } else { 0x66E7C4u32 }
+	} else {
+		if hover { Hover() } else { Pane() }
+	}
+	let fg = if primary { 0x09322Cu32 } else { Ink() }
+	Box(x, y, w, 34, 7, bg)
+	var tx = x + (w - Width(label, BOLD)) / 2
+	if id >= 0 {
+		if label.Bytes().Len() > 0 {
+			tx += 13
+			Icon(tx - 28, y + 5, id, fg)
+		} else {
+			Icon(x + (w - 24) / 2, y + 5, id, fg)
+		}
+	}
+	Text(tx, y + 5, label, BOLD, fg)
+}

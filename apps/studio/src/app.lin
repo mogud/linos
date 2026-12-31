@@ -1,0 +1,198 @@
+import std.fs
+import std.strings
+import draw { DecodedImage }
+import ui
+
+const EXAMPLE: String = "/work/hello_self/src/main.lin"
+const TOOLBAR: I32 = 54
+const OUTPUT: I32 = 356
+
+struct App {
+	id: I64
+	mode: I32
+	w: I32
+	h: I32
+	path: String
+	taskLabel: String = ""
+	doc: ^Document
+	dir: ^Directory
+	image: ?DecodedImage = .None
+	zoom: I32 = 0
+	panX: I32 = 0
+	panY: I32 = 0
+	dragX: I32 = 0
+	dragY: I32 = 0
+	dragging: Bool = false
+	message: String = ""
+	error: Bool = false
+	output: List[String] = []
+	outTop: I64 = 0
+	errorRow: I64 = 0
+	errorCol: I64 = 0
+	dialog: I32 = 0
+	value: String = ""
+	dialogError: String = ""
+	selectName: Bool = false
+	closing: Bool = false
+	redraw: Bool = true
+	hover: I32 = -1
+	running: Bool = true
+	building: Bool = false
+	executing: Bool = false
+}
+
+fun Message(a: ^App, text: String, error: Bool) {
+	a.message = text
+	a.error = error
+	a.redraw = true
+}
+
+fun ReadSource(a: ^App) {
+	if !fs.Exists(a.path) {
+		let initial = if a.path == EXAMPLE {
+			#"fun Main() {\#n    Println("Hello, LinOS!")\#n}\#n"#
+		} else {
+			""
+		}
+		SetText(a.doc, initial, true)
+		Message(a, ui.Label("新文件", "New file"), false)
+		return
+	}
+	match fs.Stat(a.path) {
+		.Err(e) => {
+			Message(a, e.ToString(), true)
+			return
+		}
+		.Ok(meta) => {
+			if meta.size > MAX_TEXT || !meta.isFile {
+				Message(
+					a,
+					ui.Label("请选择不超过 256 KiB 的文本文件", "Open a text file up to 256 KiB"),
+					true,
+				)
+				return
+			}
+		}
+	}
+	match fs.ReadText(a.path) {
+		.Err(e) => {
+			Message(a, e.ToString(), true)
+		}
+		.Ok(s) => {
+			if !s.IsValidUtf8() || s.Contains("\0") {
+				Message(a, ui.Label("无法显示二进制文件", "Cannot display binary data"), true)
+				return
+			}
+			SetText(a.doc, s, false)
+			Message(a, "", false)
+		}
+	}
+}
+
+fun Save(a: ^App, path: String, toNew: Bool) -> Bool {
+	let d = a.doc
+	if !d.ready {
+		return false
+	}
+	if path.Len() > 240 {
+		Message(a, ui.Label("路径过长", "Path is too long"), true)
+		return false
+	}
+	if toNew || d.created {
+		if fs.Exists(path) {
+			Message(a, ui.Label("同名文件已存在", "Name already exists"), true)
+			return false
+		}
+	} else {
+		// F5 also calls Save for unmodified buffers. Do not silently compile
+		// another editor's revision or read back an unbounded replacement.
+		let info = match fs.Stat(path) {
+			.Err(e) => {
+				Message(a, e.ToString(), true)
+				return false
+			}
+			.Ok(m) => m
+		}
+		if !info.isFile || info.size != d.original.Len() {
+			Message(a, ui.Label("磁盘内容已更改，请另存为", "File changed on disk. Use Save as."), true)
+			return false
+		}
+		let old = match fs.ReadText(path) {
+			.Err(e) => {
+				Message(a, e.ToString(), true)
+				return false
+			}
+			.Ok(s) => s
+		}
+		if old != d.original {
+			Message(a, ui.Label("磁盘内容已更改，请另存为", "File changed on disk. Use Save as."), true)
+			return false
+		}
+	}
+	if !toNew && !Changed(d) {
+		return true
+	}
+	let text = FileText(d)
+	if text.Len() > MAX_TEXT {
+		Message(a, ui.Label("文本文件不能超过 256 KiB", "Maximum file size is 256 KiB"), true)
+		return false
+	}
+	let err = SaveFile(path, text, a.id.ToString())
+	if err != "" {
+		Message(a, err, true)
+		return false
+	}
+	d.saved = d.text
+	d.original = text
+	d.created = false
+	a.path = path
+	Message(a, "", false)
+	Println("STUDIO_SAVED " + path)
+	true
+}
+
+fun AppendOutput(a: ^App, s: String) {
+	let lines = s.Replace("\r", "").Split("\n")
+	for k in 0..lines.Len() {
+		let line = lines[k]
+		if k == lines.Len() - 1 && line.Len() == 0 {
+			break
+		}
+		if a.output.Len() >= 256 {
+			break
+		}
+		var i = 0
+		for line.Len() - i > 81 && a.output.Len() < 256 {
+			let cut = PrevChar(line, i + 82)
+			a.output.Push(line.Slice(i, cut))
+			i = cut
+		}
+		a.output.Push(line.Slice(i, line.Len()))
+	}
+}
+
+fun ResetOutput(a: ^App) {
+	a.output.Clear()
+	a.outTop = 0
+	a.errorRow = 0
+	a.errorCol = 0
+	Message(a, "", false)
+}
+
+fun Project(path: String) -> String {
+	let parent = Parent(path)
+	if fs.Exists(Join(parent, "lin.toml")) {
+		return parent
+	}
+	if Base(parent).ToAsciiLower() == "src" && fs.Exists(Join(Parent(parent), "lin.toml")) {
+		return Parent(parent)
+	}
+	path
+}
+
+fun JumpToError(a: ^App) {
+	if a.errorRow > 0 {
+		MoveTo(a.doc, At(a.doc.text, a.errorRow - 1, a.errorCol - 1), false)
+		a.redraw = true
+	}
+}

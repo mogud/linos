@@ -1,0 +1,469 @@
+import kernel.abi
+import kernel.proc
+import kernel.drivers.input
+import kernel.drivers.timer
+import kernel.gfx
+import ui
+
+unsafe var gZoom: Array[Bool, 9] = Array.Zero()
+unsafe var gRestoreX: Array[I32, 9] = Array.Zero()
+unsafe var gRestoreY: Array[I32, 9] = Array.Zero()
+unsafe var gRestoreW: Array[I32, 9] = Array.Zero()
+unsafe var gRestoreH: Array[I32, 9] = Array.Zero()
+unsafe var gHoverControl: I32 = -1
+
+fun Visible(z: I32) -> Bool {
+	unsafe {
+		var i = 0i32
+		for i < gZCount {
+			if gZOrder[i as I64] == z {
+				return true
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+fun TitleStarts(i: I64, s: String) -> Bool {
+	let b = s.Bytes()
+	unsafe {
+		if gWindows[i].titleLen < b.Len() as U64 {
+			return false
+		}
+		var j = 0
+		for j < b.Len() {
+			if gWindows[i].title[j] != b[j] {
+				return false
+			}
+			j += 1
+		}
+	}
+	true
+}
+
+fun Role(z: I32) -> I32 {
+	if z == 0 {
+		return ui.TERM
+	}
+	if z < 0 || z > 8 {
+		return -1
+	}
+	unsafe gWindows[z as I64 - 1].role
+}
+
+fun PlaceWindow(i: I64) {
+	unsafe {
+		let w = gWindows[i].w
+		let h = gWindows[i].h
+		var role = ui.DOC
+		if TitleStarts(i, "LinOS Browser") {
+			role = ui.WEB
+		}
+		if TitleStarts(i, "Lin RV32") || TitleStarts(i, "LinScope") {
+			role = ui.SCOPE
+		}
+		if TitleStarts(i, "Lin Editor") {
+			role = ui.EDIT
+		}
+		if TitleStarts(i, "Files") {
+			role = ui.FILES
+		}
+		if TitleStarts(i, "Image") {
+			role = ui.IMAGE
+		}
+		gWindows[i].role = role
+		var vw = w
+		var vh = h
+		if role == ui.SCOPE && gScreenW >= 1100 && w >= 960 {
+			vw = w / 2
+			vh = h / 2
+		}
+		let availH = gScreenH - TOP_BAR_H - TITLE_H - 12
+		if vw > gScreenW - 8 {
+			vw = gScreenW - 8
+			vh = vw * h / w
+		}
+		if vh > availH {
+			vh = availH
+			vw = vh * w / h
+		}
+		if vw < 1 {
+			vw = 1
+		}
+		if vh < 1 {
+			vh = 1
+		}
+		let offset = i as I32 % 4 * 18
+		var x = (gScreenW - vw) / 2 + offset
+		var y = (gScreenH + TOP_BAR_H + TITLE_H - vh) / 2 + offset
+		if role == ui.EDIT && gScreenW >= 1100 {
+			x = gScreenW / 20 + offset
+			y = gScreenH / 7 + TITLE_H + offset
+		}
+		if role == ui.SCOPE && gScreenW >= 1100 {
+			x = gScreenW - vw - 46
+			y = gScreenH - vh - 100
+		}
+		if x + vw > gScreenW - 4 {
+			x = gScreenW - vw - 4
+		}
+		if y + vh > gScreenH - 6 {
+			y = gScreenH - vh - 6
+		}
+		gWindows[i].x = x
+		gWindows[i].y = y
+		gWindows[i].viewW = vw
+		gWindows[i].viewH = vh
+	}
+}
+
+fun Zoom(z: I32) {
+	var x = 0i32
+	var y = 0i32
+	var w = 0i32
+	var h = 0i32
+	if !GetWinRect(z, &x, &y, &w, &h) {
+		return
+	}
+	unsafe {
+		let k = z as I64
+		if gZoom[k] {
+			x = gRestoreX[k]
+			y = gRestoreY[k]
+			w = gRestoreW[k]
+			h = gRestoreH[k]
+		} else {
+			gRestoreX[k] = x
+			gRestoreY[k] = y
+			gRestoreW[k] = w
+			gRestoreH[k] = h
+			w = gScreenW - 12
+			h = gScreenH - TOP_BAR_H - TITLE_H - 12
+			if z > 0 {
+				let sw = gWindows[k - 1].w
+				let sh = gWindows[k - 1].h
+				if Role(z) == ui.SCOPE && sw <= w && sh <= h {
+					w = sw
+					h = sh
+				}
+				if w * sh > h * sw {
+					w = h * sw / sh
+				} else {
+					h = w * sh / sw
+				}
+			}
+			x = (gScreenW - w) / 2
+			y = (gScreenH + TOP_BAR_H + TITLE_H - h) / 2
+		}
+		gZoom[k] = !gZoom[k]
+		if z == 0 {
+			gTermX = x
+			gTermY = y
+			gTermW = w
+			gTermH = h
+		} else {
+			gWindows[k - 1].x = x
+			gWindows[k - 1].y = y
+			gWindows[k - 1].viewW = w
+			gWindows[k - 1].viewH = h
+		}
+		gNeedRedraw = true
+	}
+}
+
+fun CloseWindow(z: I32) {
+	if z < 0 || z > 8 {
+		return
+	}
+	if z == 0 {
+		RemoveZ(0)
+		return
+	}
+	if Role(z) == ui.EDIT {
+		_ = proc.ProcStopChild(unsafe gWindows[z as I64 - 1].owner)
+	}
+	let ev = abi.WinEvent{
+		kind: abi.WIN_EVT_CLOSE
+		code: 0u32
+		ch: 0u32
+		mods: 0u32
+		x: 0
+		y: 0
+		reserved0: 0u32
+		reserved1: 0u32
+	}
+	PushWinEvent(z as I64 - 1, ev)
+}
+
+fun ControlAt(z: I32, mx: I32, my: I32) -> I32 {
+	var x = 0i32
+	var y = 0i32
+	var w = 0i32
+	var h = 0i32
+	if !GetWinRect(z, &x, &y, &w, &h) {
+		return -1
+	}
+	let dx = x + w - 6 - mx
+	if my < y - 38 || my >= y - 6 || dx < 0 || dx >= 102 {
+		return -1
+	}
+	dx / 34
+}
+
+fun Label(x: I32, y: I32, s: String, face: I32, color: U32) {
+	if ui.HasAtlas() {
+		ui.Text(x, y, s, face, color)
+	} else {
+		gfx.GfxDrawText(x, y + 4, s, color, 0u32, false)
+	}
+}
+
+fun LabelBytes(x: I32, y: I32, p: *U8, n: I64, face: I32, color: U32, limit: I32) {
+	if ui.HasAtlas() {
+		ui.Bytes(x, y, p, n, face, color, limit)
+	} else {
+		let count = if n > (limit / 8) as I64 {
+			(limit / 8) as I64
+		} else {
+			n
+		}
+		if count > 0 {
+			gfx.GfxDrawTextPtr(x, y + 4, p, count as U64, color, 0u32, false)
+		}
+	}
+}
+
+// Draw the four edge strips in O(perimeter). Corners use a radial falloff
+// around the same 12 px radius as the frame, including its transparent part.
+fun ShadowAlpha(d2: I32) -> U32 {
+	let t = 28 * 28 - d2
+	if t <= 0 {
+		return 0u32
+	}
+	if d2 < 144 {
+		return 56u32
+	}
+	(t * t / 7300) as U32
+}
+
+fun Shadow(x: I32, y: I32, w: I32, h: I32) {
+	if w < 24 || h < 24 {
+		return
+	}
+	let color = 0x010B13u32
+	var d = 1i32
+	for d <= 28 {
+		let a = ShadowAlpha(d * d)
+		if d > 12 {
+			var u = 12i32
+			for u < w - 12 {
+				ui.Pixel(x + u, y + 12 - d, color, a / 2u32)
+				ui.Pixel(x + u, y + h - 13 + d, color, a + a / 2u32)
+				u += 1
+			}
+			var v = 12i32
+			for v < h - 12 {
+				ui.Pixel(x + 12 - d, y + v, color, a)
+				ui.Pixel(x + w - 13 + d, y + v, color, a)
+				v += 1
+			}
+		}
+		var r = 1i32
+		for r <= 28 {
+			let alpha = ShadowAlpha(d * d + r * r)
+			if alpha > 0u32 {
+				let delta = alpha * (if d < 12 { d as U32 } else { 12u32 }) / 24u32
+				let left = x + 12 - r
+				let right = x + w - 13 + r
+				ui.Pixel(left, y + 12 - d, color, alpha - delta)
+				ui.Pixel(right, y + 12 - d, color, alpha - delta)
+				ui.Pixel(left, y + h - 13 + d, color, alpha + delta)
+				ui.Pixel(right, y + h - 13 + d, color, alpha + delta)
+			}
+			r += 1
+		}
+		d += 1
+	}
+}
+
+fun FrameEdge(focus: Bool) -> U32 {
+	if focus {
+		ui.Tint(0x49877Fu32, 0x4B988Bu32)
+	} else {
+		ui.Tint(0x35505Cu32, 0xA7C2CBu32)
+	}
+}
+
+// A full frame paints back to front. Only the top client can present again
+// without a full frame, so one pair of 12 x 12 underlays suffices.
+unsafe var gUnder: Array[U32, 288] = Array.Zero()
+
+fun ClientCorners(x: I32, y: I32, w: I32, h: I32, focus: Bool, capture: Bool) {
+	if w < 24 || h < 12 {
+		return
+	}
+	let edge = gfx.GfxPackColor(FrameEdge(focus))
+	let base = gfx.GfxBack()
+	let stride = gfx.GfxPitch()
+	unsafe {
+		var i = 0i32
+		for i < 288 {
+			let u = i % 12
+			let v = i / 12 % 12
+			let px = if i < 144 { x - 1 + u } else { x + w - u }
+			let py = y + h - v
+			if px >= 0 && px < gScreenW && py >= 0 && py < gScreenH {
+				let p = base + (py * stride + px) as I64
+				if capture {
+					gUnder[i as I64] = *p
+				} else {
+					let a = 23 - 2 * u
+					let b = 23 - 2 * v
+					let d2 = a * a + b * b
+					let outer = 128 + (576 - d2) * 64 / 12
+					let inner = 128 + (484 - d2) * 64 / 11
+					if inner < 255 {
+						let back = gUnder[i as I64]
+						let ring = if outer <= 0 {
+							back
+						} else {
+							ui.Blend(back, edge, outer as U32)
+						}
+						*p = if inner <= 0 {
+							ring
+						} else {
+							ui.Blend(ring, *p, inner as U32)
+						}
+					}
+				}
+			}
+			i += 1
+		}
+	}
+}
+
+fun WindowTitle(z: I32, x: I32, y: I32, width: I32, color: U32) {
+	let id = Role(z)
+	if id == ui.DOC {
+		unsafe {
+			let i = z as I64 - 1
+			LabelBytes(x, y, &gWindows[i].title[0], gWindows[i].titleLen as I64, ui.BOLD, color, width)
+		}
+	} else {
+		let title = if id == ui.EDIT {
+			ui.Label("Lin 编辑器", "Lin Editor")
+		} else {
+			AppName(id)
+		}
+		Label(x, y, title, ui.BOLD, color)
+	}
+}
+
+fun Chrome(z: I32, x: I32, y: I32, w: I32, h: I32, focus: Bool) {
+	let top = y - TITLE_H
+	let edge = FrameEdge(focus)
+	Shadow(x - 1, top - 1, w + 2, h + TITLE_H + 2)
+	ClientCorners(x, y, w, h, focus, true)
+	ui.Box(x - 1, top - 1, w + 2, TITLE_H + 14, 12, edge)
+	ui.Box(x, top, w, TITLE_H + 12, 11, ui.Bar())
+	ui.Fill(x, y - 1, w, 1, ui.Line())
+	ui.Fill(x - 1, y, 1, h, edge)
+	ui.Fill(x + w, y, 1, h, edge)
+	ui.Fill(x - 1, y + h, w + 2, 1, edge)
+	let id = Role(z)
+	ui.Icon(x + 16, top + 10, id, ui.IconColor(id))
+	WindowTitle(z, x + 48, top + 10, w - 170, ui.Ink())
+	var i = 0i32
+	for i < 3 {
+		let px = x + w - 23 - 34 * i
+		let over = unsafe { gHoverCloseZ == z && gHoverControl == i }
+		if over {
+			ui.Box(px - 15, top + 7, 30, 30, 7, if i == 0 { 0xC44851u32 } else { ui.Hover() })
+		}
+		let icon = if i == 0 {
+			ui.CLOSE
+		} else if i == 2 {
+			ui.MINIMIZE
+		} else if unsafe gZoom[z as I64] {
+			ui.RESTORE
+		} else {
+			ui.MAXIMIZE
+		}
+		ui.Icon(px - 12, top + 10, icon, if i == 0 && over {
+			0xFFFFFFu32
+		} else {
+			ui.Dim()
+		})
+		i += 1
+	}
+}
+
+fun PaintClient(i: I64) {
+	unsafe {
+		let x = gWindows[i].x
+		let y = gWindows[i].y
+		let w = gWindows[i].viewW
+		let h = gWindows[i].viewH
+		if gWindows[i].hasFrame {
+			gfx.GfxFitXrgb(x, y, w, h, gWindows[i].bufAddr as *U32, gWindows[i].w, gWindows[i].h)
+		} else {
+			ui.Fill(x, y, w, h, ui.Canvas())
+		}
+		ClientCorners(x, y, w, h, gFocused == i as I32 + 1, false)
+	}
+}
+
+fun PresentPointer() {
+	unsafe {
+		let x = input.InputGetMouseX()
+		let y = input.InputGetMouseY()
+		gfx.GfxPresentCursor(x, y, gLastMouseX, gLastMouseY)
+		gLastMouseX = x
+		gLastMouseY = y
+	}
+}
+
+fun PresentWindow(i: I64) {
+	let z = i as I32 + 1
+	if !Visible(z) {
+		return
+	}
+	unsafe {
+		if gNeedRedraw || gPanel != 0 || gFocused != z {
+			gNeedRedraw = true
+			return
+		}
+		PaintClient(i)
+		PresentPointer()
+	}
+}
+
+pub fun WmRenderFrame() {
+	unsafe {
+		if !gWmReady || gInRender {
+			return
+		}
+		gInRender = true
+		DrawDesktopBackground()
+		var k = 0i32
+		for k < gZCount {
+			let z = gZOrder[k as I64]
+			if z == 0 {
+				DrawTerminalWindow(gFocused == z)
+			} else {
+				let i = z as I64 - 1
+				Chrome(z, gWindows[i].x, gWindows[i].y, gWindows[i].viewW, gWindows[i].viewH, gFocused == z)
+				PaintClient(i)
+			}
+			k += 1
+		}
+		DrawTopBar()
+		DrawPanel()
+		gfx.GfxMarkAllDirty()
+		PresentPointer()
+		gLastSecond = timer.TimerGetSeconds()
+		gNeedRedraw = false
+		gInRender = false
+	}
+}

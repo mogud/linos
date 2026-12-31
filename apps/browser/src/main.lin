@@ -1,16 +1,33 @@
-// LinOS Wave 4 (M4.3) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
-// Supports DOM, CSS3 cascade/Flexbox/Grid/Absolute, box-shadow, linear-gradient,
-// background-image: url(...) cover, SVG sprites & inline SVG, gzip/deflate,
-// PNG/JPEG/Data-URI images, #fragment anchors, and anti-aliased TrueType CJK typography.
-// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/browser -o build/esp/APPS/BROWSER.A
+@file:When(BuildTarget.OS == .Custom)
 
+import ui
+import core.mem
+import draw {
+	FontOptions
+	Font
+	DecodedImage
+	DecodeImageBytes
+	DecodeBase64
+	FontRenderer
+	NewFontRenderer
+	FillRectClip
+	DrawBoxClip
+	BlitImageClip
+	DrawBoxShadowClip
+	DrawGradientBoxClip
+	BlitImageCoverClip
+	DrawRoundedCardClip
+	DrawTextPxClip
+}
+
+// Pure Lin HTTP, HTTPS and local document viewer for LinOS.
 import std.fs
 import std.os
 
 const WIN_W: I32 = 1024i32
 const WIN_H: I32 = 640i32
-const TOOLBAR_H: I32 = 46i32
-const STATUS_H: I32 = 24i32
+const TOOLBAR_H: I32 = 52i32
+const STATUS_H: I32 = 32i32
 const VIEW_Y0: I32 = TOOLBAR_H
 const VIEW_Y1: I32 = WIN_H - STATUS_H
 const VIEW_H: I32 = VIEW_Y1 - VIEW_Y0
@@ -20,119 +37,37 @@ const MAX_EXTERNAL_CSS: I64 = 4
 const MAX_SVG_SPRITES: I64 = 4
 const MAX_PAGE_IMAGES: I64 = 16
 
-const WIN_EVT_KEY_DOWN: U32 = 1u32
-const WIN_EVT_MOUSE_MOVE: U32 = 3u32
-const WIN_EVT_MOUSE_DOWN: U32 = 4u32
-const WIN_EVT_CLOSE: U32 = 6u32
-const WIN_MOD_CTRL: U32 = 0x02u32
-
-const KEY_UP: U32 = 0xE048u32
-const KEY_DOWN: U32 = 0xE050u32
-const KEY_PGUP: U32 = 0xE049u32
-const KEY_PGDN: U32 = 0xE051u32
-const KEY_HOME: U32 = 0xE047u32
-const KEY_END: U32 = 0xE04Fu32
-
-// Modern dark-slate toolbar & status bar palette
-const COL_CHROME_BG: U32 = 0x000F172Au32
-const COL_CHROME_BORDER: U32 = 0x00334155u32
-const COL_BTN_BG: U32 = 0x001E293Bu32
-const COL_BTN_BORDER: U32 = 0x00475569u32
-const COL_BTN_TEXT: U32 = 0x00F1F5F9u32
-const COL_BTN_DIM: U32 = 0x0064748Bu32
-const COL_URL_BG: U32 = 0x001E293Bu32
-const COL_URL_FOCUS: U32 = 0x0038BDF8u32
-const COL_GO_BG: U32 = 0x000284C7u32
-const COL_GO_BORDER: U32 = 0x0038BDF8u32
-
-const COL_BADGE_TLS_BG: U32 = 0x00065F46u32
-const COL_BADGE_TLS_FG: U32 = 0x006EE7B7u32
-const COL_BADGE_HTTP_BG: U32 = 0x00334155u32
-const COL_BADGE_HTTP_FG: U32 = 0x00CBD5E1u32
-const COL_BADGE_FILE_BG: U32 = 0x001E3A5Fu32
-const COL_BADGE_FILE_FG: U32 = 0x0093C5FDu32
-const COL_BADGE_HOME_BG: U32 = 0x00312E81u32
-const COL_BADGE_HOME_FG: U32 = 0x00C7D2FEu32
-
-const COL_STATUS_BG: U32 = 0x001E293Bu32
-const COL_STATUS_FG: U32 = 0x00CBD5E1u32
-const COL_SCROLL_TRACK: U32 = 0x001E293Bu32
-const COL_SCROLL_THUMB: U32 = 0x0064748Bu32
 const COL_LINK_HOVER: U32 = 0x007DD3FCu32
 
-// Toolbar widget hit-boxes
-const BACK_X: I32 = 10i32
-const BACK_W: I32 = 34i32
-const RELOAD_X: I32 = 50i32
-const RELOAD_W: I32 = 34i32
-const BADGE_X: I32 = 92i32
-const BADGE_W: I32 = 50i32
-const URL_X: I32 = 150i32
-const URL_W: I32 = 720i32
-const GO_X: I32 = 878i32
-const GO_W: I32 = 46i32
-const CODE_X: I32 = 934i32
-const BTN_Y: I32 = 8i32
-const BTN_H: I32 = 30i32
-
-@ReprC
-struct WinEvent {
-	kind: U32
-	code: U32
-	ch: U32
-	mods: U32
-	x: I32
-	y: I32
-	reserved0: U32
-	reserved1: U32
+struct Location {
+	url: String
+	scroll: I32
 }
-
-@Extern("os_win_create")
-unsafe fun OsWinCreate(title: *U8, titleLen: USize, width: I32, height: I32) -> I64
-
-@Extern("os_win_present_xrgb")
-unsafe fun OsWinPresentXrgb(winId: I64, pixels: *U32, width: I32, height: I32, stridePixels: I32) -> I32
-
-@Extern("os_win_poll_event")
-unsafe fun OsWinPollEvent(winId: I64, outEvent: *WinEvent) -> I32
-
-@Extern("os_win_set_title")
-unsafe fun OsWinSetTitle(winId: I64, title: *U8, titleLen: USize) -> I32
-
-@Extern("os_win_destroy")
-unsafe fun OsWinDestroy(winId: I64) -> I32
-
-@Extern("lin_pal_sleep_ns")
-unsafe fun LinPalSleepNs(ns: I64)
 
 struct BrowserState {
 	winId: I64
 	fr: FontRenderer
 	currentUrl: String
-	urlEdit: List[U8]
+	urlEdit: String
+	caret: I64 = 0
+	selected: Bool = false
+	urlStart: I64 = 0
+	hover: I32 = -1
+	body: List[U8] = []
+	canSave: Bool = false
 	urlFocused: Bool
 	scheme: String
 	isTls: Bool
 	httpCode: String
 	statusMsg: String
 	hoverHref: String
-	history: List[String]
+	history: List[Location]
+	future: List[Location] = []
 	layout: PageLayout
 	scrollY: I32
 	maxScroll: I32
+	thumbOffset: I32 = -1
 	dirty: Bool
-}
-
-fun StripUrlFragment(rawUrl: String) -> String {
-	let bs = rawUrl.Bytes()
-	var i: I64 = 0
-	for i < bs.Len() {
-		if bs[i] == b'#' {
-			return StrSub(rawUrl, 0, i)
-		}
-		i += 1
-	}
-	rawUrl
 }
 
 fun FindAnchorY(layout: PageLayout, frag: String) -> ?I32 {
@@ -149,60 +84,17 @@ fun FindAnchorY(layout: PageLayout, frag: String) -> ?I32 {
 	.None
 }
 
-/// Sanitizes UTF-8 titles to printable ASCII for the kernel WM 8x16 titlebar.
-fun SanitizeAsciiTitle(raw: String) -> String {
-	let bs = raw.Bytes()
-	var out: List[U8] = []
-	var prevSpace = true
-	var i: I64 = 0
-	let n = bs.Len()
-	for i < n {
-		let .(cp, next) = DecodeUtf8(bs, i)
-		if cp >= 0x20u32 && cp <= 0x7Eu32 {
-			if cp == 0x20u32 {
-				if !prevSpace {
-					out.Push(0x20u8)
-					prevSpace = true
-				}
-			} else {
-				out.Push(cp as U8)
-				prevSpace = false
-			}
-		}
-		i = next
-	}
-	var lo: I64 = 0
-	var hi = out.Len()
-	for lo < hi && (out[lo] == 0x20u8 || out[lo] == b'-') {
-		lo += 1
-	}
-	for hi > lo && out[hi - 1] == 0x20u8 {
-		hi -= 1
-	}
-	if hi <= lo {
-		return "LinOS Browser"
-	}
-	String.FromBytes(out[lo..hi])
-}
-
 fun SetWindowTitle(winId: I64, title: String) {
-	if winId < 1 {
-		return
-	}
-	let safeTitle = SanitizeAsciiTitle(title)
-	fixed (safeTitle) {
-		_ = unsafe OsWinSetTitle(winId, safeTitle.AsPtr(), safeTitle.Len() as USize)
+	fixed (title) {
+		_ = unsafe ui.SetTitle(winId, title.AsPtr(), title.Len() as USize)
 	}
 }
 
 fun SetUrlEdit(var st: BrowserState, url: String) {
-	st.urlEdit.Clear()
-	let bs = url.Bytes()
-	var i: I64 = 0
-	for i < bs.Len() {
-		st.urlEdit.Push(bs[i])
-		i += 1
-	}
+	st.urlEdit = url
+	st.caret = url.Len()
+	st.selected = false
+	st.urlStart = 0
 }
 
 fun UpdateMaxScroll(var st: BrowserState) {
@@ -537,82 +429,20 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 	// 6. Vertical scrollbar indicator (right edge)
 	if st.maxScroll > 0i32 {
 		let trackX = WIN_W - 10i32
-		FillRectClip(buf, WIN_W, trackX, VIEW_Y0, 10i32, VIEW_H, COL_SCROLL_TRACK, VIEW_Y0, VIEW_Y1)
-		let totalH = st.layout.contentHeight
-		var thumbH = (VIEW_H * VIEW_H) / totalH
-		if thumbH < 28i32 { thumbH = 28i32 }
-		if thumbH > VIEW_H { thumbH = VIEW_H }
-		let thumbY = VIEW_Y0 + ((VIEW_H - thumbH) * st.scrollY) / st.maxScroll
-		DrawRoundedCardClip(buf, WIN_W, trackX + 1i32, thumbY, 8i32, thumbH, COL_SCROLL_THUMB, COL_SCROLL_THUMB, VIEW_Y0, VIEW_Y1)
+		FillRectClip(buf, WIN_W, trackX, VIEW_Y0, 10i32, VIEW_H, ui.Pane(), VIEW_Y0, VIEW_Y1)
+		let thumbH = ThumbHeight(st)
+		let thumbY = ThumbTop(st)
+		DrawRoundedCardClip(buf, WIN_W, trackX + 1i32, thumbY, 8i32, thumbH, if st.thumbOffset >= 0 { ui.Mint() } else { ui.Line() }, ui.Line(), VIEW_Y0, VIEW_Y1)
 	}
 
-	// 7. Top 46px dark-slate toolbar (crisp 8x16 ASCII chrome)
-	FillRectClip(buf, WIN_W, 0i32, 0i32, WIN_W, TOOLBAR_H, COL_CHROME_BG, 0i32, WIN_H)
-	FillRectClip(buf, WIN_W, 0i32, TOOLBAR_H - 1i32, WIN_W, 1i32, COL_CHROME_BORDER, 0i32, WIN_H)
-
-	let canBack = st.history.Len() > 0
-	DrawRoundedCardClip(buf, WIN_W, BACK_X, BTN_Y, BACK_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(var st.fr, buf, WIN_W, BACK_X + 13i32, BTN_Y + 7i32, "<", if canBack { COL_BTN_TEXT } else { COL_BTN_DIM }, 1i32, true, false, false, BACK_X + BACK_W, 0i32, TOOLBAR_H)
-
-	DrawRoundedCardClip(buf, WIN_W, RELOAD_X, BTN_Y, RELOAD_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(var st.fr, buf, WIN_W, RELOAD_X + 13i32, BTN_Y + 7i32, "R", COL_BTN_TEXT, 1i32, true, false, false, RELOAD_X + RELOAD_W, 0i32, TOOLBAR_H)
-
-	var bBg = COL_BADGE_HTTP_BG
-	var bFg = COL_BADGE_HTTP_FG
-	var bTxt = "HTTP"
-	if st.isTls || st.scheme == "https" {
-		bBg = COL_BADGE_TLS_BG
-		bFg = COL_BADGE_TLS_FG
-		bTxt = "TLS"
-	} else if st.scheme == "file" {
-		bBg = COL_BADGE_FILE_BG
-		bFg = COL_BADGE_FILE_FG
-		bTxt = "FILE"
-	} else if st.scheme == "about" {
-		bBg = COL_BADGE_HOME_BG
-		bFg = COL_BADGE_HOME_FG
-		bTxt = "HOME"
-	}
-	DrawRoundedCardClip(buf, WIN_W, BADGE_X, BTN_Y, BADGE_W, BTN_H, bBg, bFg, 0i32, TOOLBAR_H)
-	let bOff = if bTxt.Bytes().Len() == 3 { 13i32 } else { 9i32 }
-	DrawTextClip(var st.fr, buf, WIN_W, BADGE_X + bOff, BTN_Y + 7i32, bTxt, bFg, 1i32, true, false, false, BADGE_X + BADGE_W, 0i32, TOOLBAR_H)
-
-	let urlBorder = if st.urlFocused { COL_URL_FOCUS } else { COL_BTN_BORDER }
-	DrawRoundedCardClip(buf, WIN_W, URL_X, BTN_Y, URL_W, BTN_H, COL_URL_BG, urlBorder, 0i32, TOOLBAR_H)
-	let urlText = String.FromBytes(st.urlEdit.AsSlice())
-	let maxUrlChars: I64 = ((URL_W - 22i32) / 8i32) as I64
-	let ub = urlText.Bytes()
-	let showUrl = if ub.Len() > maxUrlChars {
-		String.FromBytes(ub[ub.Len() - maxUrlChars..ub.Len()])
-	} else {
-		urlText
-	}
-	DrawTextClip(var st.fr, buf, WIN_W, URL_X + 10i32, BTN_Y + 7i32, showUrl, COL_BTN_TEXT, 1i32, false, false, false, URL_X + URL_W - 8i32, 0i32, TOOLBAR_H)
-	if st.urlFocused {
-		let caretX = URL_X + 10i32 + (showUrl.Bytes().Len() as I32) * 8i32
-		if caretX < URL_X + URL_W - 6i32 {
-			FillRectClip(buf, WIN_W, caretX, BTN_Y + 6i32, 2i32, 18i32, COL_URL_FOCUS, 0i32, TOOLBAR_H)
-		}
-	}
-
-	DrawRoundedCardClip(buf, WIN_W, GO_X, BTN_Y, GO_W, BTN_H, COL_GO_BG, COL_GO_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(var st.fr, buf, WIN_W, GO_X + 15i32, BTN_Y + 7i32, "GO", 0x00FFFFFFu32, 1i32, true, false, false, GO_X + GO_W, 0i32, TOOLBAR_H)
-
-	let codeFg = if st.httpCode == "200" { 0x0034D399u32 } else if st.httpCode == "ERR" { 0x00F87171u32 } else { 0x00FBBF24u32 }
-	DrawTextClip(var st.fr, buf, WIN_W, CODE_X, BTN_Y + 7i32, st.httpCode, codeFg, 1i32, true, false, false, WIN_W - 6i32, 0i32, TOOLBAR_H)
-
-	// 8. Bottom 24px status bar
-	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, STATUS_H, COL_STATUS_BG, VIEW_Y1, WIN_H)
-	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, 1i32, COL_CHROME_BORDER, VIEW_Y1, WIN_H)
-	let leftStatus = if st.hoverHref.Len() > 0 { "-> " + st.hoverHref } else { st.statusMsg }
-	DrawTextClip(var st.fr, buf, WIN_W, 10i32, VIEW_Y1 + 4i32, leftStatus, COL_STATUS_FG, 1i32, false, false, false, WIN_W - 230i32, VIEW_Y1, WIN_H)
-	DrawTextClip(var st.fr, buf, WIN_W, WIN_W - 216i32, VIEW_Y1 + 4i32, "PgUp/PgDn Scroll  Ctrl+Q", COL_BTN_DIM, 1i32, false, false, false, WIN_W - 6i32, VIEW_Y1, WIN_H)
+	PaintChrome(var st)
 }
 
 fun PresentFrame(var st: BrowserState, fb: List[U32]) {
 	fixed (fb) {
+		ui.Surface(fb.AsPtr(), WIN_W, WIN_H, WIN_W, false)
 		RenderFrame(var st, fb.AsPtr())
-		_ = unsafe OsWinPresentXrgb(st.winId, fb.AsPtr(), WIN_W, WIN_H, WIN_W)
+		_ = unsafe ui.Present(st.winId, fb.AsPtr(), WIN_W, WIN_H, WIN_W)
 	}
 	st.dirty = false
 }
@@ -629,24 +459,30 @@ fun JumpToFragment(var st: BrowserState, frag: String) -> Bool {
 }
 
 fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHistory: Bool) {
-	let raw = StrTrim(targetUrl)
-	if raw.Len() == 0 {
-		return
-	}
-
+	let value = StrTrim(targetUrl)
+	if value.Len() == 0 { return }
+	let raw = if value.StartsWith("#") { ResolveUrl(st.currentUrl, value) } else if value.StartsWith("/") { "file://" + value } else { value }
 	let frag = ExtractUrlFragment(raw)
 	let baseTarget = StripUrlFragment(raw)
-	if StrStartsWith(raw, "#") || (frag.Len() > 0 && baseTarget == StripUrlFragment(st.currentUrl) && st.currentUrl.Len() > 0) {
-		if JumpToFragment(var st, frag) {
-			st.statusMsg = "Anchor #" + frag
-			PresentFrame(var st, fb)
-		}
+	st.urlFocused = false
+	st.thumbOffset = -1
+	st.hoverHref = ""
+	if pushHistory && st.currentUrl.Len() > 0 && st.currentUrl != raw {
+		PushLocation(st.history, st.currentUrl, st.scrollY)
+		st.future.Clear()
+	}
+	if pushHistory && baseTarget == StripUrlFragment(st.currentUrl) && raw.Contains("#") {
+		if frag.Len() == 0 { st.scrollY = 0 }
+		let found = frag.Len() == 0 || JumpToFragment(var st, frag)
+		st.statusMsg = if found { "Anchor #" + frag } else { "Missing anchor #" + frag }
+		st.currentUrl = raw
+		SetUrlEdit(var st, raw)
+		PresentFrame(var st, fb)
+		if found { Println("BROWSER_ANCHOR " + raw) }
 		return
 	}
-
-	if pushHistory && st.currentUrl.Len() > 0 && st.currentUrl != raw {
-		st.history.Push(st.currentUrl)
-	}
+	st.body = []
+	st.canSave = false
 
 	st.statusMsg = "Loading " + raw + " ..."
 	st.httpCode = "..."
@@ -659,7 +495,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 		st.scheme = "about"
 		st.isTls = false
 		st.httpCode = "200"
-		st.statusMsg = "Ready | Built-in Home Page"
+		st.statusMsg = "LinOS Browser"
 		st.hoverHref = ""
 		st.layout = BuildHtmlLayout(html.Bytes(), "about:home", st.fr, false)
 		st.scrollY = 0i32
@@ -682,7 +518,11 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			let tlsTag = if resp.isTls { " | " + CipherSuiteName(resp.tlsCipher) } else { "" }
 			st.statusMsg = resp.status.ToString() + " " + resp.statusText + " | " + resp.body.Len().ToString() + " B" + tlsTag
 
-			if LooksLikeHtml(resp.contentType, resp.body.AsSlice()) {
+			st.body = resp.body
+			st.canSave = resp.status >= 200 && resp.status < 300
+			if StrStartsWithCI(resp.contentType, "image/") {
+				st.layout = ImagePage(resp.body, resp.finalUrl, st.fr)
+			} else if LooksLikeHtml(resp.contentType, resp.body.AsSlice()) {
 				st.layout = BuildHtmlLayout(resp.body.AsSlice(), resp.finalUrl, st.fr, true)
 			} else {
 				st.layout = LayoutPlainText(resp.body.AsSlice(), resp.finalUrl, st.fr, PAGE_VIEW_W)
@@ -699,6 +539,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			SetWindowTitle(st.winId, winTitle)
 			PresentFrame(var st, fb)
 			Println("BROWSER_PAGE_RENDERED " + st.currentUrl)
+			Println("BROWSER_LAYOUT " + st.httpCode + " " + st.layout.images.Len().ToString() + " images " + st.layout.anchors.Len().ToString() + " anchors")
 		}
 		.Err(e) => {
 			st.currentUrl = raw
@@ -718,7 +559,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			SetUrlEdit(var st, st.currentUrl)
 			SetWindowTitle(st.winId, "Error - LinOS Browser")
 			PresentFrame(var st, fb)
-			Println("BROWSER_PAGE_RENDERED " + st.currentUrl)
+			Println("BROWSER_ERROR " + st.currentUrl + " " + e)
 		}
 	}
 }
@@ -739,8 +580,8 @@ fun HitTestLink(st: BrowserState, mx: I32, my: I32) -> String {
 	""
 }
 
-fun LoadCjkFont() -> ?Font {
-	let fontPath = "/fonts/cjk.ttf"
+fun LoadPageFont() -> ?Font {
+	let fontPath = if fs.Exists("/fonts/cjk.ttf") { "/fonts/cjk.ttf" } else { "/fonts/latin.ttf" }
 	match fs.ReadBytes(fontPath) {
 		.Err(_) => {
 			Println("BROWSER_FONT_FALLBACK")
@@ -763,39 +604,37 @@ fun LoadCjkFont() -> ?Font {
 	}
 }
 
+fun ImagePage(data: List[U8], url: String, fr: FontRenderer) -> PageLayout {
+	let img = match DecodeImageBytes(data.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => return LayoutPlainText(e.Bytes(), url, fr, PAGE_VIEW_W)
+	}
+	let w = if img.width < PAGE_VIEW_W { img.width } else { PAGE_VIEW_W }
+	let h = (img.height as I64 * w as I64 / img.width as I64) as I32
+	let image = DrawImage{ x: (PAGE_VIEW_W - w) / 2; y: 0; w: w; h: h; imgIdx: 0; radius: 0 }
+	PageLayout{ title: DownloadName(url); pageBg: ui.Canvas(); boxes: []; images: [image]; pageImages: [img]; svgs: []; spans: []; links: []; anchors: []; contentHeight: h }
+}
+
 pub fun Main() {
 	let args = os.Args()
-	let initialUrl = if args.Len() > 1 && StrTrim(args[1]).Len() > 0 {
-		StrTrim(args[1])
-	} else {
-		"about:home"
-	}
-
-	let ttfOpt = LoadCjkFont()
+	let ttfOpt = LoadPageFont()
 	let fr = NewFontRenderer(ttfOpt)
 
 	let title = "LinOS Browser"
 	var winId: I64 = -1
 	fixed (title) {
-		winId = unsafe OsWinCreate(title.AsPtr(), title.Len() as USize, WIN_W, WIN_H)
+		winId = unsafe ui.Create(title.AsPtr(), title.Len() as USize, WIN_W, WIN_H)
 	}
 	if winId < 1 {
 		Println("BROWSER_ERR: os_win_create failed")
 		os.Exit(1)
-		return
 	}
 	defer {
-		_ = unsafe OsWinDestroy(winId)
+		_ = unsafe ui.Destroy(winId)
 	}
 
-	let totalPx = (WIN_W * WIN_H) as I64
-	var fb = List[U32].WithCapacity(totalPx)
-	var p: I64 = 0
-	for p < totalPx {
-		fb.Push(0x000B1120u32)
-		p += 1
-	}
-
+	let fb = ui.Pixels(WIN_W, WIN_H)
+	let atlas = ui.LoadAtlas()
 	let emptyLayout = PageLayout{
 		title: "LinOS Browser"
 		pageBg: 0x000B1120u32
@@ -813,7 +652,7 @@ pub fun Main() {
 		winId: winId
 		fr: fr
 		currentUrl: ""
-		urlEdit: []
+		urlEdit: ""
 		urlFocused: false
 		scheme: "about"
 		isTls: false
@@ -827,141 +666,53 @@ pub fun Main() {
 		dirty: true
 	}
 
-	NavigateTo(var st, fb, initialUrl, false)
-
-	var evt = WinEvent{
-		kind: 0u32
-		code: 0u32
-		ch: 0u32
-		mods: 0u32
-		x: 0i32
-		y: 0i32
-		reserved0: 0u32
-		reserved1: 0u32
+	fixed (atlas) {
+		if !ui.UseAtlas(atlas.AsPtr(), atlas.Len()) { Println("BROWSER_ERROR Missing UI atlas"); return }
+		// The window server queues the current preferences at creation time.
+		var event = unsafe mem.Uninit[ui.Event]()
+		if unsafe ui.Poll(winId, &event) > 0 && event.kind == ui.APPEARANCE { ui.Appearance(event.code) }
+		let initialUrl = if args.Len() > 1 && StrTrim(args[1]).Len() > 0 { StrTrim(args[1]) } else { HomeUrl() }
+		NavigateTo(var st, fb, initialUrl, false)
+		BrowserLoop(var st, fb)
 	}
+}
 
-	var running = true
-	for running {
-		var drained: I32 = 0i32
-		for drained < 32i32 {
-			let got = unsafe OsWinPollEvent(winId, &evt)
-			if got <= 0i32 {
-				break
-			}
-			drained += 1i32
-
-			if evt.kind == WIN_EVT_CLOSE {
-				running = false
-				break
-			}
-
-			if evt.kind == WIN_EVT_KEY_DOWN {
-				let ctrl = (evt.mods & WIN_MOD_CTRL) != 0u32
-				if ctrl && (evt.ch == 113u32 || evt.ch == 81u32 || evt.code == 0x10u32) {
-					running = false
-					break
-				}
-				if st.urlFocused {
-					if evt.ch == 27u32 {
-						st.urlFocused = false
-						SetUrlEdit(var st, st.currentUrl)
-						st.dirty = true
-					} else if evt.ch == 10u32 || evt.ch == 13u32 {
-						st.urlFocused = false
-						let target = String.FromBytes(st.urlEdit.AsSlice())
-						NavigateTo(var st, fb, target, true)
-					} else if evt.ch == 8u32 {
-						if st.urlEdit.Len() > 0 {
-							_ = st.urlEdit.Pop()
-							st.dirty = true
-						}
-					} else if evt.ch >= 32u32 && evt.ch <= 126u32 {
-						st.urlEdit.Push(evt.ch as U8)
-						st.dirty = true
-					}
-				} else {
-					if evt.code == KEY_UP || evt.code == 0x48u32 {
-						st.scrollY -= 40i32
-						if st.scrollY < 0i32 { st.scrollY = 0i32 }
-						st.dirty = true
-					} else if evt.code == KEY_DOWN || evt.code == 0x50u32 {
-						st.scrollY += 40i32
-						if st.scrollY > st.maxScroll { st.scrollY = st.maxScroll }
-						st.dirty = true
-					} else if evt.code == KEY_PGUP || evt.code == 0x49u32 {
-						st.scrollY -= 480i32
-						if st.scrollY < 0i32 { st.scrollY = 0i32 }
-						st.dirty = true
-					} else if evt.code == KEY_PGDN || evt.code == 0x51u32 || evt.ch == 32u32 {
-						st.scrollY += 480i32
-						if st.scrollY > st.maxScroll { st.scrollY = st.maxScroll }
-						st.dirty = true
-					} else if evt.code == KEY_HOME || evt.code == 0x47u32 {
-						st.scrollY = 0i32
-						st.dirty = true
-					} else if evt.code == KEY_END || evt.code == 0x4Fu32 {
-						st.scrollY = st.maxScroll
-						st.dirty = true
-					} else if evt.ch == 114u32 || evt.ch == 82u32 {
-						NavigateTo(var st, fb, st.currentUrl, false)
-					} else if evt.ch == 108u32 || evt.ch == 76u32 {
-						st.urlFocused = true
-						st.dirty = true
-					} else if evt.ch == 8u32 {
-						if st.history.Len() > 0 {
-							match st.history.Pop() {
-								.Some(prev) => NavigateTo(var st, fb, prev, false)
-								.None => {}
-							}
-						}
-					}
-				}
-			} else if evt.kind == WIN_EVT_MOUSE_MOVE {
-				let h = HitTestLink(st, evt.x, evt.y)
-				if h != st.hoverHref {
-					st.hoverHref = h
+fun BrowserLoop(var st: BrowserState, fb: List[U32]) {
+	var e = unsafe mem.Uninit[ui.Event]()
+	for true {
+		var n = 0
+		for n < 32 {
+			if unsafe ui.Poll(st.winId, &e) <= 0 { break }
+			n += 1
+			if e.kind == ui.QUIT { return }
+			if e.kind == ui.APPEARANCE {
+				ui.Appearance(e.code)
+				st.dirty = true
+			} else if e.kind == ui.KEY {
+				if e.code == 0x10u32 && (e.mods & ui.CTRL) != 0u32 { return }
+				BrowserKey(var st, fb, e)
+			} else if e.kind == ui.WHEEL {
+				st.scrollY += (e.code as I32) * 100
+				UpdateMaxScroll(var st)
+				st.hoverHref = HitTestLink(st, e.x, e.y)
+				st.dirty = true
+			} else if e.kind == ui.RELEASE && st.thumbOffset >= 0 {
+				st.thumbOffset = -1
+				st.dirty = true
+			} else if e.kind == ui.MOVE {
+				if st.thumbOffset >= 0 { DragScroll(var st, e.y); continue }
+				let href = HitTestLink(st, e.x, e.y)
+				let over = ToolHover(e.x, e.y)
+				if href != st.hoverHref || over != st.hover {
+					st.hoverHref = href
+					st.hover = over
 					st.dirty = true
 				}
-			} else if evt.kind == WIN_EVT_MOUSE_DOWN && evt.code == 1u32 {
-				if evt.y < TOOLBAR_H {
-					if evt.x >= BACK_X && evt.x < BACK_X + BACK_W && evt.y >= BTN_Y && evt.y < BTN_Y + BTN_H {
-						st.urlFocused = false
-						if st.history.Len() > 0 {
-							match st.history.Pop() {
-								.Some(prev) => NavigateTo(var st, fb, prev, false)
-								.None => {}
-							}
-						}
-					} else if evt.x >= RELOAD_X && evt.x < RELOAD_X + RELOAD_W && evt.y >= BTN_Y && evt.y < BTN_Y + BTN_H {
-						st.urlFocused = false
-						NavigateTo(var st, fb, st.currentUrl, false)
-					} else if evt.x >= URL_X && evt.x < URL_X + URL_W && evt.y >= BTN_Y && evt.y < BTN_Y + BTN_H {
-						st.urlFocused = true
-						st.dirty = true
-					} else if evt.x >= GO_X && evt.x < GO_X + GO_W && evt.y >= BTN_Y && evt.y < BTN_Y + BTN_H {
-						st.urlFocused = false
-						let target = String.FromBytes(st.urlEdit.AsSlice())
-						NavigateTo(var st, fb, target, true)
-					} else {
-						st.urlFocused = false
-						st.dirty = true
-					}
-				} else {
-					if st.urlFocused {
-						st.urlFocused = false
-						st.dirty = true
-					}
-					let href = HitTestLink(st, evt.x, evt.y)
-					if href.Len() > 0 {
-						NavigateTo(var st, fb, href, true)
-					}
-				}
+			} else if e.kind == ui.PRESS && e.code == 1u32 {
+				BrowserClick(var st, fb, e.x, e.y)
 			}
 		}
-
-		if st.dirty && running {
-			PresentFrame(var st, fb)
-		}
-		unsafe LinPalSleepNs(16000000)
+		if st.dirty { PresentFrame(var st, fb) }
+		if n == 0 { unsafe ui.Sleep(16000000) }
 	}
 }

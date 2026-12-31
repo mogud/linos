@@ -64,6 +64,8 @@ pub struct ProcContext {
 	pub initRip: U64        // +112
 	pub entryRip: U64       // +120
 	pub shutdownRip: U64    // +128
+	pub savedRsi: U64       // +136
+	pub savedRdi: U64       // +144
 }
 
 @ReprC
@@ -123,6 +125,8 @@ struct PipeSlot {
 	pub readOpen: Bool
 	pub writeOpen: Bool
 	pub pad: U8
+	pub parentRead: U64
+	pub parentWrite: U64
 	pub bufPhys: U64
 	pub head: U64
 	pub tail: U64
@@ -131,6 +135,7 @@ struct PipeSlot {
 
 @ReprC
 struct ChildRecord {
+	pub owner: U64
 	pub active: Bool
 	pub pad0: U8
 	pub pad1: U8
@@ -148,7 +153,7 @@ unsafe var gCurrentThreadIdx: I64 = -1
 unsafe var gProcInitialized: Bool = false
 unsafe var gSharedPalPhys: U64 = 0u64
 unsafe var gSharedPalSize: U64 = 0u64
-unsafe var gNextPid: U64 = 2u64
+unsafe var gNextPid: U64 = 1u64
 unsafe var gNextTid: U64 = 1u64
 
 fun AlignUpPage(val: U64) -> U64 {
@@ -325,6 +330,8 @@ fun PipeAlloc(outRead: *I64, outWrite: *I64) -> Bool {
 					readOpen: true
 					writeOpen: true
 					pad: 0u8
+					parentRead: 0u64
+					parentWrite: 0u64
 					bufPhys: buf
 					head: 0u64
 					tail: 0u64
@@ -463,6 +470,8 @@ fun EnterUserTrampoline(ctx: *ProcContext) {
 			mov [rcx + 32], r13
 			mov [rcx + 40], r14
 			mov [rcx + 48], r15
+			mov [rcx + 136], rsi
+			mov [rcx + 144], rdi
 			mov rax, [rcx + 88]
 			mov rdx, [rcx + 96]
 			mov r8, [rcx + 104]
@@ -542,6 +551,8 @@ fun ReturnToKernelTrampoline(ctx: *ProcContext) {
 			mov r13, [rcx + 32]
 			mov r14, [rcx + 40]
 			mov r15, [rcx + 48]
+			mov rsi, [rcx + 136]
+			mov rdi, [rcx + 144]
 			ret
 		}
 	}
@@ -558,8 +569,12 @@ fun SwitchKernelContext(oldRspPtr: *U64, newRsp: U64) {
 			push r13
 			push r14
 			push r15
+			push rsi
+			push rdi
 			mov [rcx], rsp
 			mov rsp, rdx
+			pop rdi
+			pop rsi
 			pop r15
 			pop r14
 			pop r13
@@ -723,6 +738,10 @@ fun ScheduleNext() {
 
 			// Otherwise wait briefly for PIT IRQ0 to advance timer deadlines
 			if hasTimedWaiter {
+				if gRunJob >= 0 {
+					SuspendJob(NowNs() + 500000)
+					continue
+				}
 				arch.ArchNetTick()
 				let hooks = arch.ArchGetHooks()
 				match (*hooks).pumpUi {
@@ -767,7 +786,8 @@ fun FinishCurrentProcess(status: I32, exitCode: I32, vec: U64, err: U64, rip: U6
 		if (proc as U64) == 0u64 {
 			return
 		}
-		ReapProcessWorkers(proc)
+		// The trap can be executing on a worker's own kernel stack. ProcRun
+		// reaps workers after returning to its caller's stack.
 		(*proc).result = abi.ProcRunResult{
 			status: status
 			exitCode: exitCode
@@ -940,6 +960,7 @@ fun HasOtherProcessThreads(proc: *Process) -> Bool {
 
 fun YieldForCurrent() {
 	arch.ArchNetTick()
+	SuspendJob(0)
 	unsafe {
 		let proc = gCurrentProc
 		if (proc as U64) != 0u64 && HasOtherProcessThreads(proc) {
@@ -968,6 +989,10 @@ fun SleepNsForCurrent(ns: I64) {
 			(*t).state = THREAD_BLOCKED_SLEEP
 			ScheduleNext()
 			(*t).sleepDeadlineNs = 0
+			return
+		}
+		if gRunJob >= 0 {
+			SuspendJob(NowNs() + ns)
 			return
 		}
 		let hooks = arch.ArchGetHooks()
@@ -1058,17 +1083,7 @@ fun ThreadSpawnForCurrent(entry: U64, arg: U64, stackBytes: U64) -> I64 {
 		(*t).entryArg = arg
 		InitDefaultFxState(t)
 
-		// Prepare fake SwitchKernelContext frame so first ret lands in WorkerKernelStart
-		// with RSP = kTop - 8 (16-byte aligned before call per Win64 ABI).
-		*((kTop - 8u64) as *U64) = 0u64
-		*((kTop - 16u64) as *U64) = CFunc.Of(WorkerKernelStart) as U64
-		*((kTop - 24u64) as *U64) = 0u64 // rbx
-		*((kTop - 32u64) as *U64) = 0u64 // rbp
-		*((kTop - 40u64) as *U64) = 0u64 // r12
-		*((kTop - 48u64) as *U64) = 0u64 // r13
-		*((kTop - 56u64) as *U64) = 0u64 // r14
-		*((kTop - 64u64) as *U64) = 0u64 // r15
-		(*t).savedKernelRsp = kTop - 64u64
+		(*t).savedKernelRsp = InitialStack(kTop, CFunc.Of(WorkerKernelStart) as U64)
 
 		tid as I64
 	}
@@ -1236,7 +1251,7 @@ fun FsOpenForCurrent(pathPtr: U64, pathLen: U64, flags: U32) -> I64 {
 	unsafe {
 		let hooks = arch.ArchGetHooks()
 		match (*hooks).fsOpen {
-			.Some(cb) => cb(&norm[0] as *U8, normLen as U64, flags)
+			.Some(cb) => TrackFile(cb(&norm[0] as *U8, normLen as U64, flags))
 			.None => abi.LIN_PAL_ERR_UNSUPPORTED
 		}
 	}
@@ -1246,7 +1261,7 @@ fun FsReadForCurrent(handle: I64, dstPtr: U64, cap: U64) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeRead(handle, dstPtr as *U8, cap)
 	}
-	if handle < 0 {
+	if !OwnsFile(handle) {
 		return abi.LIN_PAL_ERR_INVALID
 	}
 	unsafe {
@@ -1262,7 +1277,7 @@ fun FsWriteForCurrent(handle: I64, srcPtr: U64, len: U64) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeWrite(handle, srcPtr as *U8, len)
 	}
-	if handle < 0 {
+	if !OwnsFile(handle) {
 		return abi.LIN_PAL_ERR_INVALID
 	}
 	unsafe {
@@ -1278,13 +1293,16 @@ fun FsCloseForCurrent(handle: I64) -> I32 {
 	if handle >= PIPE_HANDLE_BASE {
 		return PipeClose(handle)
 	}
-	if handle < 0 {
+	if !OwnsFile(handle) {
 		return abi.LIN_PAL_ERR_INVALID as I32
 	}
 	unsafe {
 		let hooks = arch.ArchGetHooks()
 		match (*hooks).fsClose {
-			.Some(cb) => cb(handle)
+			.Some(cb) => {
+				gFileOwners[handle - 1] = 0u64
+				cb(handle)
+			}
 			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
 		}
 	}
@@ -1374,7 +1392,7 @@ fun FsSeekForCurrent(handle: I64, offset: I64, whence: I32) -> I64 {
 	if handle >= PIPE_HANDLE_BASE {
 		return abi.LIN_PAL_ERR_PIPE
 	}
-	if handle < 0 {
+	if !OwnsFile(handle) {
 		return abi.LIN_PAL_ERR_INVALID
 	}
 	unsafe {
@@ -1393,7 +1411,7 @@ fun FsSyncForCurrent(handle: I64) -> I32 {
 		}
 		return abi.LIN_PAL_ERR_INVALID as I32
 	}
-	if handle < 0 {
+	if !OwnsFile(handle) {
 		return abi.LIN_PAL_ERR_INVALID as I32
 	}
 	unsafe {
@@ -1688,12 +1706,13 @@ fun ResolveAndLoadApp(
 	abi.LIN_PAL_ERR_NOT_FOUND as I32
 }
 
-fun AllocChildRecord() -> I64 {
+fun AllocChildRecord(owner: U64) -> I64 {
 	unsafe {
 		var i = 0
 		for i < MAX_CHILDREN {
 			if !gChildren[i].active {
 				gChildren[i] = ChildRecord{
+					owner: owner
 					active: true
 					pad0: 0u8
 					pad1: 0u8
@@ -1808,14 +1827,13 @@ fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
 			return loadRc as I64
 		}
 
-		let childHandle = AllocChildRecord()
+		let childHandle = AllocChildRecord((*parent).pid)
 		if childHandle < 0 {
 			mm.PmmFreePages(appPhys, appPages)
 			return abi.LIN_PAL_ERR_OTHER
 		}
 
-		let pid = gNextPid
-		gNextPid = gNextPid + 1u64
+		let pid = ProcNextPid()
 		let child = ProcCreate(pid)
 		if (child as U64) == 0u64 {
 			gChildren[childHandle].active = false
@@ -1908,6 +1926,9 @@ fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
 			(*child).stderrPipeId = (*parent).stderrPipeId
 		}
 
+		if parentStdinWr >= PIPE_HANDLE_BASE { gPipes[(parentStdinWr - PIPE_HANDLE_BASE) >> 1].parentWrite = (*parent).pid }
+		if parentStdoutRd >= PIPE_HANDLE_BASE { gPipes[(parentStdoutRd - PIPE_HANDLE_BASE) >> 1].parentRead = (*parent).pid }
+		if parentStderrRd >= PIPE_HANDLE_BASE { gPipes[(parentStderrRd - PIPE_HANDLE_BASE) >> 1].parentRead = (*parent).pid }
 		if (args.outPipes3 as U64) != 0u64 {
 			let outArr = args.outPipes3
 			*outArr = parentStdinWr
@@ -1926,7 +1947,7 @@ fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
 
 		ProcDestroy(child)
 		mm.PmmFreePages(appPhys, appPages)
-
+		HonorChildStop()
 		childHandle
 	}
 }
@@ -1937,7 +1958,7 @@ fun ProcWaitForCurrent(handle: I64, nonblock: I32, outExitCodePtr: U64) -> I32 {
 		return abi.LIN_PAL_ERR_INVALID as I32
 	}
 	unsafe {
-		if !gChildren[handle].active {
+		if !gChildren[handle].active || gChildren[handle].owner != arch.ArchCurrentPid() {
 			return abi.LIN_PAL_ERR_INVALID as I32
 		}
 		if outExitCodePtr != 0u64 {
@@ -1953,7 +1974,7 @@ fun ProcKillForCurrent(handle: I64) -> I32 {
 		return abi.LIN_PAL_ERR_INVALID as I32
 	}
 	unsafe {
-		if !gChildren[handle].active {
+		if !gChildren[handle].active || gChildren[handle].owner != arch.ArchCurrentPid() {
 			return abi.LIN_PAL_ERR_INVALID as I32
 		}
 		gChildren[handle].active = false
@@ -2083,6 +2104,7 @@ pub fun ProcInit() {
 		gProcInitialized = true
 	}
 	arch.ArchSetUserFaultHandler(.Some(CFunc.Of(OnUserFault)))
+	arch.ArchSetUserSlice(.Some(CFunc.Of(CheckTimeSlice)))
 
 	var cbs: arch.ProcSyscallCallbacks = arch.ProcSyscallCallbacks{
 		allocPages: .Some(CFunc.Of(AllocUserPagesForCurrent))
@@ -2395,6 +2417,11 @@ pub fun ProcDestroy(proc: *Process) {
 			return
 		}
 		ReapProcessWorkers(proc)
+		ReleaseOwnedHandles((*proc).pid)
+		match gCleanup {
+			.Some(cb) => cb((*proc).pid)
+			.None => {}
+		}
 		if gCurrentProc == proc {
 			gCurrentProc = 0 as I64 as *Process
 		}

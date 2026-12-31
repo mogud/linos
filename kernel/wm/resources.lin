@@ -1,0 +1,205 @@
+import kernel.abi
+import kernel.boot
+import kernel.fs
+import kernel.gfx
+import kernel.mm
+import ui
+
+const LANDSCAPE_BYTES: I64 = 1280 * 800 * 4
+const PREFS: String = "/linos.cfg"
+unsafe var gNight: U64 = 0u64
+unsafe var gDay: U64 = 0u64
+unsafe var gHasStudio: Bool = false
+unsafe var gHasBrowser: Bool = false
+unsafe var gHasScope: Bool = false
+unsafe var gHasCompiler: Bool = false
+unsafe var gHasNet: Bool = false
+unsafe var gHasDisk: Bool = false
+unsafe var gLight: Bool = false
+unsafe var gEnglish: Bool = false
+unsafe var gPlain: Bool = false
+unsafe var gBootEditor: Bool = true
+unsafe var gPrefsFailed: Bool = false
+
+fun FileSize(path: String) -> I64 {
+	let p = path.Bytes()
+	var n = 0
+	var kind = 0
+	fixed (p) {
+		unsafe {
+			if fs.FsStat(p.AsPtr(), p.Len() as U64, 1, &n, &kind) != 0 {
+				return 0
+			}
+		}
+	}
+	if kind == abi.LIN_PAL_FS_KIND_FILE {
+		n
+	} else {
+		0
+	}
+}
+
+fun OpenResource(path: String, flags: U32) -> I64 {
+	let p = path.Bytes()
+	fixed (p) {
+		unsafe {
+			return fs.FsOpen(p.AsPtr(), p.Len() as U64, flags)
+		}
+	}
+}
+
+fun Resource(path: String, bytes: I64) -> U64 {
+	if bytes <= 0 || FileSize(path) != bytes {
+		return 0u64
+	}
+	let fd = OpenResource(path, abi.LIN_PAL_FS_READ)
+	if fd < 0 {
+		return 0u64
+	}
+	let pages = (bytes as U64 + 4095u64) / 4096u64
+	let phys = mm.PmmAllocPages(pages)
+	var pos = 0
+	if phys != 0u64 {
+		for pos < bytes {
+			let got = unsafe fs.FsRead(fd, (phys + pos as U64) as *U8, (bytes - pos) as U64)
+			if got <= 0 {
+				break
+			}
+			pos += got
+		}
+	}
+	_ = fs.FsClose(fd)
+	if pos != bytes {
+		if phys != 0u64 {
+			mm.PmmFreePages(phys, pages)
+		}
+		return 0u64
+	}
+	phys
+}
+
+fun PreferenceBits() -> U32 {
+	unsafe {
+		var flags = 0u32
+		if gLight {
+			flags |= 1u32
+		}
+		if gEnglish || !ui.HasCjk() {
+			flags |= 2u32
+		}
+		if gPlain {
+			flags |= 4u32
+		}
+		if !gBootEditor {
+			flags |= 8u32
+		}
+		flags
+	}
+}
+
+fun SendAppearance(slot: I64) {
+	let ev = abi.WinEvent{
+		kind: abi.WIN_EVT_APPEARANCE
+		code: PreferenceBits()
+		ch: 0u32
+		mods: 0u32
+		x: 0
+		y: 0
+		reserved0: 0u32
+		reserved1: 0u32
+	}
+	PushWinEvent(slot, ev)
+}
+
+fun ApplyPreferences() {
+	unsafe {
+		ui.SetLight(gLight)
+		ui.English(gEnglish)
+		gNeedRedraw = true
+		var i = 0
+		for i < MAX_WINDOWS {
+			if gWindows[i].active {
+				SendAppearance(i)
+			}
+			i += 1
+		}
+	}
+}
+
+fun SavePreferences() {
+	ApplyPreferences()
+	unsafe {
+		gPrefsFailed = true
+		if !gHasDisk {
+			return
+		}
+		let fd = OpenResource(PREFS, abi.LIN_PAL_FS_WRITE | abi.LIN_PAL_FS_CREATE | abi.LIN_PAL_FS_TRUNC)
+		if fd < 0 {
+			return
+		}
+		let data: Array[U8, 4] = [76u8, 79u8, 1u8, PreferenceBits() as U8]
+		let ok = fs.FsWrite(fd, &data[0], 4u64) == 4 && fs.FsSync(fd) == 0
+		gPrefsFailed = fs.FsClose(fd) != 0 || !ok
+	}
+}
+
+pub fun WmDesktopStart(disk: Bool, net: Bool) {
+	unsafe {
+		gHasNet = net
+		gHasDisk = disk
+		if !disk {
+			return
+		}
+		let size = FileSize("/fonts/ui.bin")
+		if size > 0 && size <= ui.MAX_ATLAS {
+			let p = Resource("/fonts/ui.bin", size)
+			if !ui.UseAtlas(p as *U8, size) && p != 0u64 {
+				mm.PmmFreePages(p, (size as U64 + 4095u64) / 4096u64)
+			}
+		}
+		if !ui.HasAtlas() {
+			WmConsoleWriteStr("Desktop font atlas unavailable. Run just build-all.\n")
+		}
+		gHasBrowser = FileSize("/apps/browser.a") > 0
+		gHasStudio = FileSize("/apps/studio.a") > 0 && ui.HasAtlas()
+		gHasScope = FileSize("/apps/scope.elf") > 0 && FileSize("/apps/rv32.a") > 0
+		gHasCompiler = FileSize("/apps/lin.a") > 0
+		gNight = Resource("/fonts/night.rgb", LANDSCAPE_BYTES)
+		gDay = Resource("/fonts/day.rgb", LANDSCAPE_BYTES)
+		let fd = OpenResource(PREFS, abi.LIN_PAL_FS_READ)
+		if fd >= 0 {
+			var b: Array[U8, 4] = Array.Zero()
+			if fs.FsRead(fd, &b[0], 4u64) == 4 && b[0] == 76u8 && b[1] == 79u8 && b[2] == 1u8 {
+				gLight = (b[3] & 1u8) != 0u8
+				gEnglish = (b[3] & 2u8) != 0u8
+				gPlain = (b[3] & 4u8) != 0u8
+				gBootEditor = (b[3] & 8u8) == 0u8
+			}
+			_ = fs.FsClose(fd)
+		}
+		ApplyPreferences()
+		boot.SerialWriteLine("LINOS_DESKTOP_ASSETS_READY")
+		if gHasStudio && gBootEditor {
+			RemoveZ(0)
+			QueueLaunch("edit")
+		}
+	}
+}
+
+fun DrawDesktopBackground() {
+	unsafe {
+		let image = if gLight { gDay } else { gNight }
+		if image != 0u64 && !gPlain {
+			gfx.GfxFitXrgb(0, 0, gScreenW, gScreenH, image as *U32, 1280, 800)
+		} else {
+			gfx.GfxFillGradV(
+				0,
+				0,
+				gScreenW,
+				gScreenH,
+				ui.Tint(0x112538u32, 0xC1DDEAu32),
+				ui.Tint(0x0B373Cu32, 0xD7EDE8u32),
+			)
+		}
+	}
+}

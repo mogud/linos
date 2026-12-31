@@ -1,0 +1,86 @@
+import kernel.abi
+
+// Keep the software surface free of the pointer. A pointer-only update copies
+// two small rectangles, even when the old and new positions are far apart.
+pub fun GfxBack() -> *U32 {
+	unsafe gBackBuf as *U32
+}
+
+pub fun GfxPitch() -> I32 {
+	unsafe gBackStride
+}
+
+pub fun GfxPresentCursor(x: I32, y: I32, oldX: I32, oldY: I32) {
+	unsafe {
+		if !gDoubleBuf {
+			GfxDrawCursor(x, y)
+			GfxPresent()
+			return
+		}
+		if oldX >= 0 && (oldX != x || oldY != y) {
+			GfxPresent()
+			GfxMarkDirty(oldX, oldY, CURSOR_W, CURSOR_H)
+			GfxPresent()
+		}
+		var saved: Array[U32, 228] = Array.Zero()
+		var i = 0i32
+		for i < CURSOR_W * CURSOR_H {
+			let px = x + i % CURSOR_W
+			let py = y + i / CURSOR_W
+			if px >= 0 && py >= 0 && px < gWidth && py < gHeight {
+				saved[i as I64] = *(gBackBuf as *U32 + (py * gBackStride + px) as I64)
+			}
+			i += 1
+		}
+		GfxDrawCursor(x, y)
+		GfxPresent()
+		i = 0
+		for i < CURSOR_W * CURSOR_H {
+			let px = x + i % CURSOR_W
+			let py = y + i / CURSOR_W
+			if px >= 0 && py >= 0 && px < gWidth && py < gHeight {
+				*(gBackBuf as *U32 + (py * gBackStride + px) as I64) = saved[i as I64]
+			}
+			i += 1
+		}
+	}
+}
+
+// Fixed-size app backing stores retain their original dimensions across zooms.
+// 2:1 downsampling averages a 2x2 area, preserving fine scope traces.
+pub fun GfxFitXrgb(x: I32, y: I32, w: I32, h: I32, src: *U32, sw: I32, sh: I32) {
+	if w <= 0 || h <= 0 || sw <= 0 || sh <= 0 {
+		return
+	}
+	if w == sw && h == sh {
+		GfxBlitXrgb(x, y, src, sw, sh, sw)
+		return
+	}
+	let half = w * 2 == sw && h * 2 == sh
+	unsafe {
+		let left = if x < 0 { -x } else { 0i32 }
+		let right = if gWidth - x < w { gWidth - x } else { w }
+		var iy = if y < 0 { -y } else { 0i32 }
+		for iy < h && y + iy < gHeight {
+			let s = src + (iy * sh / h * sw) as I64
+			let d = gBackBuf as *U32 + ((y + iy) * gBackStride + x) as I64
+			var ix = left
+			for ix < right {
+				let p = s + (ix * sw / w) as I64
+				var c = *p
+				if half {
+					let q = p + sw as I64
+					let cut = 0xFCFCFCu32
+					c = ((c & cut) + (*(p + 1) & cut) + (*q & cut) + (*(q + 1) & cut)) >> 2u32
+				}
+				if gFormat == abi.FB_FMT_RGBX8888 {
+					c = GfxPackColor(c)
+				}
+				*(d + ix as I64) = c
+				ix += 1
+			}
+			iy += 1
+		}
+		GfxMarkDirty(x, y, w, h)
+	}
+}

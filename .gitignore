@@ -7,4 +7,5 @@ build/
 *.ppm
 *.png
 !docs/assets/*.png
+!site/assets/*.png
 serial.log

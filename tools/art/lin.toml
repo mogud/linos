@@ -1,0 +1,9 @@
+[package]
+name = "art"
+version = "0.1.0"
+entry = "src"
+unsafe = true
+
+[dependencies]
+ui = { path = "../../user/ui" }
+draw = { path = "../../user/draw" }

@@ -1,0 +1,255 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import ui
+
+fun LoadFolder(a: ^App, path: String, selected: String) {
+	let err = ReadDirectory(a.dir, path, selected)
+	if err == "" {
+		a.path = path
+		Message(a, "", false)
+		Println("STUDIO_FILES " + path)
+	} else {
+		Message(a, err, true)
+	}
+}
+
+fun UpFolder(a: ^App) {
+	if a.path != "/" {
+		LoadFolder(a, Parent(a.path), Base(a.path))
+	}
+}
+
+fun OpenFolder(a: ^App) {
+	if !ui.OpenPath(a.id, ui.FILES, Parent(a.path)) {
+		Message(a, ui.Label("无法打开目录", "Cannot open folder"), true)
+	}
+}
+
+fun Selected(a: ^App) -> String {
+	if a.dir.entries.Len() == 0 {
+		return ""
+	}
+	a.dir.entries[a.dir.selected].name
+}
+
+fun OpenEntry(a: ^App) {
+	let name = Selected(a)
+	if name == "" {
+		return
+	}
+	let path = Join(a.path, name)
+	if a.dir.entries[a.dir.selected].dir {
+		LoadFolder(a, path, "")
+		return
+	}
+	let role = FileRole(path)
+	if role == ui.DOC {
+		Message(
+			a,
+			ui.Label(
+				"二进制文件，请在终端使用 run 命令运行程序",
+				"Binary file. Use run in Terminal for programs.",
+			),
+			true,
+		)
+		return
+	}
+	if !ui.OpenPath(a.id, role, path) {
+		Message(a, ui.Label("无法打开文件", "Cannot open file"), true)
+	} else {
+		Message(a, "", false)
+	}
+}
+
+fun FileKey(a: ^App, e: ui.Event) {
+	let c = e.code
+	let ctrl = (e.mods & ui.CTRL) != 0u32
+	let shift = (e.mods & ui.SHIFT) != 0u32
+	let d = a.dir
+	if c == ui.ARROW_DOWN {
+		Select(d, d.selected + 1)
+	}
+	if c == ui.ARROW_UP {
+		Select(d, d.selected - 1)
+	}
+	if c == ui.PAGE_DOWN {
+		Select(d, d.selected + FILE_ROWS)
+	}
+	if c == ui.PAGE_UP {
+		Select(d, d.selected - FILE_ROWS)
+	}
+	if c == ui.END {
+		Select(d, d.entries.Len() - 1)
+	}
+	if c == ui.START {
+		Select(d, 0)
+	}
+	if c == ui.LEFT || e.ch == 8u32 {
+		UpFolder(a)
+	}
+	if c == ui.RIGHT || e.ch == 10u32 {
+		OpenEntry(a)
+	}
+	if ctrl && c == 0x31u32 {
+		OpenDialog(a, if shift { NEW_DIR } else { NEW_FILE })
+	}
+	if ctrl && c == 0x13u32 {
+		OpenDialog(a, RENAME)
+	}
+	if ctrl && c == 0x20u32 {
+		OpenDialog(a, COPY)
+	}
+	if c == ui.DELETE {
+		OpenDialog(a, REMOVE)
+	}
+	if c == 0x3Fu32 {
+		LoadFolder(a, a.path, Selected(a))
+	}
+}
+
+fun Side(a: ^App, y: I32, path: String, icon: I32, text: String) {
+	let on = a.path == path
+	if on {
+		ui.Box(12, y - 6, 150, 36, 7, ui.Hover())
+	}
+	ui.Icon(22, y, icon, ui.IconColor(icon))
+	ui.Text(56, y, text, ui.NORMAL, if on { ui.Mint() } else { ui.Ink() })
+}
+
+fun DrawFiles(a: ^App) {
+	ui.Fill(0, 0, a.w, TOOLBAR, ui.Pane())
+	ui.Fill(0, TOOLBAR, a.w, 1, ui.Line())
+	Tool(a, 12, ui.UP, ui.Dim())
+	Tool(a, 54, ui.RELOAD, ui.Dim())
+	ui.TextFit(108, 14, a.path, ui.MONO, ui.Ink(), 365)
+	Tool(a, 491, ui.PLUS, ui.Mint())
+	Tool(a, 533, ui.FILES, ui.Gold())
+	Tool(a, 575, ui.RENAME, ui.Blue())
+	Tool(a, 617, ui.COPY, ui.Dim())
+	ui.Button(671, 10, 110, ui.NEXT, ui.Label("打开", "Open"), true, a.hover == 671)
+	ui.Fill(0, TOOLBAR + 1, 174, a.h - 95, ui.Bar())
+	ui.Fill(174, TOOLBAR + 1, 1, a.h - 95, ui.Line())
+	Side(a, 81, "/work", ui.HOME, ui.Label("工作区", "Workspace"))
+	Side(a, 125, "/examples", ui.EDIT, ui.Label("示例", "Examples"))
+	if a.dir.hasSite {
+		Side(a, 169, "/site", ui.WEB, ui.Label("项目主页", "Website"))
+	}
+	Side(a, 213, "/", ui.FILES, ui.Label("系统盘", "Disk"))
+	ui.Text(198, 66, ui.Label("名称", "Name"), ui.BOLD, ui.Dim())
+	ui.Text(640, 66, ui.Label("大小", "Size"), ui.BOLD, ui.Dim())
+	ui.Fill(193, 97, a.w - 213, 1, ui.Line())
+	let d = a.dir
+	if d.entries.Len() == 0 {
+		ui.Text(198, 113, ui.Label("空目录", "Empty folder"), ui.NORMAL, ui.Dim())
+	}
+	var i = 0
+	for i < FILE_ROWS && i + d.first < d.entries.Len() {
+		let entry = d.entries[i + d.first]
+		let y = 111 + i as I32 * 36
+		let selected = i + d.first == d.selected
+		if selected {
+			ui.Box(186, y - 5, a.w - 201, 34, 7, ui.Hover())
+		}
+		let id = if entry.dir {
+			ui.FILES
+		} else {
+			FileRole(entry.name)
+		}
+		ui.Icon(198, y, id, ui.IconColor(id))
+		ui.TextFit(236, y, entry.name, ui.NORMAL, ui.Ink(), 390)
+		if entry.dir {
+			ui.Icon(747, y, ui.NEXT, ui.Dim())
+		} else {
+			let size = if entry.size < 1024 {
+				entry.size.ToString() + " B"
+			} else {
+				((entry.size + 1023) / 1024).ToString() + " KiB"
+			}
+			ui.Text(640, y, size, ui.MONO, ui.Dim())
+		}
+		i += 1
+	}
+	if d.entries.Len() > FILE_ROWS {
+		let h = (350 * FILE_ROWS / d.entries.Len()) as I32 + 3
+		let pos = (d.first * 346 / d.entries.Len()) as I32
+		ui.Box(a.w - 10, 104 + pos, 4, h, 2, ui.Line())
+	}
+	ui.Fill(0, a.h - 40, a.w, 40, ui.Pane())
+	ui.Fill(0, a.h - 40, a.w, 1, ui.Line())
+	let hint = if a.hover == 491 {
+		ui.Label("新建文件    Ctrl+N", "New file    Ctrl+N")
+	} else if a.hover == 533 {
+		ui.Label("新建文件夹    Ctrl+Shift+N", "New folder    Ctrl+Shift+N")
+	} else if a.hover == 575 {
+		ui.Label("重命名    Ctrl+R", "Rename    Ctrl+R")
+	} else if a.hover == 617 {
+		ui.Label("复制文件    Ctrl+D", "Duplicate    Ctrl+D")
+	} else if a.message != "" {
+		a.message
+	} else {
+		d.entries.Len().ToString() + ui.Label(
+			" 项    Enter 打开    Backspace 返回    Del 删除",
+			" items    Enter open    Backspace up    Del remove",
+		)
+	}
+	ui.TextFit(20, a.h - 32, hint, ui.NORMAL, if a.error { ui.Red() } else { ui.Dim() }, a.w - 40)
+}
+
+fun FileMouse(a: ^App, x: I32, y: I32) {
+	if y <= TOOLBAR {
+		if x < 50 {
+			UpFolder(a)
+		}
+		if x >= 54 && x < 95 {
+			LoadFolder(a, a.path, Selected(a))
+		}
+		if x >= 491 && x < 533 {
+			OpenDialog(a, NEW_FILE)
+		}
+		if x >= 533 && x < 575 {
+			OpenDialog(a, NEW_DIR)
+		}
+		if x >= 575 && x < 617 {
+			OpenDialog(a, RENAME)
+		}
+		if x >= 617 && x < 659 {
+			OpenDialog(a, COPY)
+		}
+		if x >= 671 && x < 781 {
+			OpenEntry(a)
+		}
+		return
+	}
+	if x < 174 {
+		if y >= 75 && y < 114 {
+			LoadFolder(a, "/work", "")
+		}
+		if y >= 119 && y < 158 {
+			LoadFolder(a, "/examples", "")
+		}
+		if y >= 163 && y < 202 && a.dir.hasSite {
+			LoadFolder(a, "/site", "")
+		}
+		if y >= 207 && y < 246 {
+			LoadFolder(a, "/", "")
+		}
+		return
+	}
+	if y >= 106 && y < 466 {
+		if x >= a.w - 16 && a.dir.entries.Len() > FILE_ROWS {
+			let pos = (y - 106) as I64 * a.dir.entries.Len() / 360
+			Select(a.dir, pos)
+			return
+		}
+		let row = ((y - 106) / 36) as I64 + a.dir.first
+		if row < a.dir.entries.Len() {
+			if row == a.dir.selected || x >= 735 {
+				Select(a.dir, row)
+				OpenEntry(a)
+			} else {
+				Select(a.dir, row)
+				Message(a, "", false)
+			}
+		}
+	}
+}

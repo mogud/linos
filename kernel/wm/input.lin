@@ -1,0 +1,295 @@
+import kernel.abi
+import kernel.proc
+import ui
+
+unsafe var gClientHover: I32 = -1
+unsafe var gPointerCapture: I32 = -1
+
+fun LeaveClient() {
+	unsafe {
+		if gClientHover <= 0 {
+			return
+		}
+		let leave = abi.WinEvent{
+			kind: abi.WIN_EVT_MOUSE_MOVE
+			code: 0u32
+			ch: 0u32
+			mods: 0u32
+			x: -1
+			y: -1
+			reserved0: 0u32
+			reserved1: 0u32
+		}
+		PushWinEvent(gClientHover as I64 - 1, leave)
+		gClientHover = -1
+	}
+}
+
+fun GlobalKey(ev: abi.WinEvent) -> Bool {
+	let alt = (ev.mods & abi.WIN_MOD_ALT) != 0u32
+	let ctrl = (ev.mods & abi.WIN_MOD_CTRL) != 0u32
+	let c = ev.code
+	unsafe {
+		if c == 0x3Bu32 || (ctrl && alt && c == 0x14u32) {
+			Activate(ui.TERM, false)
+			return true
+		}
+		if c == 0x3Cu32 {
+			Activate(ui.BRAND, false)
+			if gPanel > 0 {
+				gChoice = 0
+			}
+			return true
+		}
+		if ctrl && c == 0x01u32 {
+			Activate(ui.TASKS, false)
+			if gPanel > 0 {
+				gChoice = 0
+			}
+			return true
+		}
+		if ctrl && c == 0x33u32 {
+			Activate(ui.SETTINGS, false)
+			if gPanel > 0 {
+				gChoice = 0
+			}
+			return true
+		}
+		if alt && c == 0x0Fu32 {
+			SetPanel(0)
+			if gZCount > 1 {
+				RaiseZ(gZOrder[0])
+			} else {
+				SetPanel(TASKS)
+			}
+			return true
+		}
+		if gPanel > 0 {
+			if c == 0x01u32 {
+				SetPanel(0)
+			}
+			if c == 0xE048u32 || c == 0xE050u32 || c == 0x0Fu32 {
+				let n = CountRows()
+				if c == 0xE048u32 {
+					gChoice = if gChoice <= 0 { n - 1 } else { gChoice - 1 }
+				} else {
+					gChoice = (gChoice + 1) % n
+				}
+				gNeedRedraw = true
+			}
+			if c == 0x1Cu32 {
+				CommitRow(gChoice, false)
+			}
+			if gPanel == TASKS && c == 0xE053u32 {
+				CommitRow(gChoice, true)
+			}
+			return true
+		}
+		if c == 0x01u32 && gFocused > 0 && Role(gFocused) == ui.EDIT {
+			if proc.ProcStopChild(gWindows[gFocused as I64 - 1].owner) {
+				return true
+			}
+		}
+		if alt && c == 0x3Eu32 {
+			CloseWindow(gFocused)
+			return true
+		}
+		if alt && c == 0x32u32 && gFocused >= 0 {
+			RemoveZ(gFocused)
+			return true
+		}
+		if alt && c == 0x1Cu32 && gFocused >= 0 {
+			Zoom(gFocused)
+			return true
+		}
+		false
+	}
+}
+
+fun Drag(mx: I32, my: I32) {
+	unsafe {
+		var x = 0i32
+		var y = 0i32
+		var w = 0i32
+		var h = 0i32
+		if !GetWinRect(gDragZ, &x, &y, &w, &h) {
+			gDragZ = -1
+			return
+		}
+		ClampWinPos(mx - gDragOffX, my - gDragOffY, w, h, &x, &y)
+		if gDragZ == 0 {
+			gTermX = x
+			gTermY = y
+		} else {
+			let i = gDragZ as I64 - 1
+			gWindows[i].x = x
+			gWindows[i].y = y
+		}
+		gNeedRedraw = true
+	}
+}
+
+fun LocalMouse(z: I32, ev: abi.WinEvent) {
+	if z <= 0 {
+		return
+	}
+	unsafe {
+		let i = z as I64 - 1
+		let w = gWindows[i].viewW
+		let h = gWindows[i].viewH
+		let x = ev.x - gWindows[i].x
+		let y = ev.y - gWindows[i].y
+		if w <= 0 || h <= 0 {
+			return
+		}
+		let inside = x >= 0 && x < w && y >= 0 && y < h
+		if !inside && ev.kind != abi.WIN_EVT_MOUSE_UP && z != gPointerCapture {
+			LeaveClient()
+			return
+		}
+		if inside {
+			gClientHover = z
+		}
+		if ev.kind == abi.WIN_EVT_MOUSE_DOWN && ev.code == 1u32 {
+			gPointerCapture = z
+		}
+		var local = ev
+		local.x = x * gWindows[i].w / w
+		local.y = y * gWindows[i].h / h
+		PushWinEvent(i, local)
+	}
+}
+
+fun RouteEvent(ev: abi.WinEvent) {
+	unsafe {
+		if ev.kind == abi.WIN_EVT_KEY_DOWN || ev.kind == abi.WIN_EVT_KEY_UP {
+			if ev.kind == abi.WIN_EVT_KEY_DOWN && GlobalKey(ev) {
+				return
+			}
+			if gPanel != 0 {
+				return
+			}
+			if gFocused > 0 {
+				PushWinEvent(gFocused as I64 - 1, ev)
+			} else if gFocused == 0 {
+				TermHandleKey(ev)
+			}
+			return
+		}
+		let x = ev.x
+		let y = ev.y
+		let bar = BarHit(x, y)
+		let z = HitTopWindow(x, y)
+		if ev.kind == abi.WIN_EVT_WHEEL {
+			if gPanel == 0 && z == gFocused && z >= 0 && !HitTitleBar(z, x, y) {
+				if z > 0 {
+					LocalMouse(z, ev)
+				} else {
+					gScroll -= ev.code as I32 * 3
+					if gScroll < 0 {
+						gScroll = 0
+					}
+					gNeedRedraw = true
+				}
+			}
+			return
+		}
+		if ev.kind == abi.WIN_EVT_MOUSE_MOVE {
+			if gDragZ >= 0 {
+				Drag(x, y)
+				return
+			}
+			if gPointerCapture > 0 {
+				LocalMouse(gPointerCapture, ev)
+				return
+			}
+			if gPanel != 0 || z != gClientHover || z != gFocused {
+				LeaveClient()
+			}
+			if bar != gHoverApp {
+				gHoverApp = bar
+				gNeedRedraw = true
+			}
+			if gPanel != 0 {
+				let row = PanelRow(x, y)
+				if row != gChoice {
+					gChoice = row
+					gNeedRedraw = true
+				}
+				return
+			}
+			let button = if z >= 0 { ControlAt(z, x, y) } else { -1i32 }
+			let target = if button >= 0 { z } else { -1i32 }
+			if target != gHoverCloseZ || button != gHoverControl {
+				gHoverControl = button
+				gHoverCloseZ = target
+				gNeedRedraw = true
+			}
+			if z == gFocused {
+				LocalMouse(z, ev)
+			}
+			return
+		}
+		if ev.kind == abi.WIN_EVT_MOUSE_DOWN {
+			if ev.code == 1u32 && bar >= 0 {
+				Activate(bar, true)
+				return
+			}
+			if gPanel > 0 {
+				CommitRow(PanelRow(x, y), x - PanelLeft() >= 300)
+				return
+			}
+			if z < 0 {
+				return
+			}
+			if gFocused != z {
+				RaiseZ(z)
+			}
+			if ev.code == 1u32 && HitTitleBar(z, x, y) {
+				let control = ControlAt(z, x, y)
+				if control == 0 {
+					CloseWindow(z)
+					return
+				}
+				if control == 1 {
+					Zoom(z)
+					return
+				}
+				if control == 2 {
+					RemoveZ(z)
+					return
+				}
+				if gZoom[z as I64] {
+					return
+				}
+				var wx = 0i32
+				var wy = 0i32
+				var ww = 0i32
+				var wh = 0i32
+				if GetWinRect(z, &wx, &wy, &ww, &wh) {
+					gDragZ = z
+					gDragOffX = x - wx
+					gDragOffY = y - wy
+				}
+				return
+			}
+			LocalMouse(z, ev)
+			return
+		}
+		if ev.kind == abi.WIN_EVT_MOUSE_UP {
+			if gDragZ >= 0 {
+				gDragZ = -1
+				return
+			}
+			if ev.code == 1u32 && gPointerCapture > 0 {
+				LocalMouse(gPointerCapture, ev)
+				gPointerCapture = -1
+				if z != gClientHover || HitTitleBar(z, x, y) {
+					LeaveClient()
+				}
+			} else if ev.code != 1u32 && gPanel == 0 && z == gFocused {
+				LocalMouse(gFocused, ev)
+			}
+		}
+	}
+}

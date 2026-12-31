@@ -1,8 +1,47 @@
 // LinOS M2 Ring 3 process & stdio pipe integration test (`PROC_TEST.A`).
-// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true apps/proc_test -o build/esp/APPS/PROC_TEST.A
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true apps/proc_test -o build/desktop/APPS/PROC_TEST.A
 
 import std.os
 import std.process
+
+@Extern("lin_pal_fs_open")
+unsafe fun TestOpen(path: *U8, len: USize, flags: U32) -> I64
+
+@Extern("lin_pal_fs_close")
+unsafe fun TestClose(fd: I64) -> I32
+
+fun OpenReadme() -> I64 {
+	let path = "/readme.txt"
+	fixed (path) {
+		unsafe TestOpen(path.AsPtr(), path.Len() as USize, 1u32)
+	}
+}
+
+fun CheckChildCleanup() {
+	let fd = OpenReadme()
+	if fd <= 0 {
+		Fail("parent open")
+		return
+	}
+	// Two successive children open more handles than the 64-slot backend can
+	// hold together. Each exits without closing its own descriptors.
+	for i in 0..2 {
+		var cmd = process.Command.New("/apps/proc_test.a")
+		cmd.Arg("--leave-open")
+		match cmd.Output() {
+			.Err(e) => Fail("cleanup child: " + e.ToString())
+			.Ok(out) => {
+				if out.status != 0 || !Contains(out.stdout, "OPEN_OK") {
+					Fail("handle cleanup pass " + i.ToString())
+				}
+			}
+		}
+	}
+	if unsafe TestClose(fd) != 0 {
+		Fail("parent handle was closed")
+	}
+	Println("PROC_HANDLE_CLEANUP_OK")
+}
 
 fun Fail(msg: String) {
 	Println("PROC_TEST_FAIL: " + msg)
@@ -41,6 +80,17 @@ fun Contains(haystack: String, needle: String) -> Bool {
 pub fun Main() {
 	// 1. Verify os.Args() and os.Cwd()
 	let args = os.Args()
+	for arg in args {
+		if arg == "--leave-open" {
+			for i in 0..36 {
+				if OpenReadme() <= 0 {
+					Fail("opening descriptor " + i.ToString())
+				}
+			}
+			Println("OPEN_OK")
+			return
+		}
+	}
 	Println("PROC_ARGS_COUNT=" + args.Len().ToString())
 
 	match os.Cwd() {
@@ -90,5 +140,6 @@ pub fun Main() {
 		}
 	}
 
+	CheckChildCleanup()
 	Println("PROC_TEST_ALL_PASS")
 }

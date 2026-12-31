@@ -3,3 +3,6 @@ name = "mkfat32"
 version = "0.1.0"
 entry = "src"
 unsafe = true
+
+[dependencies]
+kernel = { path = "../../kernel" }

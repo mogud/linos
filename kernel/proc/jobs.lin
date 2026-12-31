@@ -1,0 +1,217 @@
+// Single CPU, one continuation per top-level launch. A continuation includes
+// the full synchronous ProcRun stack (also nested child launches), so timer
+// preemption need not change the PAL thread, spawn or wait contracts.
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import kernel.arch
+import kernel.mm
+
+const JOB_STACK_PAGES: U64 = 16u64
+const QUANTUM_NS: I64 = 4000000
+
+struct Job {
+	root: *Process
+	stack: U64
+	rsp: U64
+	appPhys: U64
+	appPages: U64
+	initRip: U64
+	entryRip: U64
+	shutdownRip: U64
+	wake: I64
+	runningChild: Bool
+	stopChild: Bool
+	finished: Bool
+	result: abi.ProcRunResult
+}
+
+unsafe var gJobs: Array[Job, 16] = Array.Zero()
+unsafe var gRunJob: I64 = -1
+unsafe var gHostRsp: U64 = 0u64
+unsafe var gNextJob: I64 = 0
+unsafe var gSliceEnd: I64 = 0
+unsafe var gCleanup: ?CFunc[(U64) -> Unit] = .None
+
+pub fun ProcSetCleanup(cb: ?CFunc[(U64) -> Unit]) {
+	unsafe {
+		gCleanup = cb
+	}
+}
+
+pub fun ProcNextPid() -> U64 {
+	unsafe {
+		let pid = gNextPid
+		gNextPid += 1u64
+		pid
+	}
+}
+
+// Eight saved non-volatile registers, RET target, fake return address and
+// Win64's 32-byte home space. RSP is 8 mod 16 on entry to the function.
+fun InitialStack(top: U64, start: U64) -> U64 {
+	unsafe {
+		mem.Zero((top - 112u64) as *U8, 112)
+		*((top - 48u64) as *U64) = start
+	}
+	top - 112u64
+}
+
+fun StartJob() {
+	unsafe {
+		let j = &gJobs[gRunJob]
+		(*j).result = ProcRun((*j).root, (*j).initRip, (*j).entryRip, (*j).shutdownRip)
+		(*j).finished = true
+		SwitchKernelContext(&(*j).rsp, gHostRsp)
+	}
+}
+
+pub fun ProcQueue(p: *Process, appPhys: U64, appPages: U64, init: U64, entry: U64, shutdown: U64) -> Bool {
+	unsafe {
+		var i: I64 = 0
+		for i < MAX_PROCS && gJobs[i].stack != 0u64 {
+			i += 1
+		}
+		if i >= MAX_PROCS || gRunJob >= 0 {
+			return false
+		}
+		let stack = mm.PmmAllocPages(JOB_STACK_PAGES)
+		if stack == 0u64 {
+			return false
+		}
+		let j = &gJobs[i]
+		mem.Zero(j as *U8, SizeOf[Job]())
+		(*j).root = p
+		(*j).stack = stack
+		(*j).rsp = InitialStack(stack + JOB_STACK_PAGES * abi.PAGE_SIZE, CFunc.Of(StartJob) as U64)
+		(*j).appPhys = appPhys
+		(*j).appPages = appPages
+		(*j).initRip = init
+		(*j).entryRip = entry
+		(*j).shutdownRip = shutdown
+		true
+	}
+}
+
+fun CheckTimeSlice() {
+	unsafe {
+		if gRunJob >= 0 && NowNs() >= gSliceEnd {
+			SuspendJob(0)
+		}
+	}
+}
+
+// Called from the desktop loop between slices. Only a suspended, nested
+// spawn can be stopped. Never discard the owning application's stack.
+pub fun ProcStopChild(owner: U64) -> Bool {
+	unsafe {
+		if gRunJob >= 0 || owner == 0u64 {
+			return false
+		}
+		var i = 0
+		for i < MAX_PROCS {
+			let j = &gJobs[i]
+			if (*j).stack != 0u64 && (*j).runningChild && (*(*j).root).pid == owner {
+				(*j).stopChild = true
+				(*j).wake = 0
+				return true
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+// Unwind one ProcRun at a time. ProcSpawnForCurrent calls this again after
+// freeing the just-finished child's image. The editor receives exit code 130.
+fun HonorChildStop() {
+	unsafe {
+		if gRunJob < 0 || !gJobs[gRunJob].stopChild {
+			return
+		}
+		if gCurrentProc == gJobs[gRunJob].root {
+			gJobs[gRunJob].stopChild = false
+		} else {
+			FinishCurrentProcess(abi.PROC_EXIT_CLEAN, 130i32, 0u64, 0u64, 0u64, 0u64)
+		}
+	}
+}
+
+// Entered with interrupts masked. The suspended interrupt/syscall frame
+// stays on its own thread's kernel stack. Kernel mappings are shared.
+fun SuspendJob(deadline: I64) {
+	unsafe {
+		if gRunJob < 0 {
+			return
+		}
+		let j = &gJobs[gRunJob]
+		let p = gCurrentProc
+		let t = gCurrentThread
+		let idx = gCurrentThreadIdx
+		if p as U64 == 0u64 || t as U64 == 0u64 {
+			return
+		}
+		let gs = arch.ArchGetGsBase()
+		let kgs = arch.ArchGetKernelGsBase()
+		arch.ArchFxSave(FxPtr(t))
+		(*j).wake = deadline
+		(*j).runningChild = p != (*j).root
+		mm.VmmActivate(mm.VmmGetKernelCr3())
+		SwitchKernelContext(&(*j).rsp, gHostRsp)
+		// Resumed by ProcStep, possibly inside a nested proc_spawn.
+		gCurrentProc = p
+		gCurrentThread = t
+		gCurrentThreadIdx = idx
+		mm.VmmActivate((*p).cr3)
+		arch.ArchSetTssRsp0((*t).kernelStackTop)
+		arch.ArchSetKernelRsp((*t).kernelStackTop)
+		arch.ArchSetCurrentPid((*p).pid)
+		arch.ArchSetGsBases(gs, kgs)
+		arch.ArchFxRstor(FxPtr(t))
+		(*j).runningChild = false
+		HonorChildStop()
+	}
+}
+
+// Run at most one slice. 0 = idle, 1 = still active, 2 = exited (outputs valid).
+pub fun ProcStep(pid: *U64, result: *abi.ProcRunResult) -> I32 {
+	unsafe {
+		var count: I64 = 0
+		let now = NowNs()
+		for count < MAX_PROCS {
+			let i = gNextJob
+			gNextJob = (i + 1) % MAX_PROCS
+			count += 1
+			let j = &gJobs[i]
+			if (*j).stack == 0u64 || (*j).wake > now {
+				continue
+			}
+			arch.ArchDisableInterrupts()
+			let tss = arch.ArchGetTssRsp0()
+			let ksp = arch.ArchGetKernelRsp()
+			gRunJob = i
+			gSliceEnd = now + QUANTUM_NS
+			SwitchKernelContext(&gHostRsp, (*j).rsp)
+			gRunJob = -1
+			gCurrentProc = 0 as I64 as *Process
+			gCurrentThread = 0 as I64 as *Thread
+			gCurrentThreadIdx = -1
+			arch.ArchSetKernelRsp(ksp)
+			arch.ArchSetTssRsp0(tss)
+			arch.ArchResetGsBase()
+			arch.ArchSetCurrentPid(0u64)
+			arch.ArchEnableInterrupts()
+			if !(*j).finished {
+				return 1i32
+			}
+			*pid = (*(*j).root).pid
+			*result = (*j).result
+			ProcDestroy((*j).root)
+			mm.PmmFreePages((*j).appPhys, (*j).appPages)
+			mm.PmmFreePages((*j).stack, JOB_STACK_PAGES)
+			(*j).stack = 0u64
+			return 2i32
+		}
+	}
+	0i32
+}

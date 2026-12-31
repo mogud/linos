@@ -1,6 +1,6 @@
 // Pure-Lin Ring 3 Platform Abstraction Layer (PAL.A) for LinOS.
 // Exports all 47 `lin_pal_*` symbols (runtime/pal/lin_pal.h) and
-// all 6 `os_win_*` symbols (docs/abi.md §4) via SysV64 `syscall`.
+// all 7 `os_win_*` symbols (docs/abi.md §4) via SysV64 `syscall`.
 // Zero external undefined symbols, zero PT_TLS, zero C/asm files.
 
 // --- Syscall Numbers (docs/abi.md §4 & kernel/abi/types.lin) ---
@@ -62,6 +62,7 @@ const SYS_OS_WIN_POLL_EVENT: U64 = 66u64
 const SYS_OS_WIN_SET_TITLE: U64 = 67u64
 const SYS_OS_WIN_DESTROY: U64 = 68u64
 const SYS_OS_WIN_GET_SCREEN_INFO: U64 = 69u64
+const SYS_OS_WIN_OPEN: U64 = 70u64
 
 // Layout matches kernel/abi/types.lin ProcSpawnArgs exactly.
 @ReprC
@@ -453,7 +454,7 @@ pub fun LinPalNetPoll(items: *CVoid, count: USize, timeoutNs: I64) -> I32 {
 }
 
 // ============================================================
-// OS Window ABI (6 symbols: 64..69)
+// OS Window ABI (7 symbols: 64..70)
 // ============================================================
 
 @Export("os_win_create")
@@ -497,4 +498,9 @@ pub fun OsWinDestroy(winId: I64) -> I32 {
 @Export("os_win_get_screen_info")
 pub fun OsWinGetScreenInfo(outInfo: *CVoid) -> I32 {
 	Syscall1(SYS_OS_WIN_GET_SCREEN_INFO, unsafe outInfo as U64) as I32
+}
+
+@Export("os_win_open")
+pub fun OsWinOpen(winId: I64, app: I32, path: *U8, len: USize) -> I32 {
+	Syscall4(SYS_OS_WIN_OPEN, winId as U64, app as U64, unsafe path as U64, len as U64) as I32
 }

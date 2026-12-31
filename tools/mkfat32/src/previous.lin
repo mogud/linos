@@ -1,0 +1,186 @@
+// Mount the previous LinOS volume through the same FAT driver as the guest.
+// Guest filenames never become host filesystem paths.
+import core.ffi { CFunc }
+import core.mem
+import std.fs
+import kernel.abi
+import kernel.fs as fat
+
+struct PreviousDisk {
+	data: *U8
+	sectors: U64
+}
+
+@NoGc
+fun ReadPrevious(ctx: *CVoid, lba: U64, count: U32, dst: *U8) -> I32 {
+	unsafe {
+		let disk = ctx as *PreviousDisk
+		if lba >= (*disk).sectors || count as U64 > (*disk).sectors - lba {
+			return -1i32
+		}
+		mem.Copy(dst, (*disk).data + lba as I64 * 512, count as I64 * 512)
+	}
+	0i32
+}
+
+@NoGc
+fun RejectWrite(ctx: *CVoid, lba: U64, count: U32, src: *U8) -> I32 {
+	_ = ctx
+	_ = lba
+	_ = count
+	_ = src
+	-1i32
+}
+
+fun MountPrevious(disk: *PreviousDisk) -> Bool {
+	unsafe {
+		var ops = abi.DiskBlockOps{
+			ctx: disk as *CVoid
+			totalSectors: (*disk).sectors
+			readSectors: .Some(CFunc.Of(ReadPrevious))
+			writeSectors: .Some(CFunc.Of(RejectWrite))
+		}
+		fat.FsMount(&ops)
+	}
+}
+
+fun SameAscii(name: String, upper: String) -> Bool {
+	let a = name.Bytes()
+	let b = upper.Bytes()
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if ToUpperAscii(a[i]) != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun SystemEntry(name: String) -> Bool {
+	SameAscii(name, "APPS") || SameAscii(name, "FONTS") || SameAscii(name, "SYSROOT") ||
+		SameAscii(name, "SITE") || SameAscii(name, "README.TXT") || SameAscii(name, "EXAMPLES")
+}
+
+fun PreviousNames(path: String) -> List[String] ! String {
+	let p = path.Bytes()
+	let needed = fixed (p) {
+		fat.FsReaddir(p.AsPtr(), p.Len() as U64, 0 as I64 as *U8, 0u64)
+	}
+	if needed < 0 || needed > 16777216 {
+		return .Err("cannot enumerate previous " + path)
+	}
+	let buf: List[U8] = List[U8].WithCapacity(needed)
+	for buf.Len() < needed {
+		buf.Push(0u8)
+	}
+	if needed > 0 &&
+			fixed (p, buf) {
+			fat.FsReaddir(p.AsPtr(), p.Len() as U64, buf.AsPtr(), needed as U64)
+		} != needed {
+		return .Err("short directory read in " + path)
+	}
+	let names: List[String] = []
+	var start: I64 = 0
+	var pos: I64 = 0
+	for pos < needed {
+		if buf[pos] == 0u8 {
+			if start == pos {
+				return .Err("invalid empty name in " + path)
+			}
+			names.Push(String.FromBytes(buf[start..pos]))
+			start = pos + 1
+		} else if buf[pos] == b'/' || buf[pos] == 92u8 {
+			return .Err("invalid path separator in " + path)
+		}
+		pos += 1
+	}
+	if start != needed {
+		return .Err("invalid directory in " + path)
+	}
+	.Ok(names)
+}
+
+fun CopyPrevious(var vol: Fat32Volume, var dw: DirWriter, parent: I64, path: String, depth: I64) -> Bool ! String {
+	if depth > 80 || path.Bytes().Len() >= 512 {
+		return .Err("previous path too deep: " + path)
+	}
+	let names = try PreviousNames(path)
+	var hasWork = false
+	var i: I64 = 0
+	for i < names.Len() {
+		let name = names[i]
+		i += 1
+		if depth == 0 && SystemEntry(name) {
+			continue
+		}
+		let next = JoinPath(path, name)
+		let bytes = next.Bytes()
+		var size: I64 = 0
+		var kind: I64 = 0
+		if fixed (bytes) {
+				fat.FsStat(bytes.AsPtr(), bytes.Len() as U64, 0i32, &size, &kind)
+			} != 0i32 ||
+				size < 0 {
+			return .Err("cannot stat previous " + next)
+		}
+		if depth == 0 && SameAscii(name, "WORK") {
+			if kind != abi.LIN_PAL_FS_KIND_DIR {
+				return .Err("/work is not a directory")
+			}
+			hasWork = true
+		}
+		if kind == abi.LIN_PAL_FS_KIND_DIR {
+			let sub = try AllocCluster(var vol)
+			var child = try StartDirectory(var vol, sub, parent, true)
+			_ = try CopyPrevious(var vol, var child, sub, next, depth + 1)
+			try DirAppendNamedEntry(var vol, var dw, name, ATTR_DIRECTORY, sub, 0)
+		} else if kind == abi.LIN_PAL_FS_KIND_FILE {
+			// The image builder allocates chains monotonically, so the extent is contiguous.
+			let first = try AllocClusterChain(var vol, (size + vol.clusBytes - 1) / vol.clusBytes)
+			if size > 0 {
+				let fd = fixed (bytes) {
+					fat.FsOpen(bytes.AsPtr(), bytes.Len() as U64, abi.LIN_PAL_FS_READ)
+				}
+				if fd < 0 {
+					return .Err("cannot open previous " + next)
+				}
+				let off = ClusterByteOffset(vol, first)
+				let out = vol.img
+				let n = fixed (out) { unsafe fat.FsRead(fd, out.AsPtr() + off, size as U64) }
+				let rc = fat.FsClose(fd)
+				if n != size || rc != 0i32 {
+					return .Err("short read in " + next)
+				}
+			}
+			try DirAppendNamedEntry(var vol, var dw, name, ATTR_ARCHIVE, first, size)
+		} else {
+			return .Err("unsupported entry in previous image: " + next)
+		}
+	}
+	.Ok(hasWork)
+}
+
+fun UpgradeImage(sizeMib: I64, srcDir: String, previousPath: String) -> List[U8] ! String {
+	let bytes = match fs.ReadBytes(previousPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err("cannot read previous image: " + e.ToString())
+	}
+	fixed (bytes) {
+		BuildFromMounted(sizeMib, srcDir, bytes.AsPtr(), bytes.Len())
+	}
+}
+
+fun BuildFromMounted(sizeMib: I64, srcDir: String, ptr: *U8, length: I64) -> List[U8] ! String {
+	var disk = PreviousDisk{ data: ptr; sectors: (length / 512) as U64 }
+	if length % 512 != 0 || !MountPrevious(&disk) {
+		return .Err("invalid previous FAT32 image; refusing to replace user data")
+	}
+	var vol = try NewFat32Volume(sizeMib)
+	try PopulateDir(var vol, ROOT_CLUSTER, 0, false, srcDir, true)
+	UpdateFsInfo(var vol)
+	.Ok(vol.img)
+}

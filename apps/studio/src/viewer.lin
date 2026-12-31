@@ -1,0 +1,167 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import std.fs
+import ui
+import draw
+
+fun LoadImage(a: ^App) {
+	let data = match fs.ReadBytes(a.path) {
+		.Err(e) => {
+			Message(a, e.ToString(), true)
+			return
+		}
+		.Ok(bytes) => bytes
+	}
+	match draw.DecodeImageBytes(data.AsSlice()) {
+		.Err(e) => {
+			Message(a, e, true)
+		}
+		.Ok(image) => {
+			a.image = .Some(image)
+			Println("STUDIO_IMAGE " + image.width.ToString() + "x" + image.height.ToString())
+		}
+	}
+}
+
+fun SetZoom(a: ^App, level: I32) {
+	a.zoom = if level < 0 {
+		0i32
+	} else if level > 4 {
+		4i32
+	} else {
+		level
+	}
+	a.panX = 0
+	a.panY = 0
+}
+
+fun ImageEvent(a: ^App, e: ui.Event) {
+	if e.kind == ui.KEY {
+		if e.code == 0x0Du32 {
+			SetZoom(a, a.zoom + 1)
+		}
+		if e.code == 0x0Cu32 {
+			SetZoom(a, a.zoom - 1)
+		}
+		if e.ch == 48u32 {
+			SetZoom(a, 0)
+		}
+		if e.ch == 49u32 {
+			SetZoom(a, 1)
+		}
+		if e.code == ui.LEFT {
+			a.panX += 48
+		}
+		if e.code == ui.RIGHT {
+			a.panX -= 48
+		}
+		if e.code == ui.ARROW_UP {
+			a.panY += 48
+		}
+		if e.code == ui.ARROW_DOWN {
+			a.panY -= 48
+		}
+	}
+	if e.kind == ui.PRESS {
+		if e.y < TOOLBAR {
+			if e.x < 58 {
+				OpenFolder(a)
+			}
+			if e.x >= 588 && e.x < 632 {
+				SetZoom(a, a.zoom - 1)
+			}
+			if e.x >= 632 && e.x < 733 {
+				SetZoom(a, 0)
+			}
+			if e.x >= 740 && e.x < 790 {
+				SetZoom(a, a.zoom + 1)
+			}
+		} else {
+			a.dragging = true
+			a.dragX = e.x - a.panX
+			a.dragY = e.y - a.panY
+		}
+	}
+	if e.kind == ui.RELEASE {
+		a.dragging = false
+	}
+	if a.dragging && e.kind == ui.MOVE {
+		a.panX = e.x - a.dragX
+		a.panY = e.y - a.dragY
+	}
+}
+
+fun DrawViewer(a: ^App, pixels: *U32) {
+	ui.Fill(0, 0, a.w, TOOLBAR, ui.Pane())
+	Tool(a, 10, ui.FILES, ui.Gold())
+	ui.TextFit(58, 14, Base(a.path), ui.BOLD, ui.Ink(), 305)
+	Tool(a, 590, ui.MINIMIZE, ui.Dim())
+	Tool(a, 740, ui.PLUS, ui.Dim())
+	let data = match a.image {
+		.Some(img) => img
+		.None => {
+			ui.TextFit(24, 75, a.message, ui.NORMAL, ui.Red(), a.w - 40)
+			return
+		}
+	}
+	let w = data.width
+	let h = data.height
+	let vw = a.w
+	let vh = a.h - TOOLBAR
+	var dw = w
+	var dh = h
+	if a.zoom > 0 {
+		dw *= a.zoom
+		dh *= a.zoom
+	} else {
+		if dw > vw {
+			dw = vw
+			dh = h * vw / w
+		}
+		if dh > vh {
+			dh = vh
+			dw = w * vh / h
+		}
+	}
+	if dw < 1 {
+		dw = 1
+	}
+	if dh < 1 {
+		dh = 1
+	}
+	let xLimit = if dw > vw { (dw - vw + 1) / 2 } else { 0i32 }
+	let yLimit = if dh > vh { (dh - vh + 1) / 2 } else { 0i32 }
+	a.panX = Bound(a.panX as I64, -xLimit as I64, xLimit as I64) as I32
+	a.panY = Bound(a.panY as I64, -yLimit as I64, yLimit as I64) as I32
+	let size = w.ToString() + " x " + h.ToString()
+	ui.Text(411, 14, size, ui.MONO, ui.Dim())
+	ui.Button(
+		632,
+		10,
+		98,
+		-1,
+		if a.zoom == 0 {
+			ui.Label("适应窗口", "Fit")
+		} else {
+			(a.zoom * 100).ToString() + "%"
+		},
+		false,
+		a.hover == 632,
+	)
+	draw.BlitImageClip(
+		pixels,
+		a.w,
+		(vw - dw) / 2 + a.panX,
+		TOOLBAR + (vh - dh) / 2 + a.panY,
+		dw,
+		dh,
+		w,
+		h,
+		data.rgba,
+		0,
+		0,
+		vw,
+		TOOLBAR,
+		a.h,
+	)
+}

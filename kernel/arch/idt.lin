@@ -187,9 +187,25 @@ fun Isr21(frame: *U64, errCode: U64) {
 	HandleException(21u64, errCode, frame)
 }
 
+// Timer preemption is only legal on return to Ring 3. System calls yield
+// explicitly after releasing device/file-system state instead.
+unsafe var gUserSlice: ?CFunc[() -> Unit] = .None
+
+pub fun ArchSetUserSlice(cb: ?CFunc[() -> Unit]) {
+	unsafe { gUserSlice = cb }
+}
+
+pub fun ArchCheckSlice() {
+	unsafe {
+		match gUserSlice {
+			.Some(cb) => cb()
+			.None => {}
+		}
+	}
+}
+
 @Interrupt("irq")
 fun IsrIrq0(frame: *U64) {
-	_ = frame
 	unsafe {
 		match gArchHooks.onTimerTick {
 			.Some(cb) => cb()
@@ -197,6 +213,11 @@ fun IsrIrq0(frame: *U64) {
 		}
 	}
 	PicSendEoi(0u8)
+	unsafe {
+		if (*((frame as U64 + 8u64) as *U64) & 3u64) == 3u64 {
+			ArchCheckSlice()
+		}
+	}
 }
 
 @Interrupt("irq")

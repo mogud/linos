@@ -1,50 +1,22 @@
-# LinOS ABI & Cross-Module Contract (v0.1 / M1)
+# LinOS ABI
 
-> **Single Source of Truth** for all LinOS kernel modules, userland PAL (`PAL.A`), and Ring 3 apps (`HELLO.A`, `FAULT.A`).
-> Shared `@ReprC` definitions live in [`kernel/abi/types.lin`](../kernel/abi/types.lin).
+The guest uses 47 `lin_pal_*` system calls and seven `os_win_*` extensions. The [number table](#4-syscall-calling-convention--number-table) covers the current x86_64 build.
 
----
+## 1. Implementation map
 
-## 1. Directory Ownership Boundaries
+| Interface | Source |
+| --- | --- |
+| Shared layouts, flags, constants and kernel hooks | [kernel/abi/types.lin](../kernel/abi/types.lin) |
+| Syscall entry, validation and dispatch | [kernel/arch/syscall.lin](../kernel/arch/syscall.lin) |
+| User-side PAL archive | [user/pal/src/pal.lin](../user/pal/src/pal.lin) |
+| Loading and relocation | [kernel/loader](../kernel/loader) |
+| Process, thread and desktop scheduling | [kernel/proc](../kernel/proc) |
+| Files and sockets | [kernel/fs](../kernel/fs) and [kernel/net](../kernel/net) |
+| Window handles and input | [kernel/wm](../kernel/wm) and [user/ui/src/window.lin](../user/ui/src/window.lin) |
 
-| Owner | Exclusive Directories / Files |
-|---|---|
-| **Coordinator** | `kernel/main.lin`, `kernel/lin.toml`, `kernel/abi/`, `kernel/boot/`, `docs/`, `justfile`, `.gitignore` |
-| **`arch-mm`** | `kernel/arch/`, `kernel/mm/`, `kernel/proc/` |
-| **`gfx-wm`** | M1: `kernel/gfx/`, `kernel/wm/`, `kernel/drivers/input/`, `kernel/drivers/timer/`; M2: `kernel/drivers/pci/`, `kernel/drivers/virtio/`, `kernel/fs/` |
-| **`loader-pal`** | M1: `kernel/loader/`, `user/pal/`, `apps/hello/`, `apps/fault_test/`; M2: `tools/mkfat32/`, `apps/fs_test/`, `apps/proc_test/` |
-| **`verifier`** | Read-only across all paths |
+Each top-level desktop launch keeps a separate kernel continuation. On one CPU, the scheduler can suspend a running user task at a timer interrupt or a syscall boundary. The nominal quantum is 4 ms. Kernel code runs to a safe boundary. The saved context includes the current process and thread, the active address space, kernel stack pointers, GS bases and FXSAVE state.
 
-**Hard rule**: No worker may edit files outside its assigned directories. Cross-subsystem calls go through `kernel/abi/types.lin` (`KernelHooks` function pointers) wired in `kernel/main.lin`.
-
-### Wave 2 (M2) Extensions
-- **FS / Process ABI constants** (`kernel/abi/types.lin`): `LIN_PAL_FS_{READ,WRITE,CREATE,TRUNC,APPEND}`, `LIN_PAL_FS_KIND_{FILE,DIR,SYMLINK,OTHER}`, `LIN_PAL_SEEK_{SET,CUR,END}`, `LIN_PAL_STDIO_{INHERIT,PIPED,NULL}` + shift/mask constants.
-- **`DiskBlockOps`**: `{ ctx, totalSectors, readSectors, writeSectors }` bridges `kernel/drivers/virtio` and `kernel/fs/fat32.lin` with zero cross-dependency.
-- **`KernelHooks` Wave 2 fields**: `fsOpen`, `fsRead`, `fsWrite`, `fsClose`, `fsStat`, `fsReaddir`, `fsMkdir`, `fsRemove`, `fsRename`, `fsSeek`, `fsSync`, and `loadAppFromPath(path, pathLen, outPhys, outPages, outInitRip, outEntryRip, outShutdownRip) -> I32`.
-- **Virtual pipe handles**: handles `>= 10000` are reserved by `kernel/proc` for anonymous stdio pipes; FAT32 handles are strictly `< 10000`.
-- **PAL coverage**: M2 lights up `pal_fs` (11 syscalls: `10..20`) and `pal_process` (9 syscalls: `21..29`), reaching **30 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
-
-### Wave 3 (M3) Extensions
-- **Main user stack** expanded to **4 MiB** (`USER_STACK_LOW = 0x0000_0080_7FC0_0000`, `USER_STACK_TOP = 0x0000_0080_8000_0000`, guard page `0x0000_0080_7FBF_F000`) to accommodate `lin` compiler recursion.
-- **Worker thread stacks**: `USER_THREAD_STACK_TOP = 0x0000_0080_7F00_0000`, `USER_THREAD_STACK_STRIDE = 0x0020_0000` (1 MiB mapped + 1 MiB guard per worker thread, up to 64 threads).
-- **PAL coverage**: M3 lights up `pal_threads` (7 syscalls: `30..36` — `thread_spawn`, `thread_join`, `cpu_count`, `futex_wait`, `futex_wake`, `tls_get`, `tls_set`), reaching **37 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
-- **Wave 3 ownership**:
-  - `arch-mm`: `kernel/arch/`, `kernel/mm/`, `kernel/proc/`
-  - `loader-pal`: `kernel/loader/`, `apps/thread_test/`, `tools/mkfat32/`
-  - `rv32-scope`: in-place changes in `rv32` and `scope` repositories
-  - `gfx-wm` (Wave 3 integrator): merges approved branches, wires `kernel/main.lin` & `justfile`, runs QEMU M3 acceptance verification.
-
-### Wave 4 (M4) Extensions — Full 47/47 PAL
-- **PAL Net types & constants** (`kernel/abi/types.lin`): `LIN_PAL_AF_*`, `LIN_PAL_NET_*`, `LIN_PAL_SOCKOPT_*`, `LIN_PAL_POLL_*`, `LinPalAddr` (20B), `LinPalPollItem` (16B), `NetDeviceOps`.
-- **`KernelHooks` Wave 4 fields**: `netOpen`, `netBindListen`, `netAccept`, `netConnect`, `netRecv`, `netSend`, `netSetopt`, `netGetaddr`, `netClose`, `netPoll`, `netTick`.
-- **PAL coverage**: M4 lights up `pal_net` (10 syscalls: `37..46`), completing **47 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
-- **Wave 4 ownership**:
-  - `loader-pal` (`wt/net-stack`): `kernel/drivers/pci/`, `kernel/drivers/virtio/`, `kernel/net/`
-  - `arch-mm` (`wt/arch-mm`): `kernel/arch/`, `kernel/mm/`, `kernel/proc/`
-  - `browser-cli` (`wt/browser-cli`): `apps/net_test/`, `apps/browser/`, `apps/fetch/`
-  - `gfx-wm` (Wave 4 integrator): merges approved branches, wires `kernel/main.lin` & `justfile`, runs QEMU M4 HTTPS/browser verification.
-
----
+A nested child keeps the parent's synchronous call chain. A console command waits for its exit or the first window it creates while the scheduler continues running other desktop jobs. `TEST.MODE` on the temporary boot volume selects the separate boot test sequence.
 
 ## 2. Virtual Memory Layout (4-Level x86_64 Paging)
 
@@ -128,9 +100,9 @@ pub struct SyscallFrame {
 }
 ```
 
-### Syscall Numbers (47 `lin_pal_*` + 6 `os_win_*`)
+### Syscall Numbers (47 `lin_pal_*` + 7 `os_win_*`)
 
-#### Tier 0 PAL (`0..9` — Implemented in M1)
+#### Tier 0 PAL (`0..9`)
 | Nr | Symbol | Signature |
 |---:|---|---|
 | 0 | `lin_pal_alloc_pages` | `(bytes: USize, align: USize) -> *CVoid` |
@@ -144,7 +116,7 @@ pub struct SyscallFrame {
 | 8 | `lin_pal_yield` | `() -> Unit` |
 | 9 | `lin_pal_sleep_ns` | `(ns: I64) -> Unit` |
 
-#### Tier 1 FS PAL (`10..20` — Returns `LIN_PAL_ERR_UNSUPPORTED` in M1)
+#### Tier 1 FS PAL (`10..20`)
 | Nr | Symbol |
 |---:|---|
 | 10 | `lin_pal_fs_open(path, path_len, flags)` |
@@ -159,7 +131,7 @@ pub struct SyscallFrame {
 | 19 | `lin_pal_fs_seek(handle, offset, whence)` |
 | 20 | `lin_pal_fs_sync(handle)` |
 
-#### Tier 1 Process PAL (`21..29` — Returns `LIN_PAL_ERR_UNSUPPORTED` in M1)
+#### Tier 1 Process PAL (`21..29`)
 | Nr | Symbol |
 |---:|---|
 | 21 | `lin_pal_proc_args(buf, cap)` |
@@ -172,7 +144,7 @@ pub struct SyscallFrame {
 | 28 | `lin_pal_proc_wait(handle, nonblock, out_exit_code)` |
 | 29 | `lin_pal_proc_kill(handle)` |
 
-#### Tier 1 Threads PAL (`30..36` — `cpu_count` returns `1`; others `LIN_PAL_ERR_UNSUPPORTED` in M1)
+#### Tier 1 Threads PAL (`30..36`)
 | Nr | Symbol |
 |---:|---|
 | 30 | `lin_pal_thread_spawn(entry, arg, stack_bytes)` |
@@ -183,7 +155,7 @@ pub struct SyscallFrame {
 | 35 | `lin_pal_tls_get(slot)` |
 | 36 | `lin_pal_tls_set(slot, val)` |
 
-#### Tier 1 Net PAL (`37..46` — Returns `LIN_PAL_ERR_UNSUPPORTED` in M1)
+#### Tier 1 Net PAL (`37..46`)
 | Nr | Symbol |
 |---:|---|
 | 37 | `lin_pal_net_open(proto_flags)` |
@@ -197,7 +169,7 @@ pub struct SyscallFrame {
 | 45 | `lin_pal_net_close(sock)` |
 | 46 | `lin_pal_net_poll(items, count, timeout_ns)` |
 
-#### OS Window ABI (`64..69` — Implemented in M1)
+#### OS Window ABI (`64..70`)
 | Nr | Symbol | Signature |
 |---:|---|---|
 | 64 | `os_win_create` | `(title: *U8, titleLen: USize, width: I32, height: I32) -> I64` (returns window handle `>= 1` or `< 0` on error) |
@@ -206,6 +178,11 @@ pub struct SyscallFrame {
 | 67 | `os_win_set_title` | `(winId: I64, title: *U8, titleLen: USize) -> I32` |
 | 68 | `os_win_destroy` | `(winId: I64) -> I32` |
 | 69 | `os_win_get_screen_info` | `(outInfo: *ScreenInfo) -> I32` |
+| 70 | `os_win_open` | `(winId: I64, app: I32, path: *U8, len: USize) -> I32` |
+
+A window belongs to the process that created it. Handles include a generation number. Minimize removes the window from the visible stack and keeps its handle, backing store and event queue. Process exit releases owned windows. The compositor supports up to eight user windows and a built-in terminal. Client dimensions are fixed at creation, up to 2048 × 1536 within a shared 32 MiB backing store budget. Zoom changes the presentation rectangle and maps pointer coordinates back to the original surface.
+
+`os_win_open` accepts an absolute path of 1–240 bytes with no control bytes below 32. The requesting window must have focus. Valid application IDs are `1` (editor), `4` (browser), `5` (files) and `8` (image viewer). A return value of zero means the request was queued. Only one request can be pending. The desktop passes the path as one argument to the chosen application, including any spaces.
 
 ---
 
@@ -233,7 +210,22 @@ pub struct SyscallFrame {
 ## 6. Event & Pixel Formats
 - `fbFormat`: `0 = RGBX8888` (UEFI `PixelRedGreenBlueReserved8BitPerColor`), `1 = BGRX8888` (UEFI `PixelBlueGreenRedReserved8BitPerColor`, most common on QEMU/OVMF).
 - `os_win_present_xrgb` source pixels are standard `0x00RRGGBB` (`XRGB8888`); compositor converts to `RGBX` or `BGRX` according to `fbFormat`.
-- `WinEvent.kind`: `0 = None`, `1 = KeyDown`, `2 = KeyUp`, `3 = MouseMove`, `4 = MouseDown`, `5 = MouseUp`, `6 = Close`.
+
+`WinEvent` is a 32-byte C-layout record. Its fields in order are `kind, code, ch, mods` (U32), `x, y` (I32) and `reserved0, reserved1` (U32). Applications should ignore unknown events.
+
+| kind | Event | Payload |
+| ---: | --- | --- |
+| 0 | None | No input |
+| 1, 2 | Key down, up | Set 1 scan code, extended keys prefixed with `0xE000`. `ch` carries the translated character when available. `mods` uses Shift=1, Ctrl=2, Alt=4 |
+| 3 | Mouse move | Client coordinates. An out-of-client move can clear hover state. A drag can continue outside the window |
+| 4, 5 | Mouse down, up | `code` uses left=1, right=2, middle=4 |
+| 6 | Close | The application may prompt before destroying its window |
+| 7 | Appearance | Sent at creation and preference changes. Bits 0–3 of `code` select light theme, English, gradient wallpaper and terminal startup |
+| 8 | Vertical wheel | `code` interpreted as signed I32 is −1 for up and +1 for down on VMMouse |
+
+The desktop can stop an editor's synchronous child on Escape or window close. The scheduler resumes the suspended task and unwinds nested spawns back to the editor with status 130. Owned file handles, pipe ends, child records and windows are reclaimed at process exit.
+
+The event ring has 64 entries with one slot reserved to distinguish full and empty. Consecutive moves coalesce. A full queue drops the oldest event. `ScreenInfo` consists of four U32 fields in order, `width, height, stridePixels, pixelFormat`.
 
 ## 7. Pure-Lin Bare-Metal Conventions (Verified on `0.23.0-dev`)
 - **Compiler**: Lin `0.23.0-beta.2+` (override with `LIN_BIN` / `LIN_SYSROOT` env vars when using a local dev build).

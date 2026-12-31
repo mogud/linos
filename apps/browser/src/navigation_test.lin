@@ -1,0 +1,80 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import draw
+
+@Test
+fun TestDocumentResolution(t: ^testing.Test) {
+	let base = "file:///site/index.html?v=1#old"
+	t.Equal(ResolveUrl(base, "#start"), "file:///site/index.html?v=1#start")
+	t.Equal(ResolveUrl(base, "?v=2#start"), "file:///site/index.html?v=2#start")
+	t.Equal(ResolveUrl(base, "./assets/../a.png"), "file:///site/a.png")
+	t.Equal(ResolveUrl("https://example.com/a/b?q=1#now", "#target"), "https://example.com/a/b?q=1#target")
+	t.Equal(ResolveUrl("http://example.com:8765/a/b", "../images/a.png#p"), "http://example.com:8765/images/a.png#p")
+	t.Equal(ResolveUrl(base, "/work/hello.lin"), "file:///work/hello.lin")
+}
+
+@Test
+fun TestDownloadBasename(t: ^testing.Test) {
+	t.Equal(DownloadName("https://example.test/file.zip?a=b#note"), "file.zip")
+	t.Equal(DownloadName("file:///site/../../.."), "page.html")
+	t.Equal(DownloadName("https://example.test/"), "page.html")
+	t.Equal(DownloadName("http://example.test/a%2Fb"), "page.html")
+}
+
+@Test
+fun TestResponsiveImage(t: ^testing.Test) {
+	let html = #"<html><body><img width="1280" height="800" src="shot.png"></body></html>"#
+	let doc = ParseHtmlDom(html.Bytes())
+	let data = draw.DecodedImage{ width: 1280; height: 800; rgba: [] }
+	let ctx = LayoutCtx{
+		doc: doc
+		styles: []
+		fr: draw.NewFontRenderer(.None)
+		baseUrl: ""
+		pageImages: [data]
+		imgUrlMap: []
+		svgSheets: []
+		viewportW: 1024
+		boxes: []
+		images: []
+		svgs: []
+		spans: []
+		links: []
+		anchors: []
+	}
+	var st = CssDefaultRootStyle()
+	CssApplyDecl(var st, "width", "100%", 16, 1024)
+	CssApplyDecl(var st, "height", "auto", 16, 1024)
+	var seen = false
+	for node in doc.nodes {
+		if node.tag == "img" {
+			let .(w, h) = ResolveImgSize(ctx, node, st, 0, 427)
+			t.Equal(w, 427i32)
+			t.Equal(h, 266i32)
+			CssApplyDecl(var st, "height", "120px", 16, 1024)
+			let .(w2, h2) = ResolveImgSize(ctx, node, st, 0, 427)
+			t.Equal(w2, 427i32)
+			t.Equal(h2, 120i32)
+			seen = true
+		}
+	}
+	t.Assert(seen)
+}
+
+@Test
+fun TestSiblingFlexOffsets(t: ^testing.Test) {
+	let html = "<html><body><div><a href='#a'>A</a><a href='#b'>B</a><a href='#c'>C</a><a href='#d'>D</a></div></body></html>"
+	let doc = ParseHtmlDom(html.Bytes())
+	let css = "body {margin:0} div {display:flex; justify-content:space-between; width:320px} a {display:block; width:40px;}"
+	let sheets: List[CssStylesheet] = [ParseCss(css, 400)]
+	let styles = ComputeDocumentStyles(doc, sheets, 400)
+	let page = LayoutDom(doc, styles, draw.NewFontRenderer(.None), "file:///site/index.html", [], [], [], 400)
+	t.Equal(page.links.Len(), 4i64)
+	if page.links.Len() == 4 {
+		let gap = page.links[1].x - page.links[0].x
+		t.Assert(gap > 40)
+		t.Assert(page.links[3].x + page.links[3].w <= 320)
+		t.Assert(page.links[3].x - page.links[2].x <= gap + 1)
+	}
+}

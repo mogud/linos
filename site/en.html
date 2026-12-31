@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinOS · A graphical OS written in Lin</title>
+<meta name="description" content="An x86_64 UEFI desktop OS written in Lin. Boot in QEMU, compile a Lin program inside the guest, browse the offline site and run RISC-V firmware.">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="alternate" hreflang="zh-CN" href="index.html">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap" id="top">
+  <div class="nav" role="navigation" aria-label="Main navigation">
+    <a class="brand" href="#top">
+      <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#72efcd" d="M2 17C2 9 8 3 16 3C24 3 30 9 30 17C30 20 28 21 25 21H7C4 21 2 20 2 17Z"/>
+        <path fill="#72efcd" d="M12 23H20L22 27C22 30 10 30 10 27Z"/>
+        <path fill="none" stroke="#092928" stroke-width="2" d="M5 15H11L14 10L18 18L21 14H27"/>
+      </svg>
+      LinOS
+    </a>
+    <div class="links">
+      <a class="optional" href="#compile">Example</a>
+      <a href="#start">Boot guide</a>
+      <a href="https://github.com/mogud/linos">GitHub ↗</a>
+      <a class="language" hreflang="zh-CN" aria-label="Chinese" href="index.html">ZH</a>
+    </div>
+  </div>
+  <main>
+  <div class="hero">
+    <div>
+      <div class="eyebrow">x86_64 &nbsp; / &nbsp; UEFI</div>
+      <h1>LinOS</h1>
+      <p class="intro">A graphical OS written in Lin</p>
+      <p>The bootloader, kernel, compiler and desktop apps share one language. Change a line in the editor and run it inside the guest.</p>
+      <div class="actions"><a class="primary" href="#start">Boot in QEMU</a><a class="plain" href="#compile">Run Lin ↓</a></div>
+    </div>
+    <div>
+      <div class="instrument"><a class="shot" href="assets/desktop.png"><img src="assets/desktop.png" width="1280" height="800" alt="LinOS editor printing Hello, LinOS! beside the running LinScope oscilloscope"></a></div>
+      <div class="caption"><span>QEMU · Editor and LinScope</span><a href="#system" class="gold">RV32IM &nbsp; / &nbsp; 51.2 kSa/s ↓</a></div>
+    </div>
+  </div>
+  <div id="compile" class="pair">
+    <div>
+      <div class="eyebrow">01 &nbsp; / &nbsp; LIN</div>
+      <h2>Compile Lin inside LinOS</h2>
+      <p>Open <code>/work/hello_self/src/main.lin</code>, edit the string and press <code>F5</code>. The editor saves the file and invokes the guest compiler. It only runs a successful build.</p>
+      <p>Remove a parenthesis. If the compiler reports a source location, the editor jumps to that line.</p>
+      <a href="#shots">Explore the desktop ↓</a>
+    </div>
+    <div>
+      <pre class="sample"><span class="trace">// main.lin</span>
+<span class="kw">fun</span> <span class="fn">Main</span>() {
+    <span class="fn">Println</span>(<span class="gold">"Hello, LinOS!"</span>)
+}
+
+<span class="result">Hello, LinOS!</span></pre>
+      <p class="footnote">Building this example requires a Lin source tree when creating the image.</p>
+    </div>
+  </div>
+  <div id="shots" class="pair">
+    <div>
+      <div class="eyebrow">02 &nbsp; / &nbsp; FILES</div>
+      <h2>Keep your workspace</h2>
+      <p>Create, copy and rename files in <code>/work</code>. The FAT32 workspace survives reboots and regular image rebuilds.</p>
+      <a class="shot" href="assets/files.png"><img src="assets/files.png" width="1280" height="800" loading="lazy" alt="LinOS Files showing the offline project page in light mode"></a>
+    </div>
+    <div>
+      <div class="eyebrow gold">03 &nbsp; / &nbsp; BROWSER</div>
+      <h2>Read this site offline</h2>
+      <p>The browser opens this same site from disk. Lin handles HTML, CSS, image decoding and text rendering.</p>
+      <a class="shot" href="assets/browser.png"><img src="assets/browser.png" width="1280" height="800" loading="lazy" alt="The built-in browser displaying this homepage offline"></a>
+    </div>
+  </div>
+  <div id="system" class="pair">
+    <div>
+      <div class="eyebrow">04 &nbsp; / &nbsp; KERNEL</div>
+      <h2>From UEFI to the desktop</h2>
+      <p>Firmware starts the Lin kernel, which takes over memory, input and display. Each application runs in its own address space. The window manager combines their frames on screen.</p>
+      <p>With the scope running, press <code>F1</code> and type <code>pwd</code>. The scope and terminal share a single virtual CPU.</p>
+      <a href="https://github.com/mogud/linos/tree/main/kernel">Read the kernel source ↗</a>
+    </div>
+    <div>
+      <div class="eyebrow gold">05 &nbsp; / &nbsp; LINSCOPE</div>
+      <h2>RISC-V firmware in a window</h2>
+      <p>Launch LinScope from the top bar. A virtual ADC supplies two signals. Firmware compiled for RV32IM draws the waveforms and computes their spectra.</p>
+      <p>The <code>rv32</code> emulator runs this firmware on x86_64 LinOS. Press <code>Alt+Enter</code> for the original resolution.</p>
+      <a href="https://github.com/mogud/rv32">rv32 emulator ↗</a> &nbsp; &nbsp; <a href="https://github.com/mogud/scope">Scope firmware ↗</a>
+    </div>
+  </div>
+  <div id="start" class="pair">
+    <div>
+      <div class="eyebrow">GET STARTED</div>
+      <h2>Boot from source</h2>
+      <p>Use Windows with PowerShell, Lin and just. In WSL 2, install QEMU and OVMF and enable KVM and graphical output.</p>
+      <p class="note">Place a matching <code>lin</code> source checkout beside <code>linos</code> to include the compiler. Add <code>rv32</code> and <code>scope</code> for the oscilloscope.</p>
+      <a href="https://github.com/mogud/linos#readme">Requirements and versions ↗</a>
+    </div>
+    <div>
+      <pre>git clone https://github.com/mogud/linos.git
+cd linos
+just doctor
+just desktop</pre>
+      <p class="footnote">Use <code>just run</code> for later boots. Try <code>just demo</code> for a fresh temporary workspace.</p>
+    </div>
+  </div>
+  </main>
+  <div class="end" role="contentinfo">
+    <span>LinOS &nbsp; / &nbsp; x86_64 UEFI</span>
+    <a href="https://github.com/mogud/linos/blob/main/docs/abi.md">System calls ↗</a>
+    <a href="https://github.com/linlang-dev/lin">Lin language ↗</a>
+    <a href="#top">Top ↑</a>
+  </div>
+</div>
+</body>
+</html>

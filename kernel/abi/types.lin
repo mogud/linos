@@ -163,6 +163,7 @@ pub const SYS_OS_WIN_POLL_EVENT: U64 = 66u64
 pub const SYS_OS_WIN_SET_TITLE: U64 = 67u64
 pub const SYS_OS_WIN_DESTROY: U64 = 68u64
 pub const SYS_OS_WIN_GET_SCREEN_INFO: U64 = 69u64
+pub const SYS_OS_WIN_OPEN: U64 = 70u64
 
 // --- Window Event Kinds ---
 pub const WIN_EVT_NONE: U32 = 0u32
@@ -172,6 +173,8 @@ pub const WIN_EVT_MOUSE_MOVE: U32 = 3u32
 pub const WIN_EVT_MOUSE_DOWN: U32 = 4u32
 pub const WIN_EVT_MOUSE_UP: U32 = 5u32
 pub const WIN_EVT_CLOSE: U32 = 6u32
+pub const WIN_EVT_APPEARANCE: U32 = 7u32 // light, English, plain background, boot to terminal
+pub const WIN_EVT_WHEEL: U32 = 8u32 // code as I32: -1 up, 1 down
 
 // --- Key Modifier Bits ---
 pub const WIN_MOD_SHIFT: U32 = 0x01u32
@@ -330,6 +333,7 @@ pub struct KernelHooks {
 	pub winPollEvent: ?CFunc[(I64, *WinEvent) -> I32]
 	pub winSetTitle: ?CFunc[(I64, *U8, U64) -> I32]
 	pub winDestroy: ?CFunc[(I64) -> I32]
+	pub winOpen: ?CFunc[(I64, I32, *U8, U64) -> I32]
 	pub winGetScreenInfo: ?CFunc[(*ScreenInfo) -> I32]
 	// Wave 2: Tier 1 FS PAL backend + dynamic app loader
 	pub fsOpen: ?CFunc[(*U8, U64, U32) -> I64]

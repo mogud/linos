@@ -1,0 +1,219 @@
+// One coverage atlas for both the bare compositor and user windows.
+// 8-byte header "LU", version, reserved, record count (LE), reserved.
+// Each record stores a BMP code point, advance, reserved and a 24x24 mask.
+pub const RECORD: I64 = 580
+pub const ICON_BASE: I64 = 380
+pub const EXTRA_BASE: I64 = 412
+pub const MAX_ATLAS: I64 = 8 + 2048 * RECORD
+pub const NORMAL: I32 = 0
+pub const BOLD: I32 = 1
+pub const CODE: I32 = 2
+pub const MONO: I32 = 3
+
+pub const BRAND: I32 = 0
+pub const EDIT: I32 = 1
+pub const SCOPE: I32 = 2
+pub const TERM: I32 = 3
+pub const WEB: I32 = 4
+pub const FILES: I32 = 5
+pub const SETTINGS: I32 = 6
+pub const INFO: I32 = 7
+pub const IMAGE: I32 = 8
+pub const SAVE: I32 = 9
+pub const PLAY: I32 = 10
+pub const CLOSE: I32 = 11
+pub const MINIMIZE: I32 = 12
+pub const MAXIMIZE: I32 = 13
+pub const DOWN: I32 = 14
+pub const NETWORK: I32 = 15
+pub const BACK: I32 = 16
+pub const NEXT: I32 = 17
+pub const RELOAD: I32 = 18
+pub const POWER: I32 = 19
+pub const DOC: I32 = 20
+pub const PLUS: I32 = 21
+pub const COPY: I32 = 22
+pub const RENAME: I32 = 23
+pub const HOME: I32 = 24
+pub const DOWNLOAD: I32 = 25
+pub const UP: I32 = 26
+pub const CHECK: I32 = 27
+pub const TASKS: I32 = 28
+pub const CLOCK: I32 = 29
+pub const RESTORE: I32 = 30
+pub const STAR: I32 = 31
+
+unsafe var gAtlas: U64 = 0u64
+unsafe var gCount: I64 = 0
+unsafe var gEnglish: Bool = false
+
+// The caller owns the memory and keeps both the surface and the atlas pinned.
+pub fun UseAtlas(data: *U8, size: I64) -> Bool {
+	unsafe {
+		gCount = 0
+		gAtlas = 0u64
+		if data as U64 == 0u64 || size < 8 || size > MAX_ATLAS {
+			return false
+		}
+		if *data != 76u8 || *(data + 1) != 85u8 || *(data + 2) != 1u8 {
+			return false
+		}
+		let count = *(data + 4) as I64 + *(data + 5) as I64 * 256
+		if count < EXTRA_BASE || count * RECORD + 8 != size {
+			return false
+		}
+		gCount = count
+		gAtlas = (data + 8) as U64
+		true
+	}
+}
+
+pub fun HasAtlas() -> Bool {
+	unsafe gAtlas != 0u64
+}
+
+pub fun HasCjk() -> Bool {
+	unsafe gCount > EXTRA_BASE
+}
+
+pub fun English(on: Bool) {
+	unsafe {
+		gEnglish = on
+	}
+}
+
+pub fun Label(zh: String, en: String) -> String {
+	if HasCjk() && !(unsafe gEnglish) {
+		zh
+	} else {
+		en
+	}
+}
+
+fun Record(idx: I64) -> *U8 {
+	unsafe {
+		gAtlas as *U8 + idx * RECORD
+	}
+}
+
+fun Find(cp: I64, face: I32) -> I64 {
+	if cp >= 32 && cp <= 126 {
+		return face as I64 * 95 + cp - 32
+	}
+	var lo = EXTRA_BASE
+	var hi = unsafe gCount
+	for lo < hi {
+		let m = (lo + hi) / 2
+		let p = Record(m)
+		let code = unsafe { *p as I64 + *(p + 1) as I64 * 256 }
+		if code == cp {
+			return m
+		}
+		if code < cp {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	face as I64 * 95 + 31
+}
+
+fun Stamp(x: I32, y: I32, index: I64, fg: U32) {
+	unsafe {
+		if index < 0 || index >= gCount {
+			return
+		}
+		let tile = Record(index) + 4
+		let color = Packed(fg)
+		var j = 0i32
+		for j < 24 {
+			if y + j >= 0 && y + j < gH {
+				let row = (y + j) * gStride + x
+				var i = 0i32
+				for i < 24 {
+					let a = *(tile + (j * 24 + i) as I64)
+					if a != 0u8 && x + i >= 0 && x + i < gW {
+						let dst = gBuffer as *U32 + (row + i) as I64
+						*dst = Blend(*dst, color, a as U32)
+					}
+					i += 1
+				}
+			}
+			j += 1
+		}
+	}
+}
+
+pub fun Icon(x: I32, y: I32, id: I32, fg: U32) {
+	Stamp(x, y, ICON_BASE + id as I64, fg)
+}
+
+// All labels use the top of a 24px line box. Decode only BMP characters in the atlas.
+fun Layout(x: I32, y: I32, p: *U8, n: I64, face: I32, fg: U32, limit: I32, paint: Bool) -> I32 {
+	if !HasAtlas() || face < 0 || face > MONO {
+		return 0
+	}
+	var i = 0
+	var w = 0i32
+	unsafe {
+		for i < n {
+			var cp = *(p + i) as I64
+			i += 1
+			if cp >= 192 {
+				var more = if cp < 224 {
+					1
+				} else if cp < 240 {
+					2
+				} else {
+					3
+				}
+				cp = cp & (63 >> more)
+				for more > 0 && i < n {
+					let b = *(p + i) as I64
+					if b < 128 || b > 191 {
+						break
+					}
+					cp = cp * 64 + b - 128
+					i += 1
+					more -= 1
+				}
+			}
+			let idx = Find(cp, face)
+			let advance = *(Record(idx) + 2) as I32
+			if w + advance > limit {
+				break
+			}
+			if paint && cp != 32 {
+				Stamp(x + w - 2, y, idx, fg)
+			}
+			w += advance
+		}
+	}
+	w
+}
+
+pub fun Bytes(x: I32, y: I32, p: *U8, n: I64, face: I32, fg: U32, limit: I32) {
+	_ = Layout(x, y, p, n, face, fg, limit, true)
+}
+
+pub fun TextFit(x: I32, y: I32, s: String, face: I32, fg: U32, limit: I32) {
+	let b = s.Bytes()
+	fixed (b) {
+		unsafe {
+			Bytes(x, y, b.AsPtr(), b.Len(), face, fg, limit)
+		}
+	}
+}
+
+pub fun Text(x: I32, y: I32, s: String, face: I32, fg: U32) {
+	TextFit(x, y, s, face, fg, 65535)
+}
+
+pub fun Width(s: String, face: I32) -> I32 {
+	let b = s.Bytes()
+	fixed (b) {
+		unsafe {
+			return Layout(0, 0, b.AsPtr(), b.Len(), face, 0u32, 65535, false)
+		}
+	}
+}

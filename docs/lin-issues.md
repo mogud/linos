@@ -4,7 +4,7 @@
 > Intended to be handed back to the Lin compiler repository for clean upstream fixes — LinOS avoids modifying Lin compiler source directly.
 > Keep all paths **repo-relative** (no local absolute paths).
 
-**Baseline compiler**: Lin `0.23.0-dev` (pre-`0.23.0-beta.2`)
+The first five reports used Lin `0.23.0-dev` before `0.23.0-beta.2`. Their original observations are retained for upstream triage. Later reports identify the builds tested separately.
 
 ---
 
@@ -17,6 +17,7 @@
 | `LIN-003` | Medium | Inline Asm Gap | Open | `x86_64` `asm { ... }` lacks `call reg`, `jmp reg`, and `lea reg, [rip + disp]` |
 | `LIN-004` | Low | Frontend / Ergonomics | Open | `&s.arrField[i]` fails with `SEM010: target is not an addressable lvalue` |
 | `LIN-005` | Medium | Inline Asm Gap | Open | `x86_64` `asm { ... }` lacks `fxsave64` / `fxrstor64` mnemonics |
+| `LIN-006` | High | Windows host process | Reproduced on two binaries, passed with the `0e35bfe` source snapshot and `210A88D1…` compiler | Some 0.23.0-dev builds silently exit with 0xC0000008 even on hello_self |
 
 ---
 
@@ -115,9 +116,39 @@
 
 ---
 
-## Template for Future Issues (`LIN-006+`)
+## `LIN-006` — Windows compiler exits silently with 0xC0000008
 
-```markdown
+Reproduced on 2026-12-31 on x86_64 Windows, before QEMU starts. Two local compilers both report `lin 0.23.0-dev (x86_64-windows)`. The local checkout was at `16a2634` when the failure started. The binary hashes below identify the exact builds. A source commit causing the failure has not been isolated.
+
+From the LinOS root, with `LIN_SYSROOT` pointing to a Lin source checkout and `LIN_BIN` pointing to the executable under test, run in PowerShell:
+
+```powershell
+& $env:LIN_BIN --version
+& $env:LIN_BIN check examples/hello_self
+& $env:LIN_BIN build --no-cache --target x86_64-custom --static examples/hello_self -o probe.a
+$LASTEXITCODE
+```
+
+The example contains only `fun Main()` with one `Println` call. Version and check of the example succeed. The failing build terminates with `-1073741816` (`0xC0000008`, invalid handle) and no diagnostic on stdout or stderr. Native builds of the same example, the bare UEFI kernel build, and checking the larger Studio and browser packages also failed. Setting `LIN_THREADS=1` and `LIN_MAXPROCS=1`, disabling incremental caching and redirecting the three standard handles did not resolve it.
+
+| SHA-256 of Windows executable | Result with the same example |
+|---|---|
+| `2926AA6AAC8558324C73F5D10FB4413052FFA65F3E8FBAD522E0D09DC3F0A43B` | Silent exit |
+| `BE03D508A7EA8D5A1702C47D6AFF216FC7D1D3DCB371FAAEB567AF905AE6D54A` | Same exit in a separate stage-2 binary |
+| `073D3704090DC1FB5571A8C4AD63C9B50C320CC03979068B436F483CFF8EEB9A` | Exit 0, archive built |
+| `210A88D1584B945DB60E8351FFEB06F377017C2961B1302BD3834DAAE8F43013` | Exit 0 after the local checkout moved to `901dfdb` |
+
+Repeated the failing and successful controls with both the `16a2634` and `3f9acae` sysroots. Swapping just the compiler changed the result. LinOS development continued with the working executable and a private source snapshot from `3f9acae`. No upstream files or global toolchain settings were changed.
+
+**Follow-up on 2026-12-31.** With a fresh `901dfdb` source snapshot, the `2926AA6A…` compiler still exited with `0xC0000008`. Both `073D3704…` and `210A88D1…` produced the example archive. The latter also passed a cache-free bare UEFI build, a complete LinOS build and all host tests. `901dfdb` includes a backend stack-slot liveness fix. The observed recovery does not isolate the source of the Windows exception. Keep the failing executables for a first-chance exception trace if further diagnosis is needed.
+
+The same Lin sources are available at `0e35bfe` after the local history changed. Compared `compiler`, `core`, `std` and `runtime` with `901dfdb` and found no differences. Both revisions have the Git tree `efc7e8ef5544617a915d6481dbd45dd04115ac98` for `compiler`.
+
+---
+
+## Template for Future Issues (`LIN-007+`)
+
+````markdown
 ## `LIN-00X` — <Short Title>
 
 - **Severity**: High | Medium | Low
@@ -130,4 +161,4 @@
   ```
 - **Current workaround in LinOS**: <How we worked around it without modifying Lin>
 - **Suggested upstream fix**: <Actionable direction for the Lin compiler>
-```
+````

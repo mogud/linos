@@ -1,3 +1,5 @@
+import core.math
+
 // Self-contained 8x16 printable ASCII bitmap font (for browser chrome / no-TTF fallback),
 // UTF-8 codec, 2048-entry direct-mapped TrueType glyph cache (arbitrary 10..64 px for all
 // ASCII + Unicode text), AA rounded/alpha 2D box renderer, and bilinear RGBA image blitter.
@@ -1243,8 +1245,8 @@ pub fun DrawGradientBoxClip(
 
 	let rad = ClampRadius(radius, w, h)
 	let angRad = (angleDeg as F64) * 3.14159265358979323846 / 180.0
-	let dx = SvgSin(angRad)
-	let dy = -SvgCos(angRad)
+	let dx = math.Sin(angRad)
+	let dy = -math.Cos(angRad)
 	let wF = w as F64
 	let hF = h as F64
 	let halfW = wF * 0.5

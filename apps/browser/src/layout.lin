@@ -1,3 +1,13 @@
+import draw {
+	DecodedImage
+	DecodeUtf8
+	AppendUtf8
+	IsBreakableCjk
+	FontRenderer
+	MeasureCodepointPx
+	MeasureTextPx
+}
+
 // Pure-Lin CSS Box, Inline, Flexbox, Grid, Absolute, Shadow, Gradient, SVG & Image Layout Engine (M4.3).
 // Produces a flat display list of shadowed/gradient/cover-image AA rounded boxes, images,
 // SVG icons, text spans, link hit regions, and #fragment anchor targets for 1024x640 XRGB8888 rendering.
@@ -134,11 +144,18 @@ fun TakeMark(ctx: LayoutCtx) -> DisplayMark {
 }
 
 fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
+	let stop = TakeMark(ctx)
+	ShiftRange(var ctx, m, stop, dx, dy)
+}
+
+// Flex siblings may have been painted already. Move only this child's records,
+// including its link hit areas and anchor targets.
+fun ShiftRange(var ctx: LayoutCtx, m: DisplayMark, stop: DisplayMark, dx: I32, dy: I32) {
 	if dx == 0i32 && dy == 0i32 {
 		return
 	}
 	var i = m.b
-	for i < ctx.boxes.Len() {
+	for i < stop.b {
 		var bx = ctx.boxes[i]
 		bx.x += dx
 		bx.y += dy
@@ -146,7 +163,7 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		i += 1
 	}
 	i = m.img
-	for i < ctx.images.Len() {
+	for i < stop.img {
 		var im = ctx.images[i]
 		im.x += dx
 		im.y += dy
@@ -154,7 +171,7 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		i += 1
 	}
 	i = m.svg
-	for i < ctx.svgs.Len() {
+	for i < stop.svg {
 		var sv = ctx.svgs[i]
 		sv.x += dx
 		sv.y += dy
@@ -162,7 +179,7 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		i += 1
 	}
 	i = m.sp
-	for i < ctx.spans.Len() {
+	for i < stop.sp {
 		var sp = ctx.spans[i]
 		sp.x += dx
 		sp.y += dy
@@ -170,7 +187,7 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		i += 1
 	}
 	i = m.lk
-	for i < ctx.links.Len() {
+	for i < stop.lk {
 		var lk = ctx.links[i]
 		lk.x += dx
 		lk.y += dy
@@ -178,7 +195,7 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		i += 1
 	}
 	i = m.an
-	for i < ctx.anchors.Len() {
+	for i < stop.an {
 		var an = ctx.anchors[i]
 		an.y += dy
 		ctx.anchors[i] = an
@@ -534,7 +551,7 @@ fun ResolveImgSize(ctx: LayoutCtx, node: DomNode, st: ComputedStyle, imgIdx: I64
 	}
 	var dh = if st.heightPx > 0i32 {
 		st.heightPx
-	} else if attrH > 0i32 {
+	} else if !st.heightAuto && attrH > 0i32 {
 		attrH
 	} else {
 		-1i32
@@ -1855,6 +1872,7 @@ fun LayoutNode(
 				// Use effectiveRowH including container minHeightPx for dead-center vertical alignment (Fix M4.2 #2)
 				let effectiveRowH = if totalItems == rowCount { MaxI32(rowMaxH, contentMinH) } else { rowMaxH }
 
+				marks.Push(TakeMark(ctx))
 				var k: I64 = 0
 				for k < rowCount {
 					var dx: I32 = 0i32
@@ -1877,7 +1895,7 @@ fun LayoutNode(
 							ctx.boxes[boxIdxs[k]] = b
 						}
 					}
-					ShiftSince(var ctx, marks[k], dx, dy)
+					ShiftRange(var ctx, marks[k], marks[k + 1], dx, dy)
 					k += 1
 				}
 

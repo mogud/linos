@@ -1755,6 +1755,32 @@ pub fun FsRead(handle: I64, dst: *U8, cap: U64) -> I64 {
 			let secInClus = inClus / SECTOR_SIZE
 			let secOff = inClus % SECTOR_SIZE
 			let lba = ClusterToLba(clus) + (secInClus as U64)
+			// Read complete sectors directly into the caller buffer. Only extend
+			// a run after checking the FAT link. Fragmented files still stop
+			// at each discontinuity and partial sectors use the scratch buffer.
+			if secOff == 0u32 && remain >= 512u64 {
+				let maxSectors = if remain >= 32768u64 { 64u32 } else { (remain / 512u64) as U32 }
+				var count = gSecPerClus - secInClus
+				var last = clus
+				for count < maxSectors {
+					let next = ReadFatEntry(last)
+					if next != last + 1u32 || !IsValidCluster(next) { break }
+					count += gSecPerClus
+					last = next
+				}
+				if count > maxSectors { count = maxSectors }
+				if !ReadSectorsRaw(lba, count, dst + totalRead as I64) {
+					if totalRead > 0u64 { break }
+					return abi.LIN_PAL_ERR_OTHER
+				}
+				(*h).curCluster = last
+				(*h).curClusIdx = clusIdx + (last - clus)
+				let consumed = count as U64 * 512u64
+				(*h).pos += consumed as U32
+				totalRead += consumed
+				remain -= consumed
+				continue
+			}
 			var take = (SECTOR_SIZE - secOff) as U64
 			if take > remain {
 				take = remain
@@ -2120,6 +2146,24 @@ pub fun FsRename(from: *U8, fromLen: U64, to: *U8, toLen: U64) -> I32 {
 		}
 		if !srcEnt.isDir && dstEnt.isDir {
 			return abi.LIN_PAL_ERR_IS_DIR as I32
+		}
+		// Replacing a file should require no extra directory slots. Publish
+		// the complete new chain before reclaiming the old file's clusters.
+		if !dstEnt.isDir && !srcEnt.isDir {
+			if (dstEnt.attr & ATTR_READ_ONLY) != 0u8 { return abi.LIN_PAL_ERR_PERM as I32 }
+			if !UpdateDirEntryMeta(dstEnt.dirCluster, dstEnt.sfnOff, srcEnt.firstCluster, srcEnt.fileSize) {
+				return abi.LIN_PAL_ERR_OTHER as I32
+			}
+			if !MarkEntryDeleted(&srcEnt) {
+				_ = UpdateDirEntryMeta(dstEnt.dirCluster, dstEnt.sfnOff, dstEnt.firstCluster, dstEnt.fileSize)
+				return abi.LIN_PAL_ERR_OTHER as I32
+			}
+			if dstEnt.firstCluster >= 2u32 && dstEnt.firstCluster != srcEnt.firstCluster {
+				_ = FreeClusterChain(dstEnt.firstCluster)
+			}
+			_ = FlushFatCache()
+			_ = FlushFsInfo()
+			return 0i32
 		}
 		if dstEnt.isDir && !IsDirEmpty(dstEnt.firstCluster) {
 			return abi.LIN_PAL_ERR_NOT_EMPTY as I32

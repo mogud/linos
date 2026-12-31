@@ -1,0 +1,143 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.fs
+import ui
+
+@Test
+fun TestSelectionAndUtf8(t: ^testing.Test) {
+	let d = box Document{}
+	SetText(d, "Lin 中文\r\n\tcode", false)
+	MoveTo(d, At(d.text, 0, 6), false)
+	t.Equal(d.caret, 7)
+	Erase(d, true)
+	t.Equal(d.text, "Lin 文\n\tcode")
+	Undo(d, false)
+	t.Equal(FileText(d), "Lin 中文\r\n\tcode")
+	t.Assert(!Changed(d))
+	t.Equal(d.caret, d.anchor)
+	Undo(d, true)
+	t.Assert(Changed(d))
+	MoveTo(d, At(d.text, 1, 4), false)
+	t.Equal(Column(d.text, d.caret), 4)
+	MoveTo(d, d.text.Len(), true)
+	Insert(d, "line")
+	t.Equal(d.text, "Lin 文\n\tline")
+}
+
+@Test
+fun TestDiagnosticAndIndent(t: ^testing.Test) {
+	let .(line, col) = Diagnostic("D:/src/main.lin:17:8: error[SEM015]: unknown name", "D:/src/main.lin")
+	t.Equal(line, 17)
+	t.Equal(col, 8)
+	let .(a, b) = Diagnostic("No diagnostic location\n/work/another.lin:1:2: bad", "/work/main.lin")
+	t.Equal(a, 0)
+	t.Equal(b, 0)
+	let d = box Document{}
+	SetText(d, "    fun Main() {", false)
+	MoveTo(d, d.text.Len(), false)
+	Insert(d, Indent(d))
+	t.Equal(d.text, "    fun Main() {\n        ")
+	MoveTo(d, 0, false)
+	Erase(d, true)
+	t.Equal(d.caret, 0)
+	t.Equal(d.scroll, 0)
+}
+
+@Test
+fun TestNamesAndTargets(t: ^testing.Test) {
+	t.Assert(!Leaf("../other"))
+	t.Assert(!Leaf(".."))
+	t.Assert(!Leaf("file."))
+	t.Assert(!Leaf("not\\local"))
+	t.Assert(Leaf("hello world.lin"))
+	t.Equal(Join("/", "part"), "/part")
+	t.Equal(Parent("/work/hello_self"), "/work")
+	t.Equal(Parent("/work"), "/")
+	t.Equal(FileRole("Example.HTML"), ui.WEB)
+	t.Equal(FileRole("main.lin"), ui.EDIT)
+	t.Equal(FileRole("image.JpEg"), ui.IMAGE)
+	t.Equal(FileRole("program.a"), ui.DOC)
+}
+
+@Test
+fun TestFileActions(t: ^testing.Test) {
+	let dir = "build/test-studio-files"
+	if fs.Exists(dir) {
+		t.Fail("test directory already exists")
+		return
+	}
+	match fs.EnsureDir(dir) {
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+		.Ok(_) => {}
+	}
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+	let file = Join(dir, "draft.lin")
+	t.Equal(CreateEntry(NEW_FILE, "", dir, "draft.lin"), "")
+	t.Equal(SaveFile(file, "original", "test"), "")
+	t.Equal(CreateEntry(COPY, file, dir, "other.lin"), "")
+	t.Assert(CreateEntry(RENAME, file, dir, "other.lin") != "")
+	t.Equal(CreateEntry(RENAME, file, dir, "renamed.lin"), "")
+	t.Assert(!fs.Exists(file))
+	t.Equal(CreateEntry(NEW_DIR, "", dir, "folder"), "")
+	let d = box Directory{}
+	t.Equal(ReadDirectory(d, dir, "renamed.lin"), "")
+	t.Equal(d.entries.Len(), 3)
+	t.Equal(d.entries[0].name, "folder")
+	t.Equal(d.selected, 2)
+	match fs.ReadText(Join(dir, "other.lin")) {
+		.Ok(s) => t.Equal(s, "original")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestEditorChecksDiskBeforeRun(t: ^testing.Test) {
+	let dir = "build/test-studio-checks"
+	if fs.Exists(dir) {
+		t.Fail("test directory already exists")
+		return
+	}
+	match fs.EnsureDir(dir) {
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+		.Ok(_) => {}
+	}
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+	let file = Join(dir, "sample.lin")
+	let a = box App{
+		id: 27
+		mode: ui.EDIT
+		w: 800
+		h: 512
+		path: file
+		doc: box Document{}
+		dir: box Directory{}
+	}
+	t.Equal(SaveFile(file, "before\r\nnext\n", "test"), "")
+	ReadSource(a)
+	t.Assert(a.doc.ready && Save(a, file, false))
+	t.Equal(SaveFile(file, "second\r\nnext\n", "test"), "")
+	t.Assert(!Save(a, file, false))
+	Insert(a.doc, "x")
+	t.Assert(!Save(a, file, false))
+	t.Assert(Save(a, Join(dir, "mine.lin"), true))
+	t.Equal(SaveFile(file, "bad\0file", "test"), "")
+	a.doc = box Document{}
+	a.path = file
+	ReadSource(a)
+	t.Assert(!a.doc.ready && !Save(a, file, false))
+	match fs.ReadText(file) {
+		.Ok(s) => t.Equal(s, "bad\0file")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

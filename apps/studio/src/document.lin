@@ -1,0 +1,309 @@
+// A bounded UTF-8 text buffer. Offsets are byte indices, cursor movement and
+// deletion use character boundaries. Selection includes neither the trailing byte
+// of a multi-byte rune nor a partial UTF-8 sequence.
+import std.strings
+
+const MAX_TEXT: I64 = 262144
+const ROWS: I64 = 11
+const COLS: I64 = 68
+const OUT_ROWS: I64 = 4
+
+struct Revision {
+	text: String
+	caret: I64
+	anchor: I64
+}
+
+struct Document {
+	text: String = ""
+	saved: String = ""
+	original: String = ""
+	ready: Bool = false
+	crlf: Bool = false
+	created: Bool = false
+	caret: I64 = 0
+	anchor: I64 = 0
+	scroll: I64 = 0
+	left: I64 = 0
+	undo: List[Revision] = []
+	redo: List[Revision] = []
+	clip: String = ""
+}
+
+fun Bound(x: I64, lo: I64, hi: I64) -> I64 {
+	if x < lo {
+		return lo
+	}
+	if x > hi {
+		return hi
+	}
+	x
+}
+
+fun PrevChar(s: String, at: I64) -> I64 {
+	if at == 0 {
+		return 0
+	}
+	var p = at - 1
+	for p > 0 && (s.ByteAt(p) & 192u8) == 128u8 {
+		p -= 1
+	}
+	p
+}
+
+fun NextChar(s: String, at: I64) -> I64 {
+	if at >= s.Len() {
+		return s.Len()
+	}
+	var p = at + 1
+	for p < s.Len() && (s.ByteAt(p) & 192u8) == 128u8 {
+		p += 1
+	}
+	p
+}
+
+fun LineStart(s: String, at: I64) -> I64 {
+	var i = at
+	for i > 0 && s.ByteAt(i - 1) != 10u8 {
+		i -= 1
+	}
+	i
+}
+
+fun LineEnd(s: String, at: I64) -> I64 {
+	var i = at
+	for i < s.Len() && s.ByteAt(i) != 10u8 {
+		i += 1
+	}
+	i
+}
+
+fun Row(s: String, at: I64) -> I64 {
+	var n = 0
+	var i = 0
+	for i < at {
+		if s.ByteAt(i) == 10u8 {
+			n += 1
+		}
+		i += 1
+	}
+	n
+}
+
+fun WidthOf(ch: U8, col: I64) -> I64 {
+	if ch == 9u8 {
+		return 4 - col % 4
+	}
+	if ch >= 224u8 {
+		return 2
+	}
+	1
+}
+
+fun Column(s: String, at: I64) -> I64 {
+	var i = LineStart(s, at)
+	var col = 0
+	for i < at {
+		col += WidthOf(s.ByteAt(i), col)
+		i = NextChar(s, i)
+	}
+	col
+}
+
+fun At(s: String, row: I64, col: I64) -> I64 {
+	var n = 0
+	var i = 0
+	for i < s.Len() && n < row {
+		if s.ByteAt(i) == 10u8 {
+			n += 1
+		}
+		i += 1
+	}
+	var c = 0
+	for i < s.Len() && s.ByteAt(i) != 10u8 {
+		c += WidthOf(s.ByteAt(i), c)
+		if c > col {
+			break
+		}
+		i = NextChar(s, i)
+	}
+	i
+}
+
+fun RangeStart(d: ^Document) -> I64 {
+	if d.caret < d.anchor {
+		d.caret
+	} else {
+		d.anchor
+	}
+}
+
+fun RangeEnd(d: ^Document) -> I64 {
+	if d.caret > d.anchor {
+		d.caret
+	} else {
+		d.anchor
+	}
+}
+
+fun Changed(d: ^Document) -> Bool {
+	d.created || d.text != d.saved
+}
+
+fun Reveal(d: ^Document) {
+	let line = Row(d.text, d.caret)
+	let col = Column(d.text, d.caret)
+	d.scroll = Bound(d.scroll, line - ROWS + 1, line)
+	d.left = Bound(d.left, col - COLS + 1, col)
+}
+
+fun MoveTo(d: ^Document, offset: I64, extend: Bool) {
+	d.caret = Bound(offset, 0, d.text.Len())
+	if !extend {
+		d.anchor = d.caret
+	}
+	Reveal(d)
+}
+
+fun MoveRows(d: ^Document, delta: I64, extend: Bool) {
+	let row = Row(d.text, d.caret)
+	let col = Column(d.text, d.caret)
+	MoveTo(d, At(d.text, row + delta, col), extend)
+}
+
+fun Snapshot(d: ^Document) -> Revision {
+	Revision{ text: d.text; caret: d.caret; anchor: d.anchor }
+}
+
+fun Undo(d: ^Document, redo: Bool) {
+	let src = if redo { d.redo } else { d.undo }
+	let dst = if redo { d.undo } else { d.redo }
+	if src.Len() == 0 {
+		return
+	}
+	let prev = src[src.Len() - 1]
+	dst.Push(Snapshot(d))
+	_ = src.Pop()
+	d.text = prev.text
+	d.caret = prev.caret
+	d.anchor = prev.anchor
+	Reveal(d)
+}
+
+fun Insert(d: ^Document, text: String) {
+	let lo = RangeStart(d)
+	let hi = RangeEnd(d)
+	if d.text.Len() + text.Len() - (hi - lo) > MAX_TEXT {
+		return
+	}
+	if lo == hi && text.Len() == 0 {
+		return
+	}
+	if d.undo.Len() >= 40 {
+		var i = 1
+		for i < d.undo.Len() {
+			d.undo[i - 1] = d.undo[i]
+			i += 1
+		}
+		_ = d.undo.Pop()
+	}
+	d.undo.Push(Snapshot(d))
+	d.redo.Clear()
+	d.text = d.text.Slice(0, lo) + text + d.text.Slice(hi, d.text.Len())
+	MoveTo(d, lo + text.Len(), false)
+}
+
+fun Erase(d: ^Document, back: Bool) {
+	let single = d.caret == d.anchor
+	let caret = d.caret
+	if single {
+		d.anchor = if back {
+			PrevChar(d.text, d.caret)
+		} else {
+			NextChar(d.text, d.caret)
+		}
+	}
+	if d.caret == d.anchor {
+		return
+	}
+	Insert(d, "")
+	// The range used for a one-character deletion was never a user selection.
+	if single {
+		var snap = d.undo[d.undo.Len() - 1]
+		snap.anchor = caret
+		d.undo[d.undo.Len() - 1] = snap
+	}
+}
+
+fun Indent(d: ^Document) -> String {
+	let start = LineStart(d.text, d.caret)
+	var end = start
+	for end < d.caret && (d.text.ByteAt(end) == 32u8 || d.text.ByteAt(end) == 9u8) {
+		end += 1
+	}
+	let extra = if d.caret > 0 && d.text.ByteAt(d.caret - 1) == 123u8 {
+		"    "
+	} else {
+		""
+	}
+	"\n" + d.text.Slice(start, end) + extra
+}
+
+fun Ascii(ch: U32) -> String {
+	let b: Array[U8, 1] = [ch as U8]
+	String.FromBytes(b.AsSlice())
+}
+
+fun SetText(d: ^Document, s: String, created: Bool) {
+	d.ready = true
+	d.original = s
+	d.crlf = s.Contains("\r\n")
+	d.text = if d.crlf { s.Replace("\r\n", "\n") } else { s }
+	d.saved = d.text
+	d.created = created
+	d.undo.Clear()
+	d.redo.Clear()
+	MoveTo(d, 0, false)
+}
+
+fun FileText(d: ^Document) -> String {
+	if d.crlf {
+		d.text.Replace("\n", "\r\n")
+	} else {
+		d.text
+	}
+}
+
+// Parse "path:line:column:" without relying on the number of directory components.
+fun Diagnostic(s: String, path: String) -> struct(I64, I64) {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 58u8 {
+			let start = LineStart(s, i)
+			let name = s.Slice(start, i).Trim()
+			if name == "" || !(path == name || (!name.StartsWith("/") && path.EndsWith("/" + name))) {
+				i += 1
+				continue
+			}
+			var p = i + 1
+			var line = 0
+			for p < s.Len() && s.ByteAt(p) >= 48u8 && s.ByteAt(p) <= 57u8 && line <= MAX_TEXT {
+				line = line * 10 + s.ByteAt(p) as I64 - 48
+				p += 1
+			}
+			if line > 0 && p < s.Len() && s.ByteAt(p) == 58u8 {
+				p += 1
+				var col = 0
+				for p < s.Len() && s.ByteAt(p) >= 48u8 && s.ByteAt(p) <= 57u8 && col <= MAX_TEXT {
+					col = col * 10 + s.ByteAt(p) as I64 - 48
+					p += 1
+				}
+				if col > 0 && p < s.Len() && s.ByteAt(p) == 58u8 {
+					return .(line, col)
+				}
+			}
+		}
+		i += 1
+	}
+	.(0, 0)
+}

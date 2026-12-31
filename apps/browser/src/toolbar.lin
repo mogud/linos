@@ -1,0 +1,480 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import std.fs
+import std.strings
+import ui
+
+const FIELD_X: I32 = 174
+const FIELD_W: I32 = 720
+const FIELD_COLS: I64 = 65
+
+fun HomeUrl() -> String {
+	let path = ui.Label("/site/index.html", "/site/en.html")
+	if fs.Exists(path) {
+		return "file://" + path
+	}
+	"about:home"
+}
+
+fun PushLocation(list: List[Location], url: String, scroll: I32) {
+	if list.Len() >= 48 {
+		var k = 1
+		for k < list.Len() {
+			list[k - 1] = list[k]
+			k += 1
+		}
+		_ = list.Pop()
+	}
+	list.Push(Location{ url: url; scroll: scroll })
+}
+
+fun Traverse(var st: BrowserState, fb: List[U32], forward: Bool) {
+	let src = if forward { st.future } else { st.history }
+	let dst = if forward { st.history } else { st.future }
+	if src.Len() == 0 {
+		return
+	}
+	PushLocation(dst, st.currentUrl, st.scrollY)
+	let loc = src[src.Len() - 1]
+	_ = src.Pop()
+	st.urlFocused = false
+	if StripUrlFragment(loc.url) != StripUrlFragment(st.currentUrl) {
+		NavigateTo(var st, fb, loc.url, false)
+	}
+	st.currentUrl = loc.url
+	SetUrlEdit(var st, loc.url)
+	st.hoverHref = ""
+	st.scrollY = loc.scroll
+	if st.statusMsg.StartsWith("Anchor #") || st.statusMsg.StartsWith("Missing anchor #") {
+		let frag = ExtractUrlFragment(loc.url)
+		st.statusMsg = if frag == "" {
+			st.httpCode + "  |  " + st.body.Len().ToString() + " B"
+		} else {
+			"Anchor #" + frag
+		}
+	}
+	UpdateMaxScroll(var st)
+	st.dirty = true
+}
+
+fun Download(var st: BrowserState) {
+	st.dirty = true
+	if !st.canSave {
+		st.statusMsg = ui.Label("没有可保存的内容", "No response available")
+		return
+	}
+	if !fs.IsDir("/work/downloads") {
+		match fs.EnsureDir("/work/downloads") {
+			.Err(e) => {
+				st.statusMsg = e.ToString()
+				return
+			}
+			.Ok(_) => {}
+		}
+	}
+	let file = DownloadName(st.currentUrl)
+	var i = 0
+	var dst = "/work/downloads/" + file
+	for fs.Exists(dst) && i < 999 {
+		i += 1
+		dst = "/work/downloads/" + i.ToString() + "-" + file
+	}
+	if fs.Exists(dst) {
+		st.statusMsg = "Destination already exists"
+		return
+	}
+	match fs.WriteBytes(dst, st.body.AsSlice()) {
+		.Err(e) => {
+			_ = fs.Remove(dst)
+			st.statusMsg = e.ToString()
+		}
+		.Ok(_) => {
+			st.statusMsg = ui.Label("已保存  ", "Saved  ") + dst
+			Println("BROWSER_SAVED " + dst)
+		}
+	}
+}
+
+fun SelectUrl(var st: BrowserState) {
+	st.urlFocused = true
+	st.selected = true
+	st.caret = st.urlEdit.Len()
+	st.dirty = true
+}
+
+fun Submit(var st: BrowserState, fb: List[U32]) {
+	st.urlFocused = false
+	st.dirty = true
+	let raw = st.urlEdit.Trim()
+	if raw == "" {
+		SetUrlEdit(var st, st.currentUrl)
+		return
+	}
+	NavigateTo(var st, fb, raw, true)
+}
+
+fun Previous(s: String, pos: I64) -> I64 {
+	if pos == 0 {
+		return 0
+	}
+	var i = pos - 1
+	for i > 0 && (s.ByteAt(i) & 192u8) == 128u8 {
+		i -= 1
+	}
+	i
+}
+
+fun Following(s: String, pos: I64) -> I64 {
+	if pos >= s.Len() {
+		return s.Len()
+	}
+	var i = pos + 1
+	for i < s.Len() && (s.ByteAt(i) & 192u8) == 128u8 {
+		i += 1
+	}
+	i
+}
+
+fun EditUrl(var st: BrowserState, fb: List[U32], e: ui.Event) {
+	st.dirty = true
+	let c = e.code
+	if c == 0x01u32 {
+		st.urlFocused = false
+		SetUrlEdit(var st, st.currentUrl)
+		return
+	}
+	if e.ch == 10u32 {
+		Submit(var st, fb)
+		return
+	}
+	if (e.mods & ui.CTRL) != 0u32 {
+		if c == 0x1Eu32 {
+			SelectUrl(var st)
+		}
+		return
+	}
+	if c == ui.LEFT || c == ui.START {
+		st.caret = if c == ui.START || st.selected {
+			0
+		} else {
+			Previous(st.urlEdit, st.caret)
+		}
+		st.selected = false
+		return
+	}
+	if c == ui.RIGHT || c == ui.END {
+		st.caret = if c == ui.END || st.selected {
+			st.urlEdit.Len()
+		} else {
+			Following(st.urlEdit, st.caret)
+		}
+		st.selected = false
+		return
+	}
+	let printable = e.ch >= 32u32 && e.ch < 127u32
+	if !printable && e.ch != 8u32 && c != ui.DELETE {
+		return
+	}
+	if st.selected {
+		st.urlEdit = ""
+		st.caret = 0
+		st.selected = false
+	}
+	let pos = st.caret
+	let s = st.urlEdit
+	if e.ch == 8u32 {
+		let start = Previous(s, pos)
+		st.urlEdit = s.Slice(0, start) + s.Slice(pos, s.Len())
+		st.caret = start
+	} else if c == ui.DELETE {
+		st.urlEdit = s.Slice(0, pos) + s.Slice(Following(s, pos), s.Len())
+	} else if s.Len() < 2048 {
+		let b: Array[U8, 1] = [e.ch as U8]
+		st.urlEdit = s.Slice(0, pos) + String.FromBytes(b.AsSlice()) + s.Slice(pos, s.Len())
+		st.caret += 1
+	}
+}
+
+fun BrowserKey(var st: BrowserState, fb: List[U32], e: ui.Event) {
+	let ctrl = (e.mods & ui.CTRL) != 0u32
+	let alt = (e.mods & ui.ALT) != 0u32
+	let code = e.code
+	if ctrl && code == 0x26u32 {
+		SelectUrl(var st)
+		return
+	}
+	if ctrl && code == 0x1Fu32 {
+		Download(var st)
+		return
+	}
+	if (ctrl && code == 0x13u32) || code == 0x3Fu32 {
+		NavigateTo(var st, fb, st.currentUrl, false)
+		return
+	}
+	if alt && (code == ui.LEFT || code == ui.RIGHT) {
+		Traverse(var st, fb, code == ui.RIGHT)
+		return
+	}
+	if alt && code == ui.START {
+		NavigateTo(var st, fb, HomeUrl(), true)
+		return
+	}
+	if st.urlFocused {
+		EditUrl(var st, fb, e)
+		return
+	}
+	if e.ch == 8u32 {
+		Traverse(var st, fb, false)
+		return
+	}
+	if code == 0x26u32 {
+		SelectUrl(var st)
+		return
+	}
+	if code == 0x13u32 {
+		NavigateTo(var st, fb, st.currentUrl, false)
+		return
+	}
+	if code == ui.ARROW_UP {
+		st.scrollY -= 44
+	} else if code == ui.ARROW_DOWN {
+		st.scrollY += 44
+	} else if code == ui.PAGE_UP {
+		st.scrollY -= VIEW_H - 56
+	} else if code == ui.PAGE_DOWN || e.ch == 32u32 {
+		st.scrollY += VIEW_H - 56
+	} else if code == ui.START {
+		st.scrollY = 0
+	} else if code == ui.END {
+		st.scrollY = st.maxScroll
+	} else {
+		return
+	}
+	UpdateMaxScroll(var st)
+	st.dirty = true
+}
+
+fun ThumbHeight(st: BrowserState) -> I32 {
+	if st.maxScroll == 0 {
+		return VIEW_H
+	}
+	let h = VIEW_H * VIEW_H / st.layout.contentHeight
+	if h < 28 { 28i32 } else { h }
+}
+
+fun ThumbTop(st: BrowserState) -> I32 {
+	if st.maxScroll == 0 {
+		return VIEW_Y0
+	}
+	VIEW_Y0 + ((VIEW_H - ThumbHeight(st)) as I64 * st.scrollY as I64 / st.maxScroll as I64) as I32
+}
+
+fun DragScroll(var st: BrowserState, y: I32) {
+	let track = VIEW_H - ThumbHeight(st)
+	if track <= 0 {
+		return
+	}
+	let pos = y - VIEW_Y0 - st.thumbOffset
+	st.scrollY = if pos <= 0 {
+		0i32
+	} else if pos >= track {
+		st.maxScroll
+	} else {
+		(pos as I64 * st.maxScroll as I64 / track as I64) as I32
+	}
+	st.hoverHref = ""
+	st.dirty = true
+}
+
+fun BrowserClick(var st: BrowserState, fb: List[U32], x: I32, y: I32) {
+	if y < TOOLBAR_H && x >= FIELD_X && x < FIELD_X + FIELD_W {
+		if st.urlFocused {
+			let k = st.urlStart + (x - FIELD_X - 90) as I64 / 9
+			st.caret = if k < 0 {
+				0
+			} else if k > st.urlEdit.Len() {
+				st.urlEdit.Len()
+			} else {
+				k
+			}
+			for st.caret > 0 && st.caret < st.urlEdit.Len() && (st.urlEdit.ByteAt(st.caret) & 192u8) == 128u8 {
+				st.caret -= 1
+			}
+			st.selected = false
+			st.dirty = true
+		} else {
+			SelectUrl(var st)
+		}
+		return
+	}
+	if y < TOOLBAR_H && x >= 900 && x < 962 {
+		Submit(var st, fb)
+		return
+	}
+	if st.urlFocused {
+		st.urlFocused = false
+		SetUrlEdit(var st, st.currentUrl)
+		st.dirty = true
+	}
+	if y < TOOLBAR_H {
+		if x >= 8 && x < 48 {
+			Traverse(var st, fb, false)
+		}
+		if x >= 48 && x < 88 {
+			Traverse(var st, fb, true)
+		}
+		if x >= 88 && x < 128 {
+			NavigateTo(var st, fb, st.currentUrl, false)
+		}
+		if x >= 128 && x < 168 {
+			NavigateTo(var st, fb, HomeUrl(), true)
+		}
+		if x >= 968 && x < 1018 {
+			Download(var st)
+		}
+		return
+	}
+	if x >= PAGE_VIEW_W && y < VIEW_Y1 && st.maxScroll > 0 {
+		let top = ThumbTop(st)
+		let h = ThumbHeight(st)
+		st.thumbOffset = if y >= top && y < top + h {
+			y - top
+		} else {
+			h / 2
+		}
+		DragScroll(var st, y)
+		return
+	}
+	let href = HitTestLink(st, x, y)
+	if href != "" {
+		NavigateTo(var st, fb, href, true)
+	}
+}
+
+fun ToolHover(x: I32, y: I32) -> I32 {
+	if y >= TOOLBAR_H || y < 0 {
+		return -1
+	}
+	if x >= 8 && x < 168 {
+		return 8 + (x - 8) / 40 * 40
+	}
+	if x >= 900 && x < 962 {
+		return 900
+	}
+	if x >= 968 {
+		return 968
+	}
+	-1
+}
+
+fun BrowserIcon(x: I32, icon: I32, hover: I32, active: Bool) {
+	if x == hover && active {
+		ui.Box(x + 2, 9, 36, 34, 7, ui.Hover())
+	}
+	ui.Icon(x + 8, 14, icon, if active {
+		ui.Ink()
+	} else {
+		ui.Tint(0x54707Eu32, 0xA1B4BFu32)
+	})
+}
+
+fun ChromeHint(st: BrowserState) -> String {
+	if st.hover == 8 {
+		return ui.Label("后退   Alt+Left", "Back   Alt+Left")
+	}
+	if st.hover == 48 {
+		return ui.Label("前进   Alt+Right", "Forward   Alt+Right")
+	}
+	if st.hover == 88 {
+		return ui.Label("重新加载   F5", "Reload   F5")
+	}
+	if st.hover == 128 {
+		return ui.Label("主页   Alt+Home", "Home   Alt+Home")
+	}
+	if st.hover == 968 {
+		return ui.Label("保存到 /work/downloads   Ctrl+S", "Save to /work/downloads   Ctrl+S")
+	}
+	if st.hoverHref != "" {
+		return st.hoverHref
+	}
+	st.statusMsg
+}
+
+fun PaintChrome(var st: BrowserState) {
+	ui.Fill(0, 0, WIN_W, TOOLBAR_H, ui.Pane())
+	ui.Fill(0, TOOLBAR_H - 1, WIN_W, 1, ui.Line())
+	BrowserIcon(8, ui.BACK, st.hover, st.history.Len() > 0)
+	BrowserIcon(48, ui.NEXT, st.hover, st.future.Len() > 0)
+	BrowserIcon(88, ui.RELOAD, st.hover, true)
+	BrowserIcon(128, ui.HOME, st.hover, true)
+	BrowserIcon(968, ui.DOWNLOAD, st.hover, st.canSave)
+	ui.Box(FIELD_X, 8, FIELD_W, 36, 8, if st.urlFocused { ui.Mint() } else { ui.Line() })
+	ui.Box(FIELD_X + 1, 9, FIELD_W - 2, 34, 7, ui.Canvas())
+	let badge = if st.scheme == "https" {
+		"TLS ?"
+	} else if st.scheme == "file" {
+		"FILE"
+	} else if st.scheme == "about" {
+		"HOME"
+	} else {
+		"HTTP"
+	}
+	let mark = if st.scheme == "https" {
+		ui.Gold()
+	} else if st.scheme == "file" {
+		ui.Blue()
+	} else {
+		ui.Dim()
+	}
+	ui.Text(FIELD_X + 17, 14, badge, ui.MONO, mark)
+	ui.Fill(FIELD_X + 76, 17, 1, 18, ui.Line())
+	let x = FIELD_X + 92
+	var start = 0
+	if st.urlFocused && !st.selected && st.caret > FIELD_COLS {
+		start = st.caret - FIELD_COLS
+	}
+	for start > 0 && start < st.urlEdit.Len() && (st.urlEdit.ByteAt(start) & 192u8) == 128u8 {
+		start -= 1
+	}
+	st.urlStart = start
+	let msg = st.urlEdit.Slice(start, st.urlEdit.Len())
+	if st.urlFocused && st.selected {
+		let width = ui.Width(msg, ui.MONO)
+		ui.Box(x - 3, 14, if width > 609 { 615i32 } else { width + 6 }, 24, 4, ui.Hover())
+	}
+	ui.TextFit(x, 14, msg, ui.MONO, ui.Ink(), 615)
+	if st.urlFocused && !st.selected {
+		let px = x + ui.Width(st.urlEdit.Slice(start, st.caret), ui.MONO)
+		if px < FIELD_X + FIELD_W - 5 {
+			ui.Fill(px, 17, 2, 18, ui.Mint())
+		}
+	}
+	ui.Button(900, 9, 62, ui.NEXT, "", true, st.hover == 900)
+	ui.Fill(0, VIEW_Y1, WIN_W, STATUS_H, ui.Pane())
+	ui.Fill(0, VIEW_Y1, WIN_W, 1, ui.Line())
+	let tls = st.scheme == "https"
+	let note = if tls {
+		ui.Label("未验证证书", "Certificate not verified")
+	} else {
+		"Ctrl+L    Ctrl+S"
+	}
+	ui.TextFit(
+		18,
+		VIEW_Y1 + 4,
+		ChromeHint(st),
+		ui.NORMAL,
+		if st.httpCode == "ERR" {
+			ui.Red()
+		} else {
+			ui.Dim()
+		},
+		737,
+	)
+	ui.Text(
+		WIN_W - 18 - ui.Width(note, ui.NORMAL),
+		VIEW_Y1 + 4,
+		note,
+		ui.NORMAL,
+		if tls { ui.Gold() } else { ui.Dim() },
+	)
+}

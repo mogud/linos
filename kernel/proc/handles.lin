@@ -1,0 +1,65 @@
+// The FAT32 backend exposes 64 one-based, system-wide handles. Keep kernel
+// opens separate and return leaked guest descriptors on any process exit.
+import kernel.abi
+import kernel.arch
+
+unsafe var gFileOwners: Array[U64, 64] = Array.Zero()
+
+fun TrackFile(fd: I64) -> I64 {
+	if fd < 0 {
+		return fd
+	}
+	if fd < 1 || fd > 64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		gFileOwners[fd - 1] = arch.ArchCurrentPid()
+	}
+	fd
+}
+
+fun OwnsFile(fd: I64) -> Bool {
+	let owner = arch.ArchCurrentPid()
+	unsafe {
+		return fd >= 1 && fd <= 64 && owner != 0u64 && gFileOwners[fd - 1] == owner
+	}
+}
+
+fun ReleaseOwnedHandles(pid: U64) {
+	if pid == 0u64 {
+		return
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		var i = 0
+		for i < 64 {
+			if gFileOwners[i] == pid {
+				gFileOwners[i] = 0u64
+				match (*hooks).fsClose {
+					.Some(cb) => {
+						_ = cb(i + 1)
+					}
+					.None => {}
+				}
+			}
+			i += 1
+		}
+		i = 0
+		for i < PIPE_COUNT {
+			if gPipes[i].active && gPipes[i].readOpen && gPipes[i].parentRead == pid {
+				_ = PipeClose(PIPE_HANDLE_BASE + 2 * i)
+			}
+			if gPipes[i].active && gPipes[i].writeOpen && gPipes[i].parentWrite == pid {
+				_ = PipeClose(PIPE_HANDLE_BASE + 2 * i + 1)
+			}
+			i += 1
+		}
+		i = 0
+		for i < MAX_CHILDREN {
+			if gChildren[i].active && gChildren[i].owner == pid {
+				gChildren[i].active = false
+			}
+			i += 1
+		}
+	}
+}

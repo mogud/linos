@@ -292,6 +292,11 @@ fun PreloadEspApps(imageHandle: *CVoid, bsAddr: U64, info: *abi.BootInfo) {
 	if TryLoadEspFile(bsAddr, rootDir, &pFault[0], "FAULT.A", info) {
 		SerialWriteLine("BOOT_PRELOAD: FAULT.A")
 	}
+	// Only the isolated headless test ESP contains this marker.
+	let marker: Array[U16, 16] = [92u16, 65u16, 80u16, 80u16, 83u16, 92u16, 84u16, 69u16, 83u16, 84u16, 46u16, 77u16, 79u16, 68u16, 69u16, 0u16]
+	if TryLoadEspFile(bsAddr, rootDir, &marker[0], "TEST.MODE", info) {
+		SerialWriteLine("BOOT_SELF_TEST")
+	}
 	// Close root dir
 	let closeRoot = ReadU64(rootDir + 16u64) as CFunc[(*CVoid) -> USize]
 	_ = unsafe closeRoot(rootPtr)

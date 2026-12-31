@@ -1,0 +1,375 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import ui
+import std.strings
+
+fun Word(ch: U8) -> Bool {
+	(ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+}
+
+fun Keyword(s: String) -> Bool {
+	s == "fun" || s == "return" || s == "var" || s == "let" || s == "if" || s == "else" ||
+		s == "for" || s == "try" || s == "pub" || s == "import" || s == "unsafe" || s == "struct" ||
+		s == "match" || s == "enum" || s == "def" || s == "in" || s == "as" || s == "defer" ||
+		s == "const" || s == "true" || s == "false" || s == "break" || s == "continue"
+}
+
+fun Token(s: String, start: I64, end: I64) -> struct(I64, U32) {
+	let ch = s.ByteAt(start)
+	var i = start + 1
+	if ch == 47u8 && i < end && s.ByteAt(i) == 47u8 {
+		return .(end, ui.Dim())
+	}
+	if ch == 34u8 || ch == 39u8 {
+		for i < end {
+			let c = s.ByteAt(i)
+			i += 1
+			if c == ch {
+				break
+			}
+			if c == 92u8 && i < end {
+				i += 1
+			}
+		}
+		return .(i, ui.Gold())
+	}
+	if Word(ch) {
+		for i < end && Word(s.ByteAt(i)) {
+			i += 1
+		}
+		if ch >= 48u8 && ch <= 57u8 {
+			return .(i, ui.Mint())
+		}
+		if Keyword(s.Slice(start, i)) {
+			return .(i, ui.Lilac())
+		}
+		if i < end && s.ByteAt(i) == 40u8 {
+			return .(i, ui.Blue())
+		}
+		if ch >= 65u8 && ch <= 90u8 {
+			return .(i, ui.Mint())
+		}
+	}
+	.(i, ui.Ink())
+}
+
+fun PaintLine(a: ^App, start: I64, end: I64, y: I32) {
+	let d = a.doc
+	let s = d.text
+	var i = start
+	var col = 0
+	var change = i
+	var color = ui.Ink()
+	let lo = RangeStart(d)
+	let hi = RangeEnd(d)
+	for i < end && col < d.left + COLS {
+		if i >= change {
+			let .(until, tint) = Token(s, i, end)
+			change = until
+			color = tint
+		}
+		let next = NextChar(s, i)
+		let ch = s.ByteAt(i)
+		let cells = WidthOf(ch, col)
+		if col >= d.left {
+			let x = 78 + ((col - d.left) * 10) as I32
+			if i >= lo && i < hi {
+				ui.Fill(x, y - 2, cells as I32 * 10, 27, ui.Tint(0x29546Au32, 0xB6E4FFu32))
+			}
+			if ch != 9u8 && ch != 32u8 {
+				ui.Text(x, y, s.Slice(i, next), ui.CODE, color)
+			}
+		}
+		col += cells
+		i = next
+	}
+}
+
+fun EditorHeader(a: ^App) {
+	ui.Fill(0, 0, a.w, TOOLBAR, ui.Pane())
+	ui.Fill(0, TOOLBAR - 1, a.w, 1, ui.Line())
+	Tool(a, 10, ui.FILES, ui.Gold())
+	let dir = Parent(a.path)
+	var prefix = dir
+	if prefix.StartsWith("/work/") {
+		prefix = prefix.Slice(6, prefix.Len())
+	}
+	let hint = prefix.Replace("/", "   /   ") + "   /   "
+	let len = ui.Width(hint, ui.NORMAL)
+	ui.TextFit(56, 14, hint, ui.NORMAL, ui.Dim(), 324)
+	let x = if len <= 324 { 56 + len } else { 390i32 }
+	let leaf = Base(a.path) + (if Changed(a.doc) { " *" } else { "" })
+	ui.TextFit(x, 14, leaf, ui.BOLD, ui.Ink(), 574 - x)
+	Tool(a, 590, ui.SAVE, if Changed(a.doc) { ui.Mint() } else { ui.Dim() })
+	Tool(a, 632, ui.COPY, ui.Dim())
+	if !a.doc.ready {
+		ui.Button(682, 10, 100, ui.RELOAD, ui.Label("重试", "Retry"), false, a.hover == 682)
+	} else if a.building {
+		let state = if a.executing {
+			ui.Label("运行中", "Running")
+		} else {
+			ui.Label("编译中", "Building")
+		}
+		ui.Button(682, 10, 100, -1, state, false, false)
+	} else {
+		ui.Button(682, 10, 100, ui.PLAY, ui.Label("运行", "Run"), true, a.hover == 682)
+	}
+}
+
+fun EditorOutput(a: ^App) {
+	ui.Fill(0, OUTPUT, a.w, a.h - OUTPUT, ui.Pane())
+	ui.Fill(0, OUTPUT, a.w, 1, ui.Line())
+	ui.Icon(20, OUTPUT + 10, ui.TERM, ui.Dim())
+	ui.Text(52, OUTPUT + 10, ui.Label("输出", "Output"), ui.BOLD, ui.Ink())
+	let color = if a.error { ui.Red() } else { ui.Mint() }
+	let position = (Row(a.doc.text, a.doc.caret) + 1).ToString() + ":" +
+		(Column(a.doc.text, a.doc.caret) + 1).ToString()
+	ui.Text(145, OUTPUT + 10, position, ui.MONO, ui.Dim())
+	if a.output.Len() > OUT_ROWS {
+		ui.Text(238, OUTPUT + 10, (a.outTop + 1).ToString() + " / " + a.output.Len().ToString(), ui.MONO, ui.Dim())
+		ui.Icon(343, OUTPUT + 10, ui.UP, ui.Dim())
+		ui.Icon(376, OUTPUT + 10, ui.DOWN, ui.Dim())
+	}
+	let status = if a.building {
+		ui.Label("按 Esc 停止", "Esc to stop")
+	} else if a.error {
+		a.message
+	} else if a.hover == 10 {
+		ui.Label("打开文件夹", "Open folder")
+	} else if a.hover == 590 {
+		ui.Label("保存   Ctrl+S", "Save   Ctrl+S")
+	} else if a.hover == 632 {
+		ui.Label("另存为   Ctrl+Shift+S", "Save as   Ctrl+Shift+S")
+	} else if a.hover == 682 && !a.building {
+		ui.Label("保存并运行   F5", "Save and run   F5")
+	} else if a.message != "" {
+		a.message
+	} else if Changed(a.doc) {
+		ui.Label("未保存", "Unsaved")
+	} else {
+		ui.Label("已保存", "Saved")
+	}
+	let start = a.w - 22 - ui.Width(status, ui.NORMAL)
+	let sx = if start < 405 { 405i32 } else { start }
+	ui.TextFit(sx, OUTPUT + 10, status, ui.NORMAL, if a.error { ui.Red() } else { ui.Dim() }, a.w - sx - 18)
+	if a.output.Len() == 0 {
+		let msg = if a.building {
+			"lin build --target x86_64-custom --static " + Project(a.path)
+		} else if a.error {
+			a.message
+		} else {
+			ui.Label("按 F5 编译并运行，或按 Ctrl+S 保存。", "F5 to build and run    Ctrl+S to save")
+		}
+		ui.TextFit(22, OUTPUT + 52, msg, ui.NORMAL, if a.error { ui.Red() } else { ui.Dim() }, a.w - 40)
+		return
+	}
+	var i = 0
+	for i < OUT_ROWS && a.outTop + i < a.output.Len() {
+		let fg = if a.outTop + i == 0 && !a.error {
+			ui.Dim()
+		} else {
+			color
+		}
+		ui.TextFit(22, OUTPUT + 43 + i as I32 * 24, a.output[a.outTop + i], ui.MONO, fg, a.w - 40)
+		i += 1
+	}
+}
+
+fun DrawEditor(a: ^App) {
+	EditorHeader(a)
+	let d = a.doc
+	if !d.ready {
+		EditorOutput(a)
+		return
+	}
+	let row = Row(d.text, d.caret)
+	let col = Column(d.text, d.caret)
+	var start = At(d.text, d.scroll, 0)
+	var i = 0
+	for i < ROWS && start <= d.text.Len() {
+		let n = d.scroll + i
+		let y = 66 + i as I32 * 26
+		let current = row == n
+		if current {
+			ui.Fill(0, y - 1, a.w, 26, ui.Tint(0x182F3Bu32, 0xE5F0F5u32))
+		}
+		if n + 1 == a.errorRow {
+			ui.Fill(0, y - 1, 4, 26, ui.Red())
+		}
+		let label = (n + 1).ToString()
+		ui.Text(54 - label.Len() as I32 * 9, y, label, ui.MONO, if current { ui.Mint() } else { ui.Dim() })
+		let end = LineEnd(d.text, start)
+		PaintLine(a, start, end, y)
+		if current && a.dialog == 0 {
+			ui.Fill(77 + ((col - d.left) * 10) as I32, y + 2, 2, 21, ui.Mint())
+		}
+		start = end + 1
+		i += 1
+	}
+	EditorOutput(a)
+}
+
+fun ReloadSource(a: ^App) {
+	if Changed(a.doc) {
+		Message(a, ui.Label("请先保存改动", "Save changes before reloading"), true)
+		return
+	}
+	ResetOutput(a)
+	a.doc.ready = false
+	ReadSource(a)
+}
+
+fun RunAction(a: ^App) {
+	if !a.doc.ready {
+		ReloadSource(a)
+		return
+	}
+	ResetOutput(a)
+	a.building = true
+	a.redraw = true
+}
+
+fun ScrollOutput(a: ^App, delta: I64) {
+	let max = a.output.Len() - OUT_ROWS
+	if max > 0 {
+		a.outTop = Bound(a.outTop + delta, 0, max)
+	}
+}
+
+fun EditorKey(a: ^App, e: ui.Event) {
+	let c = e.code
+	let d = a.doc
+	let s = d.text
+	let shift = (e.mods & ui.SHIFT) != 0u32
+	let ctrl = (e.mods & ui.CTRL) != 0u32
+	let old = d.text
+	if c == 0x3Fu32 || (ctrl && e.ch == 10u32) {
+		RunAction(a)
+		return
+	}
+	if ctrl && c == 0x13u32 {
+		ReloadSource(a)
+		return
+	}
+	if ctrl && c == 0x18u32 {
+		OpenFolder(a)
+		return
+	}
+	if !d.ready {
+		return
+	}
+	if c == 0x42u32 {
+		JumpToError(a)
+		return
+	}
+	if c == ui.START {
+		MoveTo(d, if ctrl { 0 } else { LineStart(s, d.caret) }, shift)
+	} else if c == ui.END {
+		MoveTo(d, if ctrl { s.Len() } else { LineEnd(s, d.caret) }, shift)
+	} else if c == ui.LEFT {
+		MoveTo(d, PrevChar(s, d.caret), shift)
+	} else if c == ui.RIGHT {
+		MoveTo(d, NextChar(s, d.caret), shift)
+	} else if c == ui.ARROW_UP {
+		MoveRows(d, -1, shift)
+	} else if c == ui.ARROW_DOWN {
+		MoveRows(d, 1, shift)
+	} else if c == ui.PAGE_UP || c == ui.PAGE_DOWN {
+		let sign = if c == ui.PAGE_UP { -1 } else { 1 }
+		if ctrl {
+			ScrollOutput(a, sign * OUT_ROWS)
+		} else {
+			MoveRows(d, sign * ROWS, shift)
+		}
+	} else if ctrl {
+		if c == 0x1Eu32 {
+			d.anchor = 0
+			MoveTo(d, s.Len(), true)
+		}
+		if c == 0x1Fu32 {
+			if shift {
+				OpenDialog(a, SAVE_AS)
+			} else {
+				_ = Save(a, a.path, false)
+			}
+		}
+		if c == 0x2Cu32 || c == 0x15u32 {
+			Undo(d, c == 0x15u32 || shift)
+		}
+		if (c == 0x2Eu32 || c == 0x2Du32) && d.caret != d.anchor {
+			d.clip = s.Slice(RangeStart(d), RangeEnd(d))
+			if c == 0x2Du32 {
+				Insert(d, "")
+			}
+		}
+		if c == 0x2Fu32 && d.clip != "" {
+			Insert(d, d.clip)
+		}
+	} else if e.ch == 8u32 {
+		Erase(d, true)
+	} else if c == ui.DELETE {
+		Erase(d, false)
+	} else if e.ch == 10u32 {
+		Insert(d, Indent(d))
+	} else if c == 0x0Fu32 {
+		Insert(d, "    ")
+	} else if e.ch >= 32u32 && e.ch < 127u32 {
+		Insert(d, Ascii(e.ch))
+	}
+	if d.text != old {
+		ResetOutput(a)
+	}
+}
+
+fun EditorMouse(a: ^App, e: ui.Event) {
+	let x = e.x
+	let y = e.y
+	if e.kind == ui.RELEASE {
+		a.dragging = false
+		return
+	}
+	if e.kind == ui.PRESS && y < TOOLBAR {
+		if x < 55 {
+			OpenFolder(a)
+		}
+		if x >= 590 && x < 628 {
+			_ = Save(a, a.path, false)
+		}
+		if x >= 632 && x < 670 && a.doc.ready {
+			OpenDialog(a, SAVE_AS)
+		}
+		if x >= 682 && x < 782 {
+			RunAction(a)
+		}
+		return
+	}
+	if !a.doc.ready {
+		return
+	}
+	if y >= OUTPUT && e.kind == ui.PRESS {
+		if y < OUTPUT + 40 {
+			if x >= 335 && x < 370 {
+				ScrollOutput(a, -1)
+			}
+			if x >= 370 && x < 406 {
+				ScrollOutput(a, 1)
+			}
+		} else {
+			JumpToError(a)
+		}
+		return
+	}
+	if y < TOOLBAR || y >= OUTPUT {
+		return
+	}
+	let d = a.doc
+	if e.kind == ui.PRESS {
+		a.dragging = true
+	}
+	if !a.dragging {
+		return
+	}
+	let row = d.scroll + Bound(((y - 65) / 26) as I64, 0, ROWS - 1)
+	let col = d.left + Bound(((x - 73) / 10) as I64, 0, COLS)
+	MoveTo(d, At(d.text, row, col), e.kind != ui.PRESS || (e.mods & ui.SHIFT) != 0u32)
+}

@@ -1,7 +1,7 @@
 // SYSCALL/SYSRET MSR setup, PerCpu GS struct, @Naked SyscallEntry, and
 // linos_syscall_dispatch (SysV64 ABI) covering Tier 0 PAL (0..9),
 // Tier 1 FS PAL (10..20), Tier 1 Process PAL (21..29), cpu_count (32),
-// and OS Window ABI (64..69).
+// and OS Window ABI (64..70).
 
 import core.ffi { CFunc }
 import core.mem
@@ -173,6 +173,10 @@ pub fun ArchSetKernelRsp(rsp: U64) {
 
 pub fun ArchGetKernelRsp() -> U64 {
 	unsafe gPerCpu.kernelRsp
+}
+
+pub fun ArchCurrentPid() -> U64 {
+	unsafe gPerCpu.currentPid
 }
 
 pub fun ArchSetCurrentPid(pid: U64) {
@@ -823,7 +827,7 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 					}
 				}
 			}
-		// --- OS Window ABI (64..69) ---
+		// --- OS Window ABI (64..70) ---
 		} else if nr == abi.SYS_OS_WIN_CREATE {
 			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
 				ret = abi.LIN_PAL_ERR_INVALID
@@ -893,6 +897,15 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 					ret = abi.LIN_PAL_ERR_UNSUPPORTED
 				}
 			}
+		} else if nr == abi.SYS_OS_WIN_OPEN {
+			if a3 == 0u64 || a3 > 240u64 || !mm.VmmIsUserRangeMapped(cr3, a2, a3, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.winOpen {
+					.Some(cb) => { ret = cb(a0 as I64, a1 as I32, a2 as *U8, a3) as I64 }
+					.None => { ret = abi.LIN_PAL_ERR_UNSUPPORTED }
+				}
+			}
 		} else if nr == abi.SYS_OS_WIN_GET_SCREEN_INFO {
 			if !mm.VmmIsUserRangeMapped(cr3, a0, SizeOf[abi.ScreenInfo]() as U64, true) {
 				ret = abi.LIN_PAL_ERR_INVALID
@@ -909,6 +922,7 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 		}
 
 		(*frame).rax = ret as U64
+		ArchCheckSlice()
 	}
 }
 

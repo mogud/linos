@@ -1,0 +1,18 @@
+import std.strings
+
+// Never use a URL as a path. Keep only a short ASCII basename, dropping the
+// query, fragment, path components, encoded separators, drive names and devices.
+fun DownloadName(url: String) -> String {
+	let path = StripQuery(StripUrlFragment(url))
+	let leaf = path.Slice((path.LastIndexOf("/") ?? -1) + 1, path.Len())
+	if leaf == "" || leaf.StartsWith(".") || leaf.EndsWith(".") || leaf.Len() > 96 {
+		return "page.html"
+	}
+	for b in leaf.Bytes() {
+		if (b < 65u8 || b > 90u8) && (b < 97u8 || b > 122u8) && (b < 48u8 || b > 57u8) &&
+				b != 45u8 && b != 46u8 && b != 95u8 {
+			return "page.html"
+		}
+	}
+	leaf
+}

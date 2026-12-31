@@ -1,0 +1,287 @@
+// "Stillwater" is rendered only on the build host. The compositor just copies
+// the finished image. Coordinates here are in the native 1280 x 800 GOP mode.
+import core.math
+import ui
+
+const W: I64 = 1280
+const H: I64 = 800
+const SHORE: I64 = 567
+
+fun Noise(n: I64) -> I64 {
+	let a = (n * 42973 + 32009) % 1048573
+	(a * a * 31337 + 103) % 65521
+}
+
+fun Mix(a: U32, b: U32, portion: F64) -> U32 {
+	if portion < 0.0 {
+		return a
+	}
+	if portion > 1.0 {
+		return b
+	}
+	ui.Blend(a, b, (portion * 255.0) as U32)
+}
+
+fun Dot(im: List[U32], x: I64, y: I64, color: U32, opacity: U32) {
+	if x < 0 || x >= W || y < 0 || y >= H {
+		return
+	}
+	let p = y * W + x
+	im[p] = ui.Blend(im[p], color, opacity)
+}
+
+fun Streak(im: List[U32], x: I64, y: I64, length: I64, color: U32, alpha: U32) {
+	var i = 0
+	for i < length {
+		Dot(im, x + i, y, color, if i == 0 || i + 1 == length {
+			alpha / 2u32
+		} else {
+			alpha
+		})
+		i += 1
+	}
+}
+
+fun Sky(im: List[U32], day: Bool) {
+	let top = if day { 0x75B8D2u32 } else { 0x08182Fu32 }
+	let bottom = if day { 0xFBE4C3u32 } else { 0x407D94u32 }
+	let halo = if day { 0xFFE3A6u32 } else { 0xFFB770u32 }
+	let sun = if day { 0xFFF9DAu32 } else { 0xFFD08Fu32 }
+	var y = 0
+	for y < H {
+		let dy = (y - 211) as F64
+		let col = Mix(top, bottom, y as F64 / 520.0)
+		var x = 0
+		for x < W {
+			let dx = (x - 1026) as F64
+			let d = math.Sqrt(dx * dx + dy * dy)
+			let t = if d > 338.0 { 0.0 } else { 1.0 - d / 338.0 }
+			let glow = Mix(col, halo, 0.79 * t * t)
+			im.Push(Mix(glow, sun, 67.6 - d))
+			x += 1
+		}
+		y += 1
+	}
+	var i = 1
+	for !day && i < 225 {
+		let x = Noise(i) % W
+		let sy = 36 + Noise(i + 511) % 295
+		let a = (Noise(i + 811) % 130 + 30) as U32
+		if x < 855 || x > 1190 || sy < 95 {
+			Dot(im, x, sy, 0xFFFFEEu32, a)
+			if i % 13 == 0 {
+				Streak(im, x - 2, sy, 5, 0xFFF1C6u32, 70u32)
+				Dot(im, x, sy - 1, 0xFFF2D3u32, 92u32)
+				Dot(im, x, sy + 1, 0xFFF2D3u32, 92u32)
+			}
+		}
+		i += 1
+	}
+	i = 1
+	for i < 36 {
+		let x = Noise(i + 321) % W
+		let sy = 127 + Noise(i + 51) % 196
+		let len = 11 + Noise(i) % 133
+		let a = (if x > 790 { 117 } else { 59 }) as U32
+		Streak(im, x, sy, len, sun, a)
+		if i % 3 == 0 {
+			Streak(im, x + len / 2, sy + 6, len / 3, sun, a)
+		}
+		i += 1
+	}
+}
+
+// Interpolate the hand-placed ridge, with finer crags between the peaks.
+fun Profile(points: List[I64], x: I64) -> F64 {
+	var i = 2
+	for i < points.Len() - 2 && points[i] < x {
+		i += 2
+	}
+	let t = (x - points[i - 2]) as F64 / (points[i] - points[i - 2]) as F64
+	points[i - 1] as F64 + (points[i + 1] - points[i - 1]) as F64 * t
+}
+
+fun Pine(im: List[U32], cx: I64, base: I64, h: I64, color: U32) {
+	var y = 0
+	for y < h {
+		let tier = y * 6 / h
+		let f = (y * 6 % h) as F64 / h as F64
+		let width = (1.0 + tier as F64 * 0.48) * h as F64 * (0.017 + 0.032 * f)
+		var x = -(width as I64) - 1
+		for x <= width as I64 + 1 {
+			let ix = cx + x
+			let dist = if x < 0 { -x } else { x }
+			let k = width - dist as F64 + 0.5
+			if k > 0.0 {
+				let a = if k >= 1.0 { 255u32 } else { (k * 255.0) as U32 }
+				Dot(im, ix, base - h + y + dist / 3, color, a)
+			}
+			x += 1
+		}
+		y += 1
+	}
+}
+
+fun Ridge(im: List[U32], points: List[I64], color: U32, shade: U32, end: I64, trees: I64) {
+	var x = 0
+	for x < W {
+		let xf = x as F64
+		let ripple = 2.2 * math.Sin(xf / 10.9) + 1.6 * math.Cos(xf / 4.1) + math.Sin(xf / 2.3)
+		let line = Profile(points, x) + (if trees > 0 { 0.0 } else { ripple })
+		var y = line as I64
+		let from = y
+		for y < end {
+			let c = Mix(color, shade, (y - from) as F64 / 180.0)
+			let k = if y == from {
+				((1.0 - line + from as F64) * 255.0) as U32
+			} else {
+				255u32
+			}
+			Dot(im, x, y, c, k)
+			y += 1
+		}
+		if trees > 0 && x % (1 + trees / 10) == 0 && from < end && from > 0 {
+			let h = 3 + Noise(x + 123 + trees) % trees
+			Pine(im, x, from + h / 5, h, color)
+		}
+		x += 1
+	}
+}
+
+fun Lake(im: List[U32], day: Bool) {
+	let base = if day { 0x77AEBAu32 } else { 0x0D3847u32 }
+	let glint = if day { 0xFFE6BDu32 } else { 0xFFC280u32 }
+	var y = SHORE
+	for y < H {
+		let depth = y - SHORE
+		let wave = Noise(y + 350) % 21 - 10
+		let opacity = 0.30 + depth as F64 / 350.0
+		var x = 0
+		for x < W {
+			let srcX = x + wave
+			let sx = if srcX < 0 || srcX >= W { x } else { srcX }
+			let c = Mix(im[(SHORE - depth - 1) * W + sx], base, opacity)
+			let dx = (x - 1026 - wave * 3) as F64 / (93.0 + depth as F64 * 0.35)
+			im[y * W + x] = Mix(c, glint, (1.0 - dx * dx) * 0.19)
+			x += 1
+		}
+		y += 1
+	}
+	var i = 1
+	for i < 1950 {
+		let x = Noise(i * 7) % W
+		let sy = SHORE + Noise(i * 37) % (H - SHORE)
+		let warm = x > 970 && x < 1065
+		let color = if warm { glint } else { 0xAFF6EFu32 }
+		let a = if warm { 132u32 } else { 29u32 }
+		Streak(im, x, sy, 3 + Noise(i * 3) % 31, color, a)
+		i += 1
+	}
+}
+
+fun Traces(im: List[U32], day: Bool) {
+	let ink = if day { 0xC7FFEAu32 } else { 0x52EFCDu32 }
+	var x = 0
+	for x < W {
+		var i = 0
+		for i < 13 {
+			let v = x as F64 / 162.0
+			let phase = i as F64 * 0.022
+			let y = 677.0 + i as F64 * 6.7 - 53.0 * math.Cos(v + phase) - 11.0 * math.Sin(v / 1.37)
+			let iy = y as I64
+			let a = (104.0 - i as F64 * 5.0) * (1.0 - x as F64 / W as F64)
+			let frac = y - iy as F64
+			Dot(im, x, iy, ink, (a * (1.0 - frac)) as U32)
+			Dot(im, x, iy + 1, ink, (a * frac) as U32)
+			i += 1
+		}
+		x += 1
+	}
+}
+
+// Create both variants from the same scene, keeping the foreground detail subdued.
+fun Landscape(folder: String, day: Bool) {
+	ui.SetLight(day)
+	let im = List[U32].WithCapacity(W * H)
+	Sky(im, day)
+	Ridge(
+		im,
+		[
+			0, 245, 60, 270, 148, 234, 248, 324, 321, 301, 419, 353, 508, 298, 642, 376, 760, 301,
+			810, 324, 889, 243, 970, 302, 1033, 271, 1089, 297, 1210, 222, 1280, 253,
+		],
+		ui.Tint(0x3B6880u32, 0x9ABAC4u32),
+		ui.Tint(0x408199u32, 0xABC6CBu32),
+		SHORE,
+		0,
+	)
+	Ridge(
+		im,
+		[
+			0, 272, 85, 327, 164, 300, 336, 409, 470, 319, 557, 375, 630, 339, 787, 433, 928, 333,
+			990, 359, 1138, 274, 1171, 296, 1236, 252, 1280, 269,
+		],
+		ui.Tint(0x27546Cu32, 0x7BA5B2u32),
+		ui.Tint(0x327284u32, 0x90B3BCu32),
+		SHORE,
+		0,
+	)
+	Ridge(
+		im,
+		[
+			0, 319, 65, 349, 166, 413, 255, 394, 470, 466, 514, 444, 641, 517, 742, 472, 807, 484,
+			977, 375, 997, 394, 1083, 341, 1144, 385, 1237, 308, 1280, 318,
+		],
+		ui.Tint(0x164458u32, 0x558899u32),
+		ui.Tint(0x257181u32, 0x82AFB6u32),
+		SHORE,
+		0,
+	)
+	Ridge(
+		im,
+		[
+			0, 385, 134, 467, 227, 443, 342, 503, 510, 555, 659, 560, 800, 539, 906, 508, 1086, 478,
+			1192, 439, 1280, 379,
+		],
+		ui.Tint(0x133E4Fu32, 0x407D88u32),
+		ui.Tint(0x276275u32, 0x6398A2u32),
+		SHORE,
+		24,
+	)
+	Ridge(
+		im,
+		[0, 397, 71, 460, 107, 434, 331, 516, 575, 580, 794, 597, 1120, 554, 1180, 501, 1280, 452],
+		ui.Tint(0x0D3242u32, 0x2E6976u32),
+		ui.Tint(0x184657u32, 0x558C96u32),
+		SHORE,
+		63,
+	)
+	Lake(im, day)
+	let front = ui.Tint(0x092936u32, 0x245862u32)
+	Ridge(
+		im,
+		[
+			0, 526, 85, 582, 174, 605, 273, 675, 378, 710, 641, 793, 739, 851, 998, 729, 1062, 719,
+			1139, 665, 1236, 621, 1280, 593,
+		],
+		front,
+		ui.Tint(0x081E2Au32, 0x153B49u32),
+		H,
+		96,
+	)
+	Pine(im, 33, 554, 178, front)
+	Pine(im, 92, 610, 159, front)
+	Pine(im, 1260, 643, 169, front)
+	Traces(im, day)
+	let out = List[U8].WithCapacity(W * H * 4)
+	var p = 0
+	for p < im.Len() {
+		let c = im[p]
+		out.Push((c & 255u32) as U8)
+		out.Push(((c >> 8u32) & 255u32) as U8)
+		out.Push((c >> 16u32) as U8)
+		out.Push(0u8)
+		p += 1
+	}
+	Save(folder + (if day { "/day.rgb" } else { "/night.rgb" }), out)
+}

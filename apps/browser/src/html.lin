@@ -1,3 +1,10 @@
+import draw {
+	DecodeUtf8
+	AppendUtf8
+	FontRenderer
+	MeasureCodepointPx
+}
+
 // HTML entity decoder, plain-text layout fallback, and modern dark-mode built-in home page.
 
 /// Decodes an HTML named or numeric entity at `raw[start] == '&'`.

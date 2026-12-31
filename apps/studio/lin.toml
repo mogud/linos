@@ -1,0 +1,9 @@
+[package]
+name = "studio"
+version = "0.1.0"
+entry = "src"
+unsafe = true
+
+[dependencies]
+draw = { path = "../../user/draw" }
+ui = { path = "../../user/ui" }

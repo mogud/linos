@@ -1,0 +1,72 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+import kernel.abi
+import kernel.fs as fat
+
+fun ExpectImageText(t: ^testing.Test, path: String, expected: String) {
+	let p = path.Bytes()
+	let fd = fixed (p) { fat.FsOpen(p.AsPtr(), p.Len() as U64, abi.LIN_PAL_FS_READ) }
+	t.Assert(fd >= 0, path)
+	if fd < 0 {
+		return
+	}
+	var bytes: Array[U8, 4096] = Array.Zero()
+	let n = fat.FsRead(fd, &bytes[0], 4096u64)
+	t.Assert(fat.FsClose(fd) == 0i32, "close")
+	t.Equal(n, expected.Bytes().Len())
+	if n >= 0 {
+		t.Equal(String.FromBytes(bytes[0..n]), expected)
+	}
+}
+
+@Test
+fun TestUpgradeKeepsWorkAndReplacesApps(t: ^testing.Test) {
+	let dir = "build/test_mkfat32_upgrade"
+	_ = fs.RemoveAllForce(dir)
+	let root = dir + "/root"
+	t.Assert(fs.EnsureDir(root + "/work/my long directory").IsOk(), "prepare")
+	t.Assert(fs.EnsureDir(root + "/apps").IsOk(), "prepare apps")
+	let old = dir + "/old.img"
+	let file = "/work/my long directory/hello world.lin"
+	var text = "user edits"
+	for text.Len() < 1500 {
+		text = text + text
+	}
+	t.Assert(fs.WriteText(root + file, text).IsOk(), "edited file")
+	t.Assert(fs.WriteText(root + "/apps/app.a", "old").IsOk(), "old app")
+	t.Assert(fs.WriteText(root + "/notes.txt", "root file").IsOk(), "notes")
+	let initial = match BuildFat32Image(40, root) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e)
+			return
+		}
+	}
+	t.Assert(fs.WriteBytes(old, initial.AsSlice()).IsOk(), "write previous")
+	t.Assert(fs.WriteText(root + file, "seed content").IsOk(), "new seed")
+	t.Assert(fs.WriteText(root + "/work/deleted.txt", "must not return").IsOk(), "seed only")
+	t.Assert(fs.WriteText(root + "/apps/app.a", "updated").IsOk(), "update")
+	t.Assert(fs.Remove(root + "/notes.txt").IsOk(), "unstage user file")
+	let image = match UpgradeImage(40, root, old) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e)
+			return
+		}
+	}
+	fixed (image) {
+		var disk = PreviousDisk{ data: image.AsPtr(); sectors: (image.Len() / 512) as U64 }
+		t.Assert(MountPrevious(&disk), "read upgraded volume")
+		ExpectImageText(t, file, text)
+		ExpectImageText(t, "/notes.txt", "root file")
+		ExpectImageText(t, "/apps/app.a", "updated")
+		let p = "/work/deleted.txt".Bytes()
+		let fd = fixed (p) { fat.FsOpen(p.AsPtr(), p.Len() as U64, abi.LIN_PAL_FS_READ) }
+		t.Assert(fd < 0, "do not re-create removed seed files")
+	}
+	t.Assert(fs.WriteText(old, "invalid").IsOk(), "bad source")
+	t.Assert(UpgradeImage(40, root, old).IsErr(), "refuse invalid source")
+	_ = fs.RemoveAllForce(dir)
+}

@@ -1,0 +1,90 @@
+@file:When(BuildTarget.OS == .Custom)
+
+// LinOS window PAL. Event structure and constants match kernel/abi/types.lin.
+import std.fs
+
+pub const KEY: U32 = 1u32
+pub const MOVE: U32 = 3u32
+pub const PRESS: U32 = 4u32
+pub const RELEASE: U32 = 5u32
+pub const QUIT: U32 = 6u32
+pub const APPEARANCE: U32 = 7u32
+pub const WHEEL: U32 = 8u32
+pub const SHIFT: U32 = 1u32
+pub const CTRL: U32 = 2u32
+pub const ALT: U32 = 4u32
+pub const LEFT: U32 = 0xE04Bu32
+pub const RIGHT: U32 = 0xE04Du32
+pub const ARROW_UP: U32 = 0xE048u32
+pub const ARROW_DOWN: U32 = 0xE050u32
+pub const PAGE_UP: U32 = 0xE049u32
+pub const PAGE_DOWN: U32 = 0xE051u32
+pub const START: U32 = 0xE047u32
+pub const END: U32 = 0xE04Fu32
+pub const DELETE: U32 = 0xE053u32
+
+@ReprC
+pub struct Event {
+	pub kind: U32
+	pub code: U32
+	pub ch: U32
+	pub mods: U32
+	pub x: I32
+	pub y: I32
+	pub reserved0: U32
+	pub reserved1: U32
+}
+
+@Extern("os_win_create")
+pub unsafe fun Create(title: *U8, len: USize, width: I32, height: I32) -> I64
+
+@Extern("os_win_present_xrgb")
+pub unsafe fun Present(id: I64, pixels: *U32, w: I32, h: I32, stride: I32) -> I32
+
+@Extern("os_win_poll_event")
+pub unsafe fun Poll(id: I64, ev: *Event) -> I32
+
+@Extern("os_win_set_title")
+pub unsafe fun SetTitle(id: I64, title: *U8, len: USize) -> I32
+
+@Extern("os_win_destroy")
+pub unsafe fun Destroy(id: I64) -> I32
+
+@Extern("os_win_open")
+unsafe fun Open(id: I64, app: I32, path: *U8, len: USize) -> I32
+
+@Extern("lin_pal_sleep_ns")
+pub unsafe fun Sleep(ns: I64)
+
+pub fun OpenPath(id: I64, app: I32, path: String) -> Bool {
+	fixed (path) {
+		unsafe {
+			return Open(id, app, path.AsPtr(), path.Len() as USize) == 0
+		}
+	}
+}
+
+pub fun LoadAtlas() -> List[U8] {
+	match fs.ReadBytes("/fonts/ui.bin") {
+		.Ok(data) => {
+			return data
+		}
+		.Err(_) => {
+			return []
+		}
+	}
+}
+
+pub fun Appearance(code: U32) {
+	SetLight((code & 1u32) != 0u32)
+	English((code & 2u32) != 0u32)
+}
+
+pub fun Pixels(w: I32, h: I32) -> List[U32] {
+	let n = w as I64 * h as I64
+	let pixels = List[U32].WithCapacity(n)
+	for pixels.Len() < n {
+		pixels.Push(0u32)
+	}
+	pixels
+}

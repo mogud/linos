@@ -1,0 +1,105 @@
+@file:When(BuildTarget.OS == .Custom)
+
+import std.process
+import std.fs
+import std.strings
+import ui
+
+fun Report(a: ^App, msg: String) {
+	AppendOutput(a, msg)
+	Message(a, ui.Label("运行失败", "Run failed"), true)
+	Println("STUDIO_RUN_ERROR " + msg)
+}
+
+fun Stopped(a: ^App) {
+	Message(a, ui.Label("已停止", "Stopped"), false)
+	AppendOutput(a, ui.Label("用户已停止执行。", "Stopped by user."))
+	Println("STUDIO_STOPPED")
+}
+
+fun RunProgram(a: ^App, pixels: *U32) {
+	ResetOutput(a)
+	if !a.path.ToAsciiLower().EndsWith(".lin") {
+		Report(a, ui.Label("请打开 Lin 源文件", "Open a .lin source file"))
+		return
+	}
+	if !fs.Exists("/apps/lin.a") {
+		Report(a, ui.Label("镜像未包含编译器", "The compiler is not installed"))
+		AppendOutput(a, "Set LIN_SYSROOT to the Lin source tree and run just build-all.")
+		return
+	}
+	if !Save(a, a.path, false) {
+		return
+	}
+	let root = Project(a.path)
+	// Choose an unused path for this run and never launch after a failed build.
+	// Different editor windows may compile at the same time.
+	var i = 0
+	var target = "/work/run-" + a.id.ToString() + ".a"
+	for fs.Exists(target) && i < 100 {
+		i += 1
+		target = "/work/run-" + a.id.ToString() + "-" + i.ToString() + ".a"
+	}
+	if fs.Exists(target) {
+		Report(a, "No output path available")
+		return
+	}
+	defer {
+		if fs.Exists(target) {
+			_ = fs.Remove(target)
+		}
+	}
+	var build = process.Command.New("/apps/lin.a")
+	build.Env("LIN_SYSROOT", "/sysroot")
+	build.Arg("build")
+	build.Arg("--target")
+	build.Arg("x86_64-custom")
+	build.Arg("--static")
+	build.Arg(root)
+	build.Arg("-o")
+	build.Arg(target)
+	Println("STUDIO_BUILD " + root)
+	let result = match build.Output() {
+		.Err(e) => {
+			Report(a, e.ToString())
+			return
+		}
+		.Ok(o) => o
+	}
+	if result.status == 130 {
+		Stopped(a)
+		return
+	}
+	if result.status != 0 || !fs.Exists(target) {
+		let out = result.stderr + result.stdout
+		let .(line, col) = Diagnostic(out, a.path)
+		a.errorRow = line
+		a.errorCol = col
+		AppendOutput(a, out)
+		Message(a, ui.Label("编译失败", "Build failed"), true)
+		Println("STUDIO_BUILD_FAILED " + out)
+		JumpToError(a)
+		return
+	}
+	let run = process.Command.New(target)
+	AppendOutput(a, "> run " + target)
+	a.executing = true
+	Render(a, pixels)
+	Println("STUDIO_RUN_START " + target)
+	let output = match run.Output() {
+		.Err(e) => {
+			Report(a, e.ToString())
+			return
+		}
+		.Ok(o) => o
+	}
+	AppendOutput(a, output.stdout)
+	AppendOutput(a, output.stderr)
+	if output.status == 130 {
+		Stopped(a)
+		return
+	}
+	Message(a, ui.Label("退出码 ", "Exit ") + output.status.ToString(), output.status != 0)
+	Println("STUDIO_RUN_EXIT " + output.status.ToString())
+	Println(output.stdout)
+}

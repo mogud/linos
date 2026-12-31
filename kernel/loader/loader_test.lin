@@ -86,8 +86,9 @@ fun CheckAllPalExports(t: ^testing.Test, palImg: *LoadedImage) {
 		"os_win_set_title",
 		"os_win_destroy",
 		"os_win_get_screen_info",
+		"os_win_open",
 	]
-	t.Equal(expected.Len() as I64, 53)
+	t.Equal(expected.Len() as I64, 54)
 	var i = 0
 	for i < expected.Len() {
 		let sym = expected[i]
@@ -98,7 +99,7 @@ fun CheckAllPalExports(t: ^testing.Test, palImg: *LoadedImage) {
 }
 
 fun LoadPalHelper(t: ^testing.Test, outMem: *List[U8], outImg: *LoadedImage) {
-	let palAr = ReadArchive(t, "build/esp/APPS/PAL.A")
+	let palAr = ReadArchive(t, "build/desktop/APPS/PAL.A")
 	var needed: U64 = 0u64
 	fixed (palAr) {
 		needed = LoaderCalcNeededBytes(palAr.AsPtr(), palAr.Len() as U64)
@@ -128,14 +129,14 @@ fun LoadPalHelper(t: ^testing.Test, outMem: *List[U8], outImg: *LoadedImage) {
 		}
 	}
 	t.Equal(rc as I64, LOADER_OK as I64)
-	t.Assert(unsafe (*outImg).exportCount as I64 >= 53, "PAL.A must export at least 53 symbols")
+	t.Assert(unsafe (*outImg).exportCount as I64 >= 54, "PAL.A must export at least 54 symbols")
 	unsafe {
 		*outMem = buf
 	}
 }
 
 @Test
-fun TestLoadsRealPalAWithAll53Exports(t: ^testing.Test) {
+fun TestLoadsRealPalAWithRequiredExports(t: ^testing.Test) {
 	var palBuf: List[U8] = []
 	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
 	LoadPalHelper(t, &palBuf, &palImg)
@@ -172,7 +173,7 @@ fun TestLoadsRealHelloAResolvedAgainstPalA(t: ^testing.Test) {
 	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
 	LoadPalHelper(t, &palBuf, &palImg)
 
-	let appAr = ReadArchive(t, "build/esp/APPS/HELLO.A")
+	let appAr = ReadArchive(t, "build/desktop/APPS/HELLO.A")
 	var needed: U64 = 0u64
 	fixed (appAr) {
 		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)
@@ -440,14 +441,14 @@ fun TestExcessExportsGracefullySkippedWithPriorityRetained(t: ^testing.Test) {
 
 @Test
 fun TestLoadsRealLinTestAIfPresent(t: ^testing.Test) {
-	if !fs.Exists("build/esp/APPS/LIN_TEST.A") {
+	if !fs.Exists("build/desktop/APPS/LIN_TEST.A") {
 		return
 	}
 	var palBuf: List[U8] = []
 	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
 	LoadPalHelper(t, &palBuf, &palImg)
 
-	let linAr = ReadArchive(t, "build/esp/APPS/LIN_TEST.A")
+	let linAr = ReadArchive(t, "build/desktop/APPS/LIN_TEST.A")
 	var needed: U64 = 0u64
 	fixed (linAr) {
 		needed = LoaderCalcNeededBytes(linAr.AsPtr(), linAr.Len() as U64)
@@ -488,7 +489,7 @@ fun TestLoadsRealFaultAResolvedAgainstPalA(t: ^testing.Test) {
 	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
 	LoadPalHelper(t, &palBuf, &palImg)
 
-	let appAr = ReadArchive(t, "build/esp/APPS/FAULT.A")
+	let appAr = ReadArchive(t, "build/desktop/APPS/FAULT.A")
 	var needed: U64 = 0u64
 	fixed (appAr) {
 		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)
@@ -599,7 +600,7 @@ fun TestRejectsCorruptAndInvalidInputs(t: ^testing.Test) {
 	}
 
 	// HELLO.A without resolver -> LOADER_ERR_UNRESOLVED; tiny dst buffer -> LOADER_ERR_NO_SPACE
-	let appAr = ReadArchive(t, "build/esp/APPS/HELLO.A")
+	let appAr = ReadArchive(t, "build/desktop/APPS/HELLO.A")
 	var needed: U64 = 0u64
 	fixed (appAr) {
 		needed = LoaderCalcNeededBytes(appAr.AsPtr(), appAr.Len() as U64)

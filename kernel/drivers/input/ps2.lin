@@ -205,6 +205,18 @@ fun VmmousePollLocked() {
 				}
 				bit = bit << 1u32
 			}
+			// The fourth VMMouse word is a signed vertical scroll delta.
+			let dz = r.edx as U32 as I32
+			if dz != 0 {
+				let wheel = abi.WinEvent {
+					kind: abi.WIN_EVT_WHEEL
+					code: if dz > 0 { 1u32 } else { 0xFFFFFFFFu32 }
+					ch: 0u32; mods: gMods
+					x: gMouseX; y: gMouseY
+					reserved0: gMouseButtons; reserved1: 0u32
+				}
+				PushEventLocked(wheel)
+			}
 			packets += 1i32
 		}
 	}

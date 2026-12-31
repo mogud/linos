@@ -1,5 +1,5 @@
 // Pure-Lin spec-compliant FAT32 disk image builder (`mkfat32`).
-// Usage: mkfat32 <output.img> <size_mib> <src_dir>
+// Usage: mkfat32 <output.img> <size_mib> <src_dir> [previous.img]
 //
 // Produces a superfloppy FAT32 image starting at LBA 0:
 //   - 512B sectors, 32 reserved sectors, 2 FAT copies, root cluster 2
@@ -688,7 +688,7 @@ fun JoinPath(dir: String, name: String) -> String {
 	}
 }
 
-fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: Bool, srcDir: String) -> Unit ! String {
+fun StartDirectory(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: Bool) -> DirWriter ! String {
 	var dw = NewDirWriter(vol, dirClus)
 	if isSubdir {
 		// Write "." and ".." entries; per FAT32 spec, ".." cluster is 0 when parent is root (2).
@@ -697,6 +697,16 @@ fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: B
 		try DirAppendRawEntry(var vol, var dw, MakeShortDirEntry(dot11, ATTR_DIRECTORY, dirClus, 0))
 		let parentRef = if parentClus == ROOT_CLUSTER { 0 } else { parentClus }
 		try DirAppendRawEntry(var vol, var dw, MakeShortDirEntry(dotdot11, ATTR_DIRECTORY, parentRef, 0))
+	}
+	.Ok(dw)
+}
+
+fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: Bool, srcDir: String, upgrading: Bool) -> Unit ! String {
+	var dw = try StartDirectory(var vol, dirClus, parentClus, isSubdir)
+	// /work is seeded once. Later upgrades preserve it as a whole, including deletions.
+	var keepWork = false
+	if upgrading && !isSubdir {
+		keepWork = try CopyPrevious(var vol, var dw, dirClus, "/", 0)
 	}
 	let entriesRes = fs.ListEntries(srcDir)
 	var entries: List[String] = []
@@ -709,7 +719,7 @@ fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: B
 	var i: I64 = 0
 	for i < entries.Len() {
 		let name = entries[i]
-		if name == "." || name == ".." {
+		if name == "." || name == ".." || (keepWork && SameAscii(name, "WORK")) {
 			i += 1
 			continue
 		}
@@ -720,7 +730,7 @@ fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: B
 			.Ok(meta) => {
 				if meta.isDir {
 					let subClus = try AllocCluster(var vol)
-					try PopulateDir(var vol, subClus, dirClus, true, fullPath)
+					try PopulateDir(var vol, subClus, dirClus, true, fullPath, false)
 					try DirAppendNamedEntry(var vol, var dw, name, ATTR_DIRECTORY, subClus, 0)
 				} else if meta.isFile {
 					let readRes = fs.ReadBytes(fullPath)
@@ -741,7 +751,7 @@ fun PopulateDir(var vol: Fat32Volume, dirClus: I64, parentClus: I64, isSubdir: B
 
 pub fun BuildFat32Image(sizeMib: I64, srcDir: String) -> List[U8] ! String {
 	var vol = try NewFat32Volume(sizeMib)
-	try PopulateDir(var vol, ROOT_CLUSTER, 0, false, srcDir)
+	try PopulateDir(var vol, ROOT_CLUSTER, 0, false, srcDir, false)
 	UpdateFsInfo(var vol)
 	.Ok(vol.img)
 }
@@ -766,8 +776,8 @@ fun ParseI64Strict(s: String) -> ?I64 {
 
 pub fun Main() {
 	let args = os.Args()
-	if args.Len() != 4 {
-		Println("usage: mkfat32 <output.img> <size_mib> <src_dir>")
+	if args.Len() != 4 && args.Len() != 5 {
+		Println("usage: mkfat32 <output.img> <size_mib> <src_dir> [previous.img]")
 		os.Exit(2)
 	}
 	let outPath = args[1]
@@ -782,7 +792,11 @@ pub fun Main() {
 	}
 	let srcDir = args[3]
 
-	let imgRes = BuildFat32Image(sizeMib, srcDir)
+	let imgRes = if args.Len() == 5 {
+		UpgradeImage(sizeMib, srcDir, args[4])
+	} else {
+		BuildFat32Image(sizeMib, srcDir)
+	}
 	match imgRes {
 		.Err(msg) => {
 			Println(msg)

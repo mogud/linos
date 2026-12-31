@@ -4,3 +4,6 @@ version = "0.1.0"
 entry = "."
 bare = true
 unsafe = true
+
+[dependencies]
+ui = { path = "../user/ui" }

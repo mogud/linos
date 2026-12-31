@@ -1,0 +1,613 @@
+import kernel.abi
+import kernel.boot
+import kernel.drivers.pci
+import kernel.drivers.timer
+import kernel.fs
+import kernel.gfx
+import kernel.mm
+import ui
+
+const MENU: I32 = 1
+const SETTINGS: I32 = 2
+const TASKS: I32 = 3
+const ABOUT: I32 = 4
+const RESTART: I32 = 5
+const OFF: I32 = 6
+unsafe var gPanel: I32 = 0
+unsafe var gChoice: I32 = -1
+unsafe var gHoverApp: I32 = -1
+unsafe var gPowerFailed: Bool = false
+
+fun AppName(id: I32) -> String {
+	if id == ui.EDIT {
+		return ui.Label("编辑器", "Editor")
+	}
+	if id == ui.SCOPE {
+		return "LinScope"
+	}
+	if id == ui.TERM {
+		return ui.Label("终端", "Terminal")
+	}
+	if id == ui.WEB {
+		return ui.Label("浏览器", "Browser")
+	}
+	if id == ui.FILES {
+		return ui.Label("文件", "Files")
+	}
+	if id == ui.IMAGE {
+		return ui.Label("图片查看器", "Image viewer")
+	}
+	if id == ui.SETTINGS {
+		return ui.Label("桌面设置", "Desktop settings")
+	}
+	if id == ui.TASKS {
+		return ui.Label("任务管理器", "Task manager")
+	}
+	if id == ui.INFO {
+		return ui.Label("关于 LinOS", "About LinOS")
+	}
+	if id == ui.RELOAD {
+		return ui.Label("重新启动", "Restart")
+	}
+	if id == ui.POWER {
+		return ui.Label("关机", "Shut down")
+	}
+	"LinOS"
+}
+
+fun Installed(id: I32) -> Bool {
+	unsafe {
+		if id == ui.SCOPE {
+			return gHasScope
+		}
+		if id == ui.EDIT || id == ui.FILES {
+			return gHasStudio
+		}
+		if id == ui.WEB {
+			return gHasBrowser
+		}
+		id == ui.TERM
+	}
+}
+
+fun AppWindowId(id: I32) -> I32 {
+	if id == ui.TERM {
+		return 0
+	}
+	unsafe {
+		if Role(gFocused) == id {
+			return gFocused
+		}
+		var i = 0
+		for i < MAX_WINDOWS {
+			if gWindows[i].active && gWindows[i].role == id {
+				return i as I32 + 1
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+fun SetPanel(n: I32) {
+	unsafe {
+		if n != 0 && gPointerCapture <= 0 {
+			LeaveClient()
+		}
+		gPanel = n
+		gPowerFailed = false
+		gChoice = -1
+		gNeedRedraw = true
+	}
+}
+
+pub fun WmSettings() {
+	SetPanel(SETTINGS)
+}
+
+pub fun WmTasks() {
+	SetPanel(TASKS)
+}
+
+pub fun WmAbout() {
+	SetPanel(ABOUT)
+}
+
+fun Activate(id: I32, toggle: Bool) {
+	let panel = unsafe gPanel
+	SetPanel(0)
+	if id == ui.BRAND {
+		if panel != MENU {
+			SetPanel(MENU)
+		}
+		return
+	}
+	if id == ui.SETTINGS {
+		if panel != SETTINGS {
+			SetPanel(SETTINGS)
+		}
+		return
+	}
+	if id == ui.INFO {
+		if panel != ABOUT {
+			SetPanel(ABOUT)
+		}
+		return
+	}
+	if id == ui.TASKS {
+		if panel != TASKS {
+			SetPanel(TASKS)
+		}
+		return
+	}
+	if id == ui.RELOAD {
+		SetPanel(RESTART)
+		return
+	}
+	if id == ui.POWER {
+		SetPanel(OFF)
+		return
+	}
+	if !Installed(id) {
+		return
+	}
+	let z = AppWindowId(id)
+	if z >= 0 {
+		if toggle && z == unsafe gFocused {
+			RemoveZ(z)
+		} else {
+			RaiseZ(z)
+		}
+		return
+	}
+	if id == ui.EDIT {
+		QueueLaunch("edit")
+	}
+	if id == ui.FILES {
+		QueueLaunch("files")
+	}
+	if id == ui.WEB {
+		QueueLaunch("browser")
+	}
+	if id == ui.SCOPE {
+		QueueLaunch("scope")
+	}
+}
+
+fun AppWidth() -> I32 {
+	let sw = unsafe gScreenW
+	if sw >= 1024 {
+		return 116
+	}
+	if sw >= 900 {
+		return 100
+	}
+	52
+}
+
+fun BarHit(x: I32, y: I32) -> I32 {
+	if y < 0 || y >= TOP_BAR_H {
+		return -1
+	}
+	if x < 130 {
+		return ui.BRAND
+	}
+	let right = unsafe gScreenW
+	if x >= right - 134 {
+		return ui.INFO
+	}
+	if x >= right - 174 {
+		return ui.SETTINGS
+	}
+	if x >= right - 214 {
+		return ui.TASKS
+	}
+	let width = AppWidth()
+	var left = 150i32
+	var id = 1i32
+	for id <= 5 {
+		if Installed(id) {
+			if x >= left && x < left + width {
+				return id
+			}
+			left += width
+		}
+		id += 1
+	}
+	-1
+}
+
+fun DrawTopBar() {
+	unsafe {
+		let sw = gScreenW
+		ui.Fill(0, 0, sw, TOP_BAR_H, ui.Bar())
+		ui.Fill(0, TOP_BAR_H - 1, sw, 1, ui.Line())
+		if gPanel == MENU || gHoverApp == ui.BRAND {
+			ui.Box(10, 7, 116, 35, 7, ui.Hover())
+		}
+		ui.Icon(21, 12, ui.BRAND, ui.Mint())
+		Label(54, 12, "LinOS", ui.BOLD, ui.Ink())
+		ui.Icon(97, 12, ui.DOWN, ui.Dim())
+		ui.Fill(137, 12, 1, 25, ui.Line())
+		let width = AppWidth()
+		var left = 150i32
+		var id = 1i32
+		for id <= 5 {
+			if Installed(id) {
+				let z = AppWindowId(id)
+				let active = z >= 0 && z == gFocused
+				if active || id == gHoverApp {
+					ui.Box(left + 3, 7, width - 6, 35, 7, ui.Hover())
+				}
+				let name = AppName(id)
+				let face = if active { ui.BOLD } else { ui.NORMAL }
+				let offset = if width > 52 {
+					(width - 30 - ui.Width(name, face)) / 2
+				} else {
+					14i32
+				}
+				ui.Icon(left + offset, 12, id, ui.IconColor(id))
+				if width > 52 {
+					Label(left + offset + 30, 12, name, face, if active { ui.Ink() } else { ui.Dim() })
+				}
+				if z >= 0 && (z != 0 || Visible(0)) {
+					let len = if active { width - 24 } else { 16i32 }
+					ui.Fill(left + (width - len) / 2, TOP_BAR_H - 3, len, 2, if active { ui.Mint() } else { ui.Dim() })
+				}
+				left += width
+			}
+			id += 1
+		}
+		if gHoverApp == ui.TASKS || gPanel == TASKS {
+			ui.Box(sw - 211, 7, 34, 35, 7, ui.Hover())
+		}
+		if gHoverApp == ui.SETTINGS || gPanel == SETTINGS {
+			ui.Box(sw - 171, 7, 34, 35, 7, ui.Hover())
+		}
+		ui.Icon(sw - 206, 12, ui.TASKS, ui.Dim())
+		ui.Icon(sw - 166, 12, ui.SETTINGS, ui.Dim())
+		ui.Icon(sw - 122, 12, ui.NETWORK, if gHasNet { ui.Mint() } else { ui.Red() })
+		var up: Array[U8, 8] = Array.Zero()
+		FormatUptime(timer.TimerGetSeconds(), &up[0])
+		LabelBytes(sw - 89, 12, &up[0], 8, ui.MONO, ui.Ink(), 80)
+		gfx.GfxMarkDirty(0, 0, sw, TOP_BAR_H)
+	}
+}
+
+fun MenuItem(row: I32) -> I32 {
+	var i = 0i32
+	var id = 1i32
+	for id <= 5 {
+		if Installed(id) {
+			if row == i {
+				return id
+			}
+			i += 1
+		}
+		id += 1
+	}
+	if row == i {
+		return ui.TASKS
+	}
+	if row == i + 1 {
+		return ui.SETTINGS
+	}
+	if row == i + 2 {
+		return ui.INFO
+	}
+	if row == i + 3 {
+		return ui.RELOAD
+	}
+	if row == i + 4 {
+		return ui.POWER
+	}
+	-1
+}
+
+fun TaskAt(row: I32) -> I32 {
+	if row == 0 {
+		return 0
+	}
+	var n = 1i32
+	var i = 0
+	for i < MAX_WINDOWS {
+		if unsafe gWindows[i].active {
+			if n == row {
+				return i as I32 + 1
+			}
+			n += 1
+		}
+		i += 1
+	}
+	-1
+}
+
+fun CountRows() -> I32 {
+	let panel = unsafe gPanel
+	if panel == SETTINGS {
+		return 4
+	}
+	if panel == ABOUT {
+		return 5
+	}
+	if panel == RESTART || panel == OFF {
+		return 2
+	}
+	var n = 0i32
+	if panel == TASKS {
+		for TaskAt(n) >= 0 {
+			n += 1
+		}
+	} else {
+		for MenuItem(n) >= 0 {
+			n += 1
+		}
+	}
+	n
+}
+
+fun PanelLeft() -> I32 {
+	if unsafe gPanel == MENU {
+		return 12
+	}
+	unsafe gScreenW - 372
+}
+
+fun PanelRow(x: I32, y: I32) -> I32 {
+	let dx = x - PanelLeft()
+	if dx < 0 || dx >= 360 || y < 108 {
+		return -1
+	}
+	let row = (y - 108) / 40
+	if row >= CountRows() {
+		return -1
+	}
+	row
+}
+
+fun Number(x: I32, y: I32, num: U64, color: U32) {
+	var s: Array[U8, 20] = Array.Zero()
+	var n = num
+	var pos = 20
+	for pos == 20 || n > 0u64 {
+		pos -= 1
+		s[pos] = (n % 10u64 + 48u64) as U8
+		n /= 10u64
+	}
+	unsafe {
+		LabelBytes(x, y, &s[pos], 20 - pos, ui.MONO, color, 180)
+	}
+}
+
+fun DrawSetting(x: I32, y: I32, row: I32) {
+	unsafe {
+		var name = ui.Label("外观", "Appearance")
+		var value = if gLight {
+			ui.Label("浅色", "Light")
+		} else {
+			ui.Label("深色", "Dark")
+		}
+		if row == 1 {
+			name = ui.Label("桌面背景", "Background")
+			value = if gPlain {
+				ui.Label("渐变", "Gradient")
+			} else {
+				ui.Label("静湖", "Stillwater")
+			}
+		}
+		if row == 2 {
+			name = ui.Label("桌面语言", "Desktop language")
+			value = if gEnglish || !ui.HasCjk() {
+				"English"
+			} else {
+				"简体中文"
+			}
+		}
+		if row == 3 {
+			name = ui.Label("启动时打开", "Startup")
+			value = if gBootEditor && gHasStudio {
+				AppName(ui.EDIT)
+			} else {
+				AppName(ui.TERM)
+			}
+		}
+		Label(x + 20, y, name, ui.NORMAL, ui.Ink())
+		let disabled = (row == 2 && !ui.HasCjk()) || (row == 3 && !gHasStudio)
+		Label(x + 314 - ui.Width(value, ui.NORMAL), y, value, ui.NORMAL, if disabled { ui.Dim() } else { ui.Mint() })
+		if !disabled {
+			ui.Icon(x + 320, y, ui.NEXT, ui.Dim())
+		}
+	}
+}
+
+fun DrawAbout(x: I32, y: I32, row: I32) {
+	unsafe {
+		if row == 0 {
+			Label(x + 20, y, "LinOS    x86_64   /   UEFI", ui.BOLD, ui.Ink())
+		}
+		if row == 1 {
+			Label(x + 20, y, ui.Label("屏幕", "Display"), ui.NORMAL, ui.Dim())
+			Number(x + 148, y, gScreenW as U64, ui.Ink())
+			Label(x + 195, y, "x", ui.NORMAL, ui.Dim())
+			Number(x + 216, y, gScreenH as U64, ui.Ink())
+		}
+		if row == 2 {
+			Label(x + 20, y, ui.Label("空闲内存", "Free memory"), ui.NORMAL, ui.Dim())
+			Number(x + 148, y, mm.PmmFreePagesCount() / 256u64, ui.Mint())
+			Label(x + 195, y, "/", ui.NORMAL, ui.Dim())
+			Number(x + 216, y, mm.PmmTotalPagesCount() / 256u64, ui.Ink())
+			Label(x + 278, y, "MiB", ui.NORMAL, ui.Dim())
+		}
+		if row == 3 {
+			Label(x + 20, y, "VirtIO", ui.NORMAL, ui.Dim())
+			Label(x + 148, y, "FAT32", ui.NORMAL, if gHasDisk { ui.Mint() } else { ui.Red() })
+			Label(x + 216, y, "Network", ui.NORMAL, if gHasNet { ui.Mint() } else { ui.Red() })
+		}
+		if row == 4 {
+			Label(x + 20, y, ui.Label("Lin 编译器", "Lin compiler"), ui.NORMAL, ui.Dim())
+			Label(
+				x + 148,
+				y,
+				if gHasCompiler {
+					"/apps/lin.a"
+				} else {
+					ui.Label("未安装", "Not installed")
+				},
+				ui.MONO,
+				ui.Ink(),
+			)
+		}
+	}
+}
+
+fun DrawPanel() {
+	unsafe {
+		if gPanel == 0 {
+			return
+		}
+		let x = PanelLeft()
+		let rows = CountRows()
+		let h = 64 + rows * 40
+		let title = if gPanel == MENU {
+			"LinOS"
+		} else if gPanel == TASKS {
+			AppName(ui.TASKS)
+		} else if gPanel == SETTINGS {
+			AppName(ui.SETTINGS)
+		} else if gPanel == ABOUT {
+			AppName(ui.INFO)
+		} else if gPowerFailed {
+			ui.Label("电源操作失败", "Power action failed")
+		} else {
+			ui.Label("未保存的改动会丢失", "Unsaved changes will be lost")
+		}
+		Shadow(x, 57, 360, h)
+		ui.Box(x, 57, 360, h, 12, ui.Line())
+		ui.Box(x + 1, 58, 358, h - 2, 11, ui.Bar())
+		Label(x + 20, 70, title, ui.BOLD, ui.Ink())
+		if gPanel == SETTINGS && gPrefsFailed {
+			Label(x + 160, 70, ui.Label("设置未保存", "Not saved"), ui.NORMAL, ui.Red())
+		}
+		ui.Icon(x + 314, 70, ui.CLOSE, ui.Dim())
+		ui.Fill(x + 18, 103, 324, 1, ui.Line())
+		var row = 0i32
+		for row < rows {
+			let y = 116 + row * 40
+			if gChoice == row && gPanel != ABOUT {
+				ui.Box(x + 9, y - 6, 342, 36, 7, ui.Hover())
+			}
+			if gPanel == MENU {
+				let id = MenuItem(row)
+				ui.Icon(x + 18, y, id, ui.IconColor(id))
+				Label(x + 54, y, AppName(id), ui.NORMAL, ui.Ink())
+				if id == ui.TERM {
+					Label(x + 304, y, "F1", ui.MONO, ui.Dim())
+				}
+				if id == ui.TASKS {
+					Label(x + 234, y, "Ctrl+Esc", ui.MONO, ui.Dim())
+				}
+				if id == ui.SETTINGS {
+					Label(x + 266, y, "Ctrl+,", ui.MONO, ui.Dim())
+				}
+			} else if gPanel == TASKS {
+				let z = TaskAt(row)
+				let id = Role(z)
+				ui.Icon(x + 18, y, id, ui.IconColor(id))
+				if z > 0 {
+					let i = z as I64 - 1
+					LabelBytes(x + 54, y, &gWindows[i].title[0], gWindows[i].titleLen as I64, ui.BOLD, ui.Ink(), 152)
+					Number(x + 214, y, gWindows[i].owner, ui.Dim())
+				} else {
+					WindowTitle(z, x + 54, y, 152, ui.Ink())
+				}
+				if !Visible(z) {
+					ui.Icon(x + 260, y, ui.RESTORE, ui.Gold())
+				}
+				if z == gFocused {
+					ui.Icon(x + 260, y, ui.CHECK, ui.Mint())
+				}
+				ui.Icon(x + 312, y, ui.CLOSE, ui.Dim())
+			} else if gPanel == SETTINGS {
+				DrawSetting(x, y, row)
+			} else if gPanel == ABOUT {
+				DrawAbout(x, y, row)
+			} else {
+				let cmd = if gPanel == RESTART {
+					ui.RELOAD
+				} else {
+					ui.POWER
+				}
+				Label(
+					x + 20,
+					y,
+					if row == 0 {
+						ui.Label("取消", "Cancel")
+					} else {
+						AppName(cmd)
+					},
+					ui.BOLD,
+					if row == 0 { ui.Ink() } else { ui.Red() },
+				)
+			}
+			row += 1
+		}
+	}
+}
+
+fun CommitRow(row: I32, close: Bool) {
+	unsafe {
+		if row < 0 || row >= CountRows() {
+			SetPanel(0)
+			return
+		}
+		if gPanel == MENU {
+			Activate(MenuItem(row), false)
+			return
+		}
+		if gPanel == TASKS {
+			let z = TaskAt(row)
+			SetPanel(0)
+			if z >= 0 {
+				RaiseZ(z)
+				if close {
+					CloseWindow(z)
+				}
+			}
+			return
+		}
+		if gPanel == SETTINGS {
+			if row == 0 {
+				gLight = !gLight
+			}
+			if row == 1 {
+				gPlain = !gPlain
+			}
+			if row == 2 && ui.HasCjk() {
+				gEnglish = !gEnglish
+			}
+			if row == 3 && gHasStudio {
+				gBootEditor = !gBootEditor
+			}
+			SavePreferences()
+			return
+		}
+		if (gPanel == RESTART || gPanel == OFF) && row == 1 {
+			if gHasDisk && fs.FsSync(0) != 0i32 {
+				boot.SerialWriteLine("LINOS_POWER_SYNC_FAILED")
+				gPowerFailed = true
+			} else if gPanel == RESTART {
+				boot.SerialWriteLine("LINOS_RESTART")
+				boot.IoOut8(0x64u16, 0xFEu8)
+			} else {
+				boot.SerialWriteLine("LINOS_SHUTDOWN")
+				gPowerFailed = !pci.PciRequestPowerOff()
+			}
+			if gPowerFailed {
+				gChoice = 0
+				gNeedRedraw = true
+				return
+			}
+		}
+		SetPanel(0)
+	}
+}

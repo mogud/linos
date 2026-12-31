@@ -1,5 +1,5 @@
 // LinOS M3 Ring 3 concurrency test (`THREAD_TEST.A`).
-// Built with: lin build --target x86_64-custom --static -P pal_threads=true apps/thread_test -o build/esp/APPS/THREAD_TEST.A
+// Built with: lin build --target x86_64-custom --static -P pal_threads=true apps/thread_test -o build/desktop/APPS/THREAD_TEST.A
 // Exercises @ThreadLocal (slot 0 TLS, zero PT_TLS), spawn, Channel[I64], and Mutex[I64].
 
 @ThreadLocal

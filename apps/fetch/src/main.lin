@@ -1,5 +1,5 @@
 // LinOS Wave 4 (M4) CLI HTTP/HTTPS downloader (`FETCH.A`).
-// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/fetch -o build/esp/APPS/FETCH.A
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/fetch -o build/desktop/APPS/FETCH.A
 //
 // Usage: fetch <url> [-o <path>] [--insecure|-k]
 
@@ -71,6 +71,9 @@ pub fun Main() {
 		os.Exit(1)
 	}
 
+	if insecure && StrStartsWithCI(url, "https:") {
+		Eprintln("fetch: TLS certificate verification unavailable on LinOS")
+	}
 	let resp = match HttpGet(url, insecure) {
 		.Ok(r) => r
 		.Err(e) => {

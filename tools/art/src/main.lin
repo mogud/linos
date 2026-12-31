@@ -1,0 +1,138 @@
+// Host-side rasterizer. No host fonts, vector parsers or floating point in the compositor.
+import std.fs
+import std.os
+import draw { Font; FontOptions; DecodeUtf8 }
+import ui
+
+fun Save(path: String, data: List[U8]) {
+	match fs.WriteBytes(path, data[0..data.Len()]) {
+		.Err(e) => {
+			Println(e.ToString())
+			os.Exit(1)
+		}
+		.Ok(_) => {
+			Println("art: " + path + " (" + data.Len().ToString() + " bytes)")
+		}
+	}
+}
+
+fun Die(msg: String) {
+	Println("art: " + msg)
+	os.Exit(1)
+}
+
+fun LoadFont(path: String) -> ?Font {
+	match fs.ReadBytes(path) {
+		.Err(_) => {
+			return .None
+		}
+		.Ok(data) => {
+			match Font.Parse(data, FontOptions{ maxGlyphBitmapPx: 64 }) {
+				.Ok(face) => {
+					return .Some(face)
+				}
+				.Err(_) => {
+					return .None
+				}
+			}
+		}
+	}
+}
+
+fun Tile(out: List[U8], cp: I64, face: Font, em: F64, advance: I64) {
+	let k = out.Len()
+	for out.Len() < k + ui.RECORD {
+		out.Push(0u8)
+	}
+	out[k] = (cp & 255) as U8
+	out[k + 1] = (cp >> 8) as U8
+	match face.RasterizeCodepoint(cp as U32, em) {
+		.Err(_) => {
+			Die("Cannot rasterize character " + cp.ToString())
+		}
+		.Ok(g) => {
+			out[k + 2] = (if advance > 0 { advance } else { g.advancePx }) as U8
+			var i = 0
+			for i < g.coverage.Len() {
+				let x = i % g.width + g.left + 2
+				let y = i / g.width - g.top + 17
+				if x >= 0 && y >= 0 && x < 24 && y < 24 {
+					out[k + 4 + y * 24 + x] = g.coverage[i]
+				}
+				i += 1
+			}
+		}
+	}
+}
+
+fun Ascii(out: List[U8], path: String, em: F64, advance: I64) {
+	match LoadFont(path) {
+		.Some(font) => {
+			var cp = 32
+			for cp <= 126 {
+				Tile(out, cp, font, em, advance)
+				cp += 1
+			}
+		}
+		.None => {
+			Die("Expected a readable TrueType font at " + path)
+		}
+	}
+}
+
+fun Labels(out: List[U8], face: Font, path: String) {
+	match fs.ReadBytes(path) {
+		.Err(_) => {
+			Die("Could not read label list")
+		}
+		.Ok(bytes) => {
+			var pos = 0
+			var last = 0
+			for pos < bytes.Len() {
+				let .(cp, end) = DecodeUtf8(bytes[0..bytes.Len()], pos)
+				pos = end
+				if cp >= 0x3000u32 && cp <= 0xFFFFu32 && cp != 0xFEFFu32 && cp as I64 > last {
+					Tile(out, cp as I64, face, 16.0, 16)
+					last = cp as I64
+				}
+			}
+		}
+	}
+}
+
+pub fun Main() {
+	let args = os.Args()
+	if args.Len() == 3 && args[1] == "landscape" {
+		Landscape(args[2], false)
+		Landscape(args[2], true)
+		return
+	}
+	if args.Len() != 7 {
+		Die("art output.bin ui.ttf bold.ttf mono.ttf cjk.ttf labels.txt | art landscape directory")
+	}
+	let out: List[U8] = [76u8, 85u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	Ascii(out, args[2], 15.0, 0)
+	Ascii(out, args[3], 16.0, 0)
+	Ascii(out, args[4], 18.0, 10)
+	Ascii(out, args[4], 16.0, 9)
+	AddIcons(out)
+	match LoadFont(args[5]) {
+		.Some(face) => {
+			if face.GlyphId(0x4E2Du32) != 0u32 {
+				Labels(out, face, args[6])
+			} else {
+				Println("art: font lacks Chinese glyphs, using English labels")
+			}
+		}
+		.None => {
+			Println("art: no CJK TrueType font, using English labels")
+		}
+	}
+	if out.Len() > ui.MAX_ATLAS {
+		Die("Too many label glyphs")
+	}
+	let count = (out.Len() - 8) / ui.RECORD
+	out[4] = (count & 255) as U8
+	out[5] = (count >> 8) as U8
+	Save(args[1], out)
+}

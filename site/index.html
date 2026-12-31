@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinOS · 用纯 Lin 编写的图形操作系统</title>
+<meta name="description" content="从 UEFI 引导到桌面应用，用纯 Lin 编写的 x86_64 操作系统。在 QEMU 中编辑、编译并运行 Lin 程序，离线浏览本站，或运行 RV32IM 示波器固件。">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="alternate" hreflang="en" href="en.html">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap" id="top">
+  <div class="nav" role="navigation" aria-label="主导航">
+    <a class="brand" href="#top">
+      <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#72efcd" d="M2 17C2 9 8 3 16 3C24 3 30 9 30 17C30 20 28 21 25 21H7C4 21 2 20 2 17Z"/>
+        <path fill="#72efcd" d="M12 23H20L22 27C22 30 10 30 10 27Z"/>
+        <path fill="none" stroke="#092928" stroke-width="2" d="M5 15H11L14 10L18 18L21 14H27"/>
+      </svg>
+      LinOS
+    </a>
+    <div class="links">
+      <a class="optional" href="#compile">编译示例</a>
+      <a href="#start">启动指南</a>
+      <a href="https://github.com/mogud/linos">GitHub ↗</a>
+      <a class="language" lang="en" hreflang="en" aria-label="English" href="en.html">EN</a>
+    </div>
+  </div>
+  <main>
+  <div class="hero">
+    <div>
+      <div class="eyebrow">x86_64 &nbsp; / &nbsp; UEFI</div>
+      <h1>LinOS</h1>
+      <p class="intro">用纯 Lin 编写的图形操作系统</p>
+      <p>从 UEFI 引导到内核、编译器和桌面应用，都用同一门语言。打开编辑器，改一行代码，在系统里直接运行。</p>
+      <div class="actions"><a class="primary" href="#start">在 QEMU 中启动</a><a class="plain" href="#compile">看编译示例 ↓</a></div>
+    </div>
+    <div>
+      <div class="instrument"><a class="shot" href="assets/desktop.png"><img src="assets/desktop.png" width="1280" height="800" alt="LinOS 左侧编辑器输出 Hello, LinOS!，右侧 LinScope 绘制双通道波形与频谱"></a></div>
+      <div class="caption"><span>QEMU 实拍 · 编辑器与 LinScope</span><a href="#system" class="gold">RV32IM &nbsp; / &nbsp; 51.2 kSa/s ↓</a></div>
+    </div>
+  </div>
+  <div id="compile" class="pair">
+    <div>
+      <div class="eyebrow">01 &nbsp; / &nbsp; LIN</div>
+      <h2>在 LinOS 里编译 Lin</h2>
+      <p>打开 <code>/work/hello_self/src/main.lin</code>，修改字符串，按 <code>F5</code>。编辑器保存文件，调用镜像里的 Lin 编译器，构建成功后才运行程序。</p>
+      <p>试试删掉一个括号。编译器返回错误位置时，编辑器会把光标移到出错的那一行。</p>
+      <a href="#shots">查看桌面应用 ↓</a>
+    </div>
+    <div>
+      <pre class="sample"><span class="trace">// main.lin</span>
+<span class="kw">fun</span> <span class="fn">Main</span>() {
+    <span class="fn">Println</span>(<span class="gold">"Hello, LinOS!"</span>)
+}
+
+<span class="result">Hello, LinOS!</span></pre>
+      <p class="footnote">运行示例需要在构建镜像时提供 Lin 源码树。</p>
+    </div>
+  </div>
+  <div id="shots" class="pair">
+    <div>
+      <div class="eyebrow">02 &nbsp; / &nbsp; FILES</div>
+      <h2>把项目留在工作区</h2>
+      <p>在 <code>/work</code> 新建、复制和重命名文件。工作区保存在 FAT32 磁盘上，重启或重建镜像后仍能继续编辑。</p>
+      <a class="shot" href="assets/files.png"><img src="assets/files.png" width="1280" height="800" loading="lazy" alt="浅色桌面上的文件管理器选中了离线主页 index.html"></a>
+    </div>
+    <div>
+      <div class="eyebrow gold">03 &nbsp; / &nbsp; BROWSER</div>
+      <h2>在系统里打开这个网站</h2>
+      <p>点击顶栏的浏览器，打开镜像内同一份网页。HTML、CSS、图片和中英文字形都由 Lin 解析和绘制。</p>
+      <a class="shot" href="assets/browser.png"><img src="assets/browser.png" width="1280" height="800" loading="lazy" alt="LinOS 浏览器正在渲染离线项目主页"></a>
+    </div>
+  </div>
+  <div id="system" class="pair">
+    <div>
+      <div class="eyebrow">04 &nbsp; / &nbsp; KERNEL</div>
+      <h2>从 UEFI 到桌面</h2>
+      <p>固件启动 Lin 内核，内核接管内存、输入和显示。应用在独立地址空间中运行，窗口管理器把各自的画面合成到屏幕上。</p>
+      <p>试试一边看示波器，一边按 <code>F1</code> 打开终端，输入 <code>pwd</code>。它们在同一个虚拟 CPU 上轮流运行。</p>
+      <a href="https://github.com/mogud/linos/tree/main/kernel">阅读内核源码 ↗</a>
+    </div>
+    <div>
+      <div class="eyebrow gold">05 &nbsp; / &nbsp; LINSCOPE</div>
+      <h2>窗口里的 RISC-V 固件</h2>
+      <p>顶栏的 LinScope 运行一份为 RV32IM 编译的示波器固件。虚拟 ADC 生成两路信号，固件绘制波形并计算频谱。</p>
+      <p>在 x86_64 的 LinOS 上，<code>rv32</code> 负责执行这份固件。按 <code>Alt+Enter</code> 查看原始分辨率。</p>
+      <a href="https://github.com/mogud/rv32">rv32 模拟器 ↗</a> &nbsp; &nbsp; <a href="https://github.com/mogud/scope">示波器固件 ↗</a>
+    </div>
+  </div>
+  <div id="start" class="pair">
+    <div>
+      <div class="eyebrow">GET STARTED</div>
+      <h2>从源码启动</h2>
+      <p>宿主使用 Windows、PowerShell、Lin 和 just。WSL 2 内需要 QEMU、OVMF、可用的 KVM 和图形显示环境。</p>
+      <p class="note">将匹配的 <code>lin</code> 源码放在同级目录即可打包编译器。再放入 <code>rv32</code> 和 <code>scope</code>，就能从顶栏启动示波器。</p>
+      <a href="https://github.com/mogud/linos#readme">环境与版本要求 ↗</a>
+    </div>
+    <div>
+      <pre>git clone https://github.com/mogud/linos.git
+cd linos
+just doctor
+just desktop</pre>
+      <p class="footnote">再次启动用 <code>just run</code>。用 <code>just demo</code> 可体验临时工作区，退出后丢弃修改。</p>
+    </div>
+  </div>
+  </main>
+  <div class="end" role="contentinfo">
+    <span>LinOS &nbsp; / &nbsp; x86_64 UEFI</span>
+    <a href="https://github.com/mogud/linos/blob/main/docs/abi.md">系统调用 ↗</a>
+    <a href="https://github.com/linlang-dev/lin">Lin 编程语言 ↗</a>
+    <a href="#top">回到顶部 ↑</a>
+  </div>
+</div>
+</body>
+</html>

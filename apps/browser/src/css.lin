@@ -71,6 +71,7 @@ pub struct ComputedStyle {
 	pub maxWidthPct: F64
 	pub minWidthPx: I32
 	pub heightPx: I32
+	pub heightAuto: Bool = false
 	pub minHeightPx: I32
 	pub marginT: I32
 	pub marginR: I32
@@ -1999,9 +2000,9 @@ fun CssApplyDecl(var st: ComputedStyle, prop: String, val: String, parentFs: I32
 			.None => {}
 		}
 	} else if prop == "height" {
-		if vl == "auto" { st.heightPx = -1i32 } else {
+		if vl == "auto" { st.heightPx = -1i32; st.heightAuto = true } else {
 			match CssEvalLengthPx(val, fs, viewportW, 0.0) {
-				.Some(px) => { st.heightPx = CssRoundPx(px) }
+				.Some(px) => { st.heightPx = CssRoundPx(px); st.heightAuto = false }
 				.None => {}
 			}
 		}

@@ -1,0 +1,25 @@
+import core.mem
+
+// The QEMU pc machine provides a PIIX4 power management function. OVMF
+// programs the PM I/O base, so PM1_CNT need not be at the BIOS default.
+pub fun PciRequestPowerOff() -> Bool {
+	var dev = mem.Uninit[PciDevice]()
+	if !PciFindDevice(0x8086u16, 0x7113u16, &dev) {
+		return false
+	}
+	let pmBase = PciCfgRead32(dev.bus, dev.slot, dev.func, 0x40u8) & 0xFFC0u32
+	let enabled = PciCfgRead8(dev.bus, dev.slot, dev.func, 0x80u8) & 1u8
+	if pmBase == 0u32 || enabled == 0u8 {
+		return false
+	}
+	let pm1Cnt = pmBase as U64 + 4u64
+	// SLP_EN with the QEMU PIIX4 S5 sleep type (0).
+	unsafe {
+		asm(pm1Cnt, "rax", "rdx") {
+			mov rdx, ${pm1Cnt}
+			mov rax, 0x2000
+			out dx, ax
+		}
+	}
+	true
+}

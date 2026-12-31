@@ -1,0 +1,53 @@
+import kernel.abi
+import ui
+
+// A file activation is a single argument to a fixed application. Never pass
+// user-controlled file names through the terminal's command parser.
+unsafe var gOpenPath: Array[U8, 240] = Array.Zero()
+unsafe var gOpenLen: U64 = 0u64
+unsafe var gOpenRole: I32 = 0
+
+pub fun WmWinOpen(win: I64, role: I32, path: *U8, len: U64) -> I32 {
+	let slot = FindWinSlotById(win)
+	if slot < 0 || len == 0u64 || len > 240u64 || path as U64 == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if role != ui.EDIT && role != ui.FILES && role != ui.IMAGE && role != ui.WEB {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		if (role == ui.WEB && !gHasBrowser) || (role != ui.WEB && !gHasStudio) {
+			return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+		if gOpenLen != 0u64 || gFocused != slot as I32 + 1 {
+			return abi.LIN_PAL_ERR_OTHER as I32
+		}
+		if *path != 47u8 {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		var i = 0
+		for i < len as I64 {
+			let c = *(path + i)
+			if c < 32u8 {
+				return abi.LIN_PAL_ERR_INVALID as I32
+			}
+			gOpenPath[i] = c
+			i += 1
+		}
+		gOpenLen = len
+		gOpenRole = role
+	}
+	0i32
+}
+
+pub fun WmPollOpen(path: *U8, app: *I32) -> U64 {
+	unsafe {
+		let len = gOpenLen
+		if len > 0u64 {
+			CopyBytes(path, &gOpenPath[0], len)
+			*app = gOpenRole
+			gOpenLen = 0u64
+		}
+		len
+	}
+}

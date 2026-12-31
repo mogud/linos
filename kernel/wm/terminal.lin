@@ -1,0 +1,282 @@
+import kernel.abi
+import ui
+
+const HISTORY_SIZE: I32 = 24
+const COMMANDS: String = "help ip ls cat cd pwd mkdir rm write run edit files image scope browser fetch lin net_test thread_test hello fault fs_test proc_test mem clear settings tasks about"
+unsafe var gHistory: Array[U8, 3072] = Array.Zero()
+unsafe var gHistoryLen: Array[I32, 24] = Array.Zero()
+unsafe var gHistoryTotal: I32 = 0
+unsafe var gHistoryPos: I32 = 0
+unsafe var gDraft: Array[U8, 128] = Array.Zero()
+unsafe var gDraftLen: I32 = 0
+unsafe var gCaret: I32 = 0
+unsafe var gScroll: I32 = 0
+
+fun QueueLaunch(s: String) {
+	let b = s.Bytes()
+	unsafe {
+		if gCmdReady || b.Len() > 127 {
+			return
+		}
+		var i = 0
+		for i < b.Len() {
+			gCmdBuf[i] = b[i]
+			i += 1
+		}
+		gCmdLen = b.Len() as U64
+		gCmdReady = gCmdLen > 0u64
+	}
+}
+
+fun Remember() {
+	unsafe {
+		let k = (gHistoryTotal % HISTORY_SIZE) as I64
+		CopyBytes(&gHistory[k * 128], &gPromptBuf[0], gPromptLen as U64)
+		gHistoryLen[k] = gPromptLen
+		gHistoryTotal += 1
+		gHistoryPos = 0
+	}
+}
+
+fun Recall(step: I32) {
+	unsafe {
+		let pos = gHistoryPos + step
+		if pos < 0 || pos > gHistoryTotal || pos > HISTORY_SIZE {
+			return
+		}
+		if gHistoryPos == 0 {
+			gDraftLen = gPromptLen
+			CopyBytes(&gDraft[0], &gPromptBuf[0], gPromptLen as U64)
+		}
+		gHistoryPos = pos
+		if pos == 0 {
+			gPromptLen = gDraftLen
+			CopyBytes(&gPromptBuf[0], &gDraft[0], gPromptLen as U64)
+		} else {
+			let k = ((gHistoryTotal - pos) % HISTORY_SIZE) as I64
+			gPromptLen = gHistoryLen[k]
+			CopyBytes(&gPromptBuf[0], &gHistory[k * 128], gPromptLen as U64)
+		}
+		gCaret = gPromptLen
+	}
+}
+
+fun CompleteCommand() {
+	let all = COMMANDS.Bytes()
+	unsafe {
+		if gCaret == 0 || gCaret != gPromptLen {
+			return
+		}
+		var start = 0
+		var first = -1
+		var length = 0
+		var count = 0
+		for start < all.Len() {
+			var end = start
+			for end < all.Len() && all[end] != 32u8 {
+				end += 1
+			}
+			var j = 0
+			for start + j < end && j < gPromptLen as I64 && all[start + j] == gPromptBuf[j] {
+				j += 1
+			}
+			if j == gPromptLen as I64 {
+				if first < 0 {
+					first = start
+					length = end - start
+				} else {
+					for j < length && start + j < end && all[start + j] == all[first + j] {
+						j += 1
+					}
+					length = j
+				}
+				count += 1
+			}
+			start = end + 1
+		}
+		if first < 0 {
+			return
+		}
+		for gPromptLen as I64 < length {
+			gPromptBuf[gPromptLen as I64] = all[first + gPromptLen as I64]
+			gPromptLen += 1
+		}
+		if count == 1 {
+			gPromptBuf[gPromptLen as I64] = 32u8
+			gPromptLen += 1
+		}
+		gCaret = gPromptLen
+	}
+}
+
+fun TermRows() -> I32 {
+	let n = (unsafe gTermH - 62) / 22
+	if n < 1 { 1i32 } else { n }
+}
+
+fun TermHandleKey(ev: abi.WinEvent) {
+	if ev.kind != abi.WIN_EVT_KEY_DOWN {
+		return
+	}
+	let code = ev.code
+	let ch = ev.ch
+	unsafe {
+		gNeedRedraw = true
+		if code == 0xE049u32 || code == 0xE051u32 {
+			let lines = TermRows() - 1
+			gScroll += if code == 0xE049u32 { lines } else { -lines }
+			if gScroll < 0 {
+				gScroll = 0
+			}
+			return
+		}
+		gScroll = 0
+		if (ev.mods & abi.WIN_MOD_CTRL) != 0u32 {
+			if code == 0x26u32 {
+				WmClearTerminal()
+			}
+			if code == 0x16u32 || code == 0x2Eu32 {
+				gCaret = 0
+				gPromptLen = 0
+				gHistoryPos = 0
+			}
+			if code == 0x1Eu32 {
+				gCaret = 0
+			}
+			if code == 0x12u32 {
+				gCaret = gPromptLen
+			}
+			return
+		}
+		if code == 0xE048u32 {
+			Recall(1)
+			return
+		}
+		if code == 0xE050u32 {
+			Recall(-1)
+			return
+		}
+		if code == 0xE04Bu32 && gCaret > 0 {
+			gCaret -= 1
+			return
+		}
+		if code == 0xE04Du32 && gCaret < gPromptLen {
+			gCaret += 1
+			return
+		}
+		if code == 0xE047u32 {
+			gCaret = 0
+			return
+		}
+		if code == 0xE04Fu32 {
+			gCaret = gPromptLen
+			return
+		}
+		if code == 0x0Fu32 {
+			CompleteCommand()
+			return
+		}
+		if ch == 10u32 {
+			if gCmdReady {
+				return
+			}
+			let prompt = b"linos> "
+			var i = 0
+			for i < prompt.Len() {
+				TermPutByte(prompt[i], TERM_TAG_SYS)
+				i += 1
+			}
+			if gPromptLen > 0 {
+				i = 0
+				for i < gPromptLen as I64 {
+					TermPutByte(gPromptBuf[i], TERM_TAG_OUT)
+					i += 1
+				}
+				Remember()
+				gCmdLen = gPromptLen as U64
+				CopyBytes(&gCmdBuf[0], &gPromptBuf[0], gCmdLen)
+				gCmdReady = true
+			}
+			TermNewLine(TERM_TAG_OUT)
+			gPromptLen = 0
+			gCaret = 0
+		} else if ch == 8u32 || code == 0xE053u32 {
+			if ch == 8u32 {
+				if gCaret == 0 {
+					return
+				}
+				gCaret -= 1
+			}
+			if gCaret >= gPromptLen {
+				return
+			}
+			gPromptLen -= 1
+			var j = gCaret as I64
+			for j < gPromptLen as I64 {
+				gPromptBuf[j] = gPromptBuf[j + 1]
+				j += 1
+			}
+		} else if ch >= 32u32 && ch <= 126u32 && gPromptLen < TERM_INPUT_CAP {
+			var j = gPromptLen as I64
+			for j > gCaret as I64 {
+				gPromptBuf[j] = gPromptBuf[j - 1]
+				j -= 1
+			}
+			gPromptBuf[j] = ch as U8
+			gPromptLen += 1
+			gCaret += 1
+		}
+	}
+}
+
+fun DrawTerminalWindow(focus: Bool) {
+	unsafe {
+		let x = gTermX
+		let y = gTermY
+		let w = gTermW
+		let h = gTermH
+		Chrome(0, x, y, w, h, focus)
+		ui.Fill(x, y, w, h, ui.Canvas())
+		let rows = TermRows()
+		let skip = if gTermLineCount > 1 && gTermLens[gTermWriteIdx as I64] == 0u16 {
+			1i32
+		} else {
+			0i32
+		}
+		let n = gTermLineCount - skip
+		let shown = if n > rows { rows } else { n }
+		if gScroll > n - shown {
+			gScroll = n - shown
+		}
+		let first = (gTermWriteIdx - skip - gScroll - shown + 1 + TERM_MAX_LINES) % TERM_MAX_LINES
+		var k = 0i32
+		for k < shown {
+			let i = ((first + k) % TERM_MAX_LINES) as I64
+			let tag = gTermTags[i]
+			let color = if tag == TERM_TAG_ERR {
+				ui.Red()
+			} else if tag == TERM_TAG_SYS {
+				ui.Blue()
+			} else {
+				ui.Ink()
+			}
+			LabelBytes(x + 18, y + 7 + k * 22, &gTermBuf[i * 128], gTermLens[i] as I64, ui.MONO, color, w - 36)
+			k += 1
+		}
+		if n > rows {
+			let len = (h - 64) * rows / n
+			let pos = (h - 64 - len) * (n - rows - gScroll) / (n - rows)
+			ui.Box(x + w - 8, y + 10 + pos, 4, len, 2, ui.Line())
+		}
+		let py = y + h - 35
+		ui.Fill(x, py - 11, w, 1, ui.Line())
+		Label(x + 18, py, "linos>", ui.MONO, ui.Mint())
+		let cols = (w - 110) / 9
+		let start = if gCaret > cols { gCaret - cols } else { 0i32 }
+		LabelBytes(x + 83, py, &gPromptBuf[start as I64], (gPromptLen - start) as I64, ui.MONO, ui.Ink(), w - 97)
+		if focus {
+			ui.Fill(x + 82 + (gCaret - start) * 9, py + 3, 2, 18, ui.Mint())
+		}
+		ClientCorners(x, y, w, h, focus, false)
+	}
+}

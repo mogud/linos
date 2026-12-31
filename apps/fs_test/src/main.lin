@@ -1,5 +1,5 @@
 // LinOS M2 Ring 3 filesystem integration test (`FS_TEST.A`).
-// Built with: lin build --target x86_64-custom --static -P pal_fs=true apps/fs_test -o build/esp/APPS/FS_TEST.A
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true apps/fs_test -o build/desktop/APPS/FS_TEST.A
 
 import std.fs
 
