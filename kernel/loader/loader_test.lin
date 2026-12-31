@@ -290,6 +290,198 @@ fun TestLoadsRealHelloAResolvedAgainstPalA(t: ^testing.Test) {
 	t.Assert(checkedPc32 > 100, "expected >100 verified R_X86_64_PC32 relocations in HELLO.A")
 }
 
+fun PushTestU16(var dst: List[U8], v: U16) {
+	dst.Push((v & 0xFFu16) as U8)
+	dst.Push(((v >> 8u16) & 0xFFu16) as U8)
+}
+
+fun PushTestU32(var dst: List[U8], v: U32) {
+	dst.Push((v & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun PushTestU64(var dst: List[U8], v: U64) {
+	PushTestU32(var dst, (v & 0xFFFFFFFFu64) as U32)
+	PushTestU32(var dst, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+fun AddTestSym(var strtab: List[U8], var symtab: List[U8], name: String, val: U64) {
+	let nOff = strtab.Len() as U32
+	for b in name.Bytes() { strtab.Push(b) }
+	strtab.Push(0u8)
+	PushTestU32(var symtab, nOff)
+	symtab.Push(0x12u8) // STB_GLOBAL | STT_FUNC
+	symtab.Push(0u8)
+	PushTestU16(var symtab, 1u16) // .text
+	PushTestU64(var symtab, val)
+	PushTestU64(var symtab, 0u64)
+}
+
+fun PushTestShdr(
+	var elf: List[U8],
+	nameOff: U32,
+	typ: U32,
+	flags: U64,
+	off: U64,
+	size: U64,
+	link: U32,
+	info: U32,
+	align: U64,
+	ent: U64,
+) {
+	PushTestU32(var elf, nameOff)
+	PushTestU32(var elf, typ)
+	PushTestU64(var elf, flags)
+	PushTestU64(var elf, 0u64)
+	PushTestU64(var elf, off)
+	PushTestU64(var elf, size)
+	PushTestU32(var elf, link)
+	PushTestU32(var elf, info)
+	PushTestU64(var elf, align)
+	PushTestU64(var elf, ent)
+}
+
+@Test
+fun TestExcessExportsGracefullySkippedWithPriorityRetained(t: ^testing.Test) {
+	// Synthesize a minimal GNU ar + ELF64 ET_REL with 270 global symbols:
+	// 267 dummy_NNN symbols followed by lin_rt_init, lin_rt_shutdown, lin_main.
+	var strtab: List[U8] = [0u8]
+	var symtab: List[U8] = []
+	var z = 0
+	for z < 24 { symtab.Push(0u8); z += 1 } // [0] STN_UNDEF
+
+	var i: I64 = 0
+	for i < 267 {
+		AddTestSym(var strtab, var symtab, "dummy_sym_" + i.ToString(), (i as U64) * 4u64)
+		i += 1
+	}
+	AddTestSym(var strtab, var symtab, "lin_rt_init", 0x1000u64)
+	AddTestSym(var strtab, var symtab, "lin_rt_shutdown", 0x1010u64)
+	AddTestSym(var strtab, var symtab, "lin_main", 0x1020u64)
+
+	// .shstrtab: "\0.text\0.symtab\0.strtab\0.shstrtab\0"
+	let shstrStr = "\0.text\0.symtab\0.strtab\0.shstrtab\0"
+	var shstrtab: List[U8] = []
+	for b in shstrStr.Bytes() { shstrtab.Push(b) }
+
+	// Section layout inside ELF:
+	// header (64) | .text (16) | .symtab | .strtab | .shstrtab | shdrs (5 * 64 = 320)
+	let textOff: U64 = 64u64
+	let textSize: U64 = 16u64
+	let symOff: U64 = textOff + textSize
+	let symSize: U64 = symtab.Len() as U64
+	let strOff: U64 = symOff + symSize
+	let strSize: U64 = strtab.Len() as U64
+	let shstrOff: U64 = strOff + strSize
+	let shstrSize: U64 = shstrtab.Len() as U64
+	let shoff: U64 = shstrOff + shstrSize
+
+	var elf: List[U8] = []
+	// ELF64 header
+	elf.Push(0x7Fu8); elf.Push(0x45u8); elf.Push(0x4Cu8); elf.Push(0x46u8)
+	elf.Push(2u8); elf.Push(1u8); elf.Push(1u8)
+	for elf.Len() < 16 { elf.Push(0u8) }
+	PushTestU16(var elf, 1u16)  // ET_REL
+	PushTestU16(var elf, 62u16) // EM_X86_64
+	PushTestU32(var elf, 1u32)  // EV_CURRENT
+	PushTestU64(var elf, 0u64)  // e_entry
+	PushTestU64(var elf, 0u64)  // e_phoff
+	PushTestU64(var elf, shoff) // e_shoff
+	PushTestU32(var elf, 0u32)  // e_flags
+	PushTestU16(var elf, 64u16) // e_ehsize
+	PushTestU16(var elf, 0u16)  // e_phentsize
+	PushTestU16(var elf, 0u16)  // e_phnum
+	PushTestU16(var elf, 64u16) // e_shentsize
+	PushTestU16(var elf, 5u16)  // e_shnum
+	PushTestU16(var elf, 4u16)  // e_shstrndx
+
+	// .text
+	var ti = 0
+	for ti < 16 { elf.Push(0xC3u8); ti += 1 }
+	// .symtab, .strtab, .shstrtab
+	for b in symtab { elf.Push(b) }
+	for b in strtab { elf.Push(b) }
+	for b in shstrtab { elf.Push(b) }
+
+	PushTestShdr(var elf, 0u32, 0u32, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)            // [0] NULL
+	PushTestShdr(var elf, 1u32, 1u32, 6u64, textOff, textSize, 0u32, 0u32, 16u64, 0u64)    // [1] .text
+	PushTestShdr(var elf, 7u32, 2u32, 0u64, symOff, symSize, 3u32, 1u32, 8u64, 24u64)      // [2] .symtab
+	PushTestShdr(var elf, 15u32, 3u32, 0u64, strOff, strSize, 0u32, 0u32, 1u64, 0u64)      // [3] .strtab
+	PushTestShdr(var elf, 23u32, 3u32, 0u64, shstrOff, shstrSize, 0u32, 0u32, 1u64, 0u64)  // [4] .shstrtab
+
+	// Wrap in GNU ar archive
+	var ar: List[U8] = []
+	for b in "!<arch>\n".Bytes() { ar.Push(b) }
+	let szStr = elf.Len().ToString()
+	var hdr = "many.o/         0           0     0     100644  " + szStr
+	for hdr.Len() < 58 { hdr = hdr + " " }
+	hdr = hdr + "`\n"
+	for b in hdr.Bytes() { ar.Push(b) }
+	for b in elf { ar.Push(b) }
+	if (elf.Len() & 1) != 0 { ar.Push(0x0Au8) }
+
+	var scratch: List[U8] = []
+	var si = 0
+	for si < 8192 { scratch.Push(0u8); si += 1 }
+	var img: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	fixed (ar) {
+		fixed (scratch) {
+			let rc = LoaderLoadEtRel(ar.AsPtr(), ar.Len() as U64, scratch.AsPtr(), scratch.Len() as U64, TEST_APP_BASE, .None, (0u64 as *CVoid), &img)
+			t.Equal(rc as I64, LOADER_OK as I64)
+		}
+	}
+	t.Equal(img.exportCount as I64, LOADER_MAX_EXPORTS)
+	t.Equal(LoaderFindExportStr(&img, "lin_rt_init") as I64, (TEST_APP_BASE + 0x1000u64) as I64)
+	t.Equal(LoaderFindExportStr(&img, "lin_rt_shutdown") as I64, (TEST_APP_BASE + 0x1010u64) as I64)
+	t.Equal(LoaderFindExportStr(&img, "lin_main") as I64, (TEST_APP_BASE + 0x1020u64) as I64)
+}
+
+@Test
+fun TestLoadsRealLinTestAIfPresent(t: ^testing.Test) {
+	if !fs.Exists("build/esp/APPS/LIN_TEST.A") {
+		return
+	}
+	var palBuf: List[U8] = []
+	var palImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	LoadPalHelper(t, &palBuf, &palImg)
+
+	let linAr = ReadArchive(t, "build/esp/APPS/LIN_TEST.A")
+	var needed: U64 = 0u64
+	fixed (linAr) {
+		needed = LoaderCalcNeededBytes(linAr.AsPtr(), linAr.Len() as U64)
+	}
+	t.Assert(needed >= 16u64 * 1024u64 * 1024u64, "LIN_TEST.A needed bytes must be >= 16 MiB")
+
+	var linBuf: List[U8] = List[U8].WithCapacity(needed as I64)
+	var i: U64 = 0u64
+	for i < needed {
+		linBuf.Push(0u8)
+		i += 1u64
+	}
+	var linImg: LoadedImage = unsafe mem.Uninit[LoadedImage]()
+	var rc: I32 = -99i32
+	fixed (linAr) {
+		fixed (linBuf) {
+			rc = LoaderLoadEtRel(
+				linAr.AsPtr(),
+				linAr.Len() as U64,
+				linBuf.AsPtr(),
+				linBuf.Len() as U64,
+				TEST_APP_BASE,
+				.Some(CFunc.Of(ResolveFromImage)),
+				unsafe (&palImg as *CVoid),
+				&linImg,
+			)
+		}
+	}
+	t.Equal(rc as I64, LOADER_OK as I64)
+	t.Assert(LoaderFindExportStr(&linImg, "lin_rt_init") >= TEST_APP_BASE, "lin_rt_init in LIN_TEST.A")
+	t.Assert(LoaderFindExportStr(&linImg, "lin_rt_shutdown") >= TEST_APP_BASE, "lin_rt_shutdown in LIN_TEST.A")
+	t.Assert(LoaderFindExportStr(&linImg, "lin_main") >= TEST_APP_BASE, "lin_main in LIN_TEST.A")
+}
+
 @Test
 fun TestLoadsRealFaultAResolvedAgainstPalA(t: ^testing.Test) {
 	var palBuf: List[U8] = []

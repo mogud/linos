@@ -146,7 +146,15 @@ fun NewFat32Volume(sizeMib: I64) -> Fat32Volume ! String {
 	if sizeMib < 33 {
 		return .Err("mkfat32: FAT32 requires size_mib >= 33 (minimum 65525 clusters)")
 	}
-	let secPerClus: I64 = if sizeMib < 260 { 1 } else { 8 }
+	let secPerClus: I64 = if sizeMib < 65 {
+		1
+	} else if sizeMib <= 256 {
+		2
+	} else if sizeMib <= 512 {
+		4
+	} else {
+		8
+	}
 	let totalSectors = sizeMib * 2048
 	var fatSizeSectors: I64 = 1
 	var iter = 0

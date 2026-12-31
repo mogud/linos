@@ -15,7 +15,7 @@ import core.mem
 
 // --- Public Constants ---
 pub const LOADER_PAGE_SIZE: U64 = 4096u64
-pub const LOADER_MAX_EXPORTS: I64 = 128
+pub const LOADER_MAX_EXPORTS: I64 = 256
 pub const LOADER_EXPORT_NAME_MAX: I64 = 64
 
 pub const LOADER_OK: I32 = 0i32
@@ -88,7 +88,7 @@ pub struct LoadedImage {
 	pub bssSize: U64
 	pub exportCount: U32
 	pub pad: U32
-	pub exports: Array[ExportedSym, 128]
+	pub exports: Array[ExportedSym, 256]
 }
 
 // --- Internal Helpers ---
@@ -807,25 +807,27 @@ pub fun LoaderLoadEtRel(
 				if shIdx < layout.shnum && layout.secMapped[shIdx as I64] != 0u8 && stName < strSize {
 					let nPtr = unsafe (strBase + (stName as I64))
 					let nLen = CStrLenBounded(strBase, strSize, stName)
-					if nLen > 0u64 {
+					if nLen > 0u64 && nLen <= (LOADER_EXPORT_NAME_MAX as U64) {
+						let vAddr = dstVirtBase + layout.secOff[shIdx as I64] + stValue
 						let idx = unsafe (*outImage).exportCount as I64
-						if idx >= LOADER_MAX_EXPORTS {
-							return LOADER_ERR_TOO_MANY_EXPORTS
-						}
-						if nLen > (LOADER_EXPORT_NAME_MAX as U64) {
-							return LOADER_ERR_BAD_ELF
-						}
-						unsafe {
-							(*outImage).exports[idx].name = Array.Zero()
-							var ci: U64 = 0u64
-							for ci < nLen {
-								(*outImage).exports[idx].name[ci as I64] = ReadU8(nPtr, ci)
-								ci += 1u64
+						if idx < LOADER_MAX_EXPORTS {
+							WriteExportSlot(outImage, idx, nPtr, nLen, vAddr)
+							unsafe {
+								(*outImage).exportCount = (idx + 1) as U32
 							}
-							(*outImage).exports[idx].nameLen = nLen as U32
-							(*outImage).exports[idx].pad = 0u32
-							(*outImage).exports[idx].virtAddr = dstVirtBase + layout.secOff[shIdx as I64] + stValue
-							(*outImage).exportCount = (idx + 1) as U32
+						} else if IsPriorityExport(nPtr, nLen) {
+							// Replace the first non-priority slot so entry/PAL exports are never evicted.
+							var rep: I64 = 0
+							for rep < LOADER_MAX_EXPORTS {
+								let rLen = unsafe (*outImage).exports[rep].nameLen as U64
+								let rPtr = unsafe ((&(*outImage).exports[rep]) as *U8)
+								let isPrio = IsPriorityExport(rPtr, rLen)
+								if !isPrio {
+									WriteExportSlot(outImage, rep, nPtr, nLen, vAddr)
+									break
+								}
+								rep += 1
+							}
 						}
 					}
 				}
@@ -836,6 +838,28 @@ pub fun LoaderLoadEtRel(
 	}
 
 	LOADER_OK
+}
+
+fun IsPriorityExport(namePtr: *U8, nameLen: U64) -> Bool {
+	NameEqLit(namePtr, nameLen, "lin_rt_init") ||
+		NameEqLit(namePtr, nameLen, "lin_rt_shutdown") ||
+		NameEqLit(namePtr, nameLen, "lin_main") ||
+		NameStartsWithLit(namePtr, nameLen, "lin_pal_") ||
+		NameStartsWithLit(namePtr, nameLen, "os_win_")
+}
+
+fun WriteExportSlot(outImage: *LoadedImage, idx: I64, namePtr: *U8, nameLen: U64, virtAddr: U64) {
+	unsafe {
+		(*outImage).exports[idx].name = Array.Zero()
+		var ci: U64 = 0u64
+		for ci < nameLen {
+			(*outImage).exports[idx].name[ci as I64] = ReadU8(namePtr, ci)
+			ci += 1u64
+		}
+		(*outImage).exports[idx].nameLen = nameLen as U32
+		(*outImage).exports[idx].pad = 0u32
+		(*outImage).exports[idx].virtAddr = virtAddr
+	}
 }
 
 // Look up an exported symbol address by raw UTF-8 byte pointer and length. Returns 0 if not found.

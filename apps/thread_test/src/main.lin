@@ -1,0 +1,114 @@
+// LinOS M3 Ring 3 concurrency test (`THREAD_TEST.A`).
+// Built with: lin build --target x86_64-custom --static -P pal_threads=true apps/thread_test -o build/esp/APPS/THREAD_TEST.A
+// Exercises @ThreadLocal (slot 0 TLS, zero PT_TLS), spawn, Channel[I64], and Mutex[I64].
+
+@ThreadLocal
+unsafe var gTlsSlotTest: I64 = 0
+
+@Extern("lin_pal_exit")
+unsafe fun LinPalExit(code: I32)
+
+fun Fail(msg: String) {
+	Println("THREAD_TEST_FAIL: " + msg)
+	unsafe {
+		LinPalExit(1i32)
+	}
+}
+
+pub fun Main() {
+	// 1. Verify @ThreadLocal isolation between main thread and spawned workers.
+	unsafe {
+		gTlsSlotTest = 999
+	}
+
+	let ch = Channel[I64].New(8)
+	let tlsCh = Channel[I64].New(8)
+	let mu = Mutex[I64].New(0)
+	let doneCh = Channel[I64].New(8)
+
+	let workers: I64 = 4
+	let iters: I64 = 25
+	var w: I64 = 1
+	for w <= workers {
+		let wid = w
+		_ = spawn {
+			unsafe {
+				gTlsSlotTest = wid * 100
+			}
+			var k: I64 = 0
+			for k < iters {
+				mu.With { v =>
+					*v = *v + 1
+				}
+				k += 1
+			}
+			// Re-read our @ThreadLocal after yielding / locking
+			let observedTls = unsafe gTlsSlotTest
+			if observedTls != wid * 100 {
+				_ = tlsCh <- (-wid)
+			} else {
+				_ = tlsCh <- observedTls
+			}
+			_ = ch <- (wid * 10)
+			_ = doneCh <- 1
+		}
+		w += 1
+	}
+
+	// Wait for all 4 workers
+	var doneCount: I64 = 0
+	for doneCount < workers {
+		match <-doneCh {
+			.Some(v) => { doneCount += v }
+			.None => Fail("doneCh closed unexpectedly")
+		}
+	}
+
+	// Verify @ThreadLocal on main thread is untouched and every worker saw its own value
+	let mainTls = unsafe gTlsSlotTest
+	if mainTls != 999 {
+		Fail("main TLS corrupted: " + mainTls.ToString())
+	}
+	var tlsSum: I64 = 0
+	var ti: I64 = 0
+	for ti < workers {
+		match <-tlsCh {
+			.Some(tv) => {
+				if tv < 0 {
+					Fail("worker TLS corrupted for id=" + (-tv).ToString())
+				}
+				tlsSum += tv
+			}
+			.None => Fail("tlsCh closed unexpectedly")
+		}
+		ti += 1
+	}
+	if tlsSum != 1000 { // 100 + 200 + 300 + 400
+		Fail("worker TLS sum mismatch: " + tlsSum.ToString())
+	}
+	Println("THREAD_TLS_OK")
+
+	// Verify Channel[I64] sum: 10 + 20 + 30 + 40 = 100
+	var chanSum: I64 = 0
+	var ci: I64 = 0
+	for ci < workers {
+		match <-ch {
+			.Some(v) => { chanSum += v }
+			.None => Fail("ch closed unexpectedly")
+		}
+		ci += 1
+	}
+	if chanSum != 100 {
+		Fail("channel sum mismatch: " + chanSum.ToString())
+	}
+	Println("THREAD_CHAN_OK")
+
+	// Verify Mutex[I64] counter: 4 * 25 = 100
+	let finalCount = mu.With { v => *v }
+	if finalCount != workers * iters {
+		Fail("mutex counter mismatch: " + finalCount.ToString())
+	}
+	Println("THREAD_MUTEX_OK")
+
+	Println("THREAD_TEST_ALL_PASS")
+}
