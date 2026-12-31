@@ -1,0 +1,379 @@
+@file:Bare
+
+// 4-level x86_64 paging: supervisor-only identity map in PML4[0] (null page unmapped),
+// per-process user mappings exclusively in PML4[1].
+
+import kernel.abi
+
+pub const PTE_P: U64 = 1u64 << 0u64
+pub const PTE_W: U64 = 1u64 << 1u64
+pub const PTE_U: U64 = 1u64 << 2u64
+pub const PTE_PS: U64 = 1u64 << 7u64
+pub const PTE_ADDR_MASK: U64 = 0x000FFFFFFFFFF000u64
+
+const MIN_IDENTITY_MAP_END: U64 = 0x100000000u64 // 4 GiB
+const TWO_MIB: U64 = 0x200000u64
+const ONE_GIB: U64 = 0x40000000u64
+const USER_PML4_INDEX: U64 = 1u64
+
+unsafe var gKernelCr3: U64 = 0u64
+
+@NoGc
+fun AlignUp2M(val: U64) -> U64 {
+	let mask = TWO_MIB - 1u64
+	(val + mask) & (0u64 - TWO_MIB)
+}
+
+@NoGc
+fun TableEntryPtr(tablePhys: U64, idx: U64) -> *U64 {
+	(tablePhys + (idx * 8u64)) as *U64
+}
+
+@NoGc
+pub fun VmmGetCr3() -> U64 {
+	var cr3: U64 = 0u64
+	unsafe {
+		asm(out cr3, "rax") {
+			mov rax, cr3
+			mov ${cr3}, rax
+		}
+	}
+	cr3
+}
+
+@NoGc
+pub fun VmmActivate(cr3: U64) {
+	unsafe {
+		asm(cr3, "rax") {
+			mov rax, ${cr3}
+			mov cr3, rax
+		}
+	}
+}
+
+@NoGc
+pub fun VmmInvlpg(virt: U64) {
+	unsafe {
+		asm(virt, "rax") {
+			mov rax, ${virt}
+			invlpg [rax]
+		}
+	}
+}
+
+@NoGc
+pub fun VmmGetKernelCr3() -> U64 {
+	unsafe gKernelCr3
+}
+
+@NoGc
+pub fun VmmBuildKernelPml4(fbPhys: U64, fbSize: U64) -> U64 {
+	var mapEnd = MIN_IDENTITY_MAP_END
+	if fbPhys != 0u64 && fbSize != 0u64 {
+		let fbEndRaw = fbPhys + fbSize
+		if fbEndRaw > fbPhys {
+			let fbEnd = AlignUp2M(fbEndRaw)
+			if fbEnd > mapEnd {
+				mapEnd = fbEnd
+			}
+		}
+	}
+
+	let pml4 = PmmAllocZeroPage()
+	if pml4 == 0u64 {
+		return 0u64
+	}
+	let pdpt0 = PmmAllocZeroPage()
+	if pdpt0 == 0u64 {
+		return 0u64
+	}
+	unsafe {
+		*TableEntryPtr(pml4, 0u64) = pdpt0 | PTE_P | PTE_W
+	}
+
+	var numGbs = (mapEnd + (ONE_GIB - 1u64)) >> 30u64
+	if numGbs > 512u64 {
+		numGbs = 512u64
+	}
+
+	var gb: U64 = 0u64
+	for gb < numGbs {
+		let pd = PmmAllocZeroPage()
+		if pd == 0u64 {
+			return 0u64
+		}
+		unsafe {
+			*TableEntryPtr(pdpt0, gb) = pd | PTE_P | PTE_W
+		}
+		var mb2: U64 = 0u64
+		for mb2 < 512u64 {
+			let physBase = (gb << 30u64) + (mb2 << 21u64)
+			if physBase >= mapEnd {
+				break
+			}
+			if gb == 0u64 && mb2 == 0u64 {
+				// First 2 MiB: 4 KiB pages with page 0x0 unmapped (NULL guard)
+				let pt0 = PmmAllocZeroPage()
+				if pt0 == 0u64 {
+					return 0u64
+				}
+				unsafe {
+					*TableEntryPtr(pd, 0u64) = pt0 | PTE_P | PTE_W
+					*TableEntryPtr(pt0, 0u64) = 0u64
+				}
+				var p: U64 = 1u64
+				for p < 512u64 {
+					unsafe {
+						*TableEntryPtr(pt0, p) = (p * abi.PAGE_SIZE) | PTE_P | PTE_W
+					}
+					p = p + 1u64
+				}
+			} else {
+				// Supervisor-only 2 MiB huge pages above 2 MiB
+				unsafe {
+					*TableEntryPtr(pd, mb2) = physBase | PTE_P | PTE_W | PTE_PS
+				}
+			}
+			mb2 = mb2 + 1u64
+		}
+		gb = gb + 1u64
+	}
+
+	unsafe {
+		gKernelCr3 = pml4
+	}
+	pml4
+}
+
+@NoGc
+pub fun VmmCreateProcessCr3() -> U64 {
+	unsafe {
+		if gKernelCr3 == 0u64 {
+			return 0u64
+		}
+		let pml4 = PmmAllocZeroPage()
+		if pml4 == 0u64 {
+			return 0u64
+		}
+		// Share supervisor-only PML4[0] from kernel; PML4[1..511] remain 0.
+		*TableEntryPtr(pml4, 0u64) = *TableEntryPtr(gKernelCr3, 0u64)
+		pml4
+	}
+}
+
+@NoGc
+fun EnsureUserSubtable(tablePhys: U64, idx: U64) -> U64 {
+	unsafe {
+		let entryPtr = TableEntryPtr(tablePhys, idx)
+		let entry = *entryPtr
+		if (entry & PTE_P) != 0u64 {
+			if (entry & PTE_PS) != 0u64 {
+				return 0u64
+			}
+			return entry & PTE_ADDR_MASK
+		}
+		let sub = PmmAllocZeroPage()
+		if sub == 0u64 {
+			return 0u64
+		}
+		*entryPtr = sub | PTE_P | PTE_W | PTE_U
+		sub
+	}
+}
+
+@NoGc
+pub fun VmmMapUserPage(pml4: U64, virt: U64, phys: U64, writable: Bool) -> Bool {
+	if pml4 == 0u64 {
+		return false
+	}
+	let pml4Idx = (virt >> 39u64) & 0x1FFu64
+	if pml4Idx != USER_PML4_INDEX || (virt >> 48u64) != 0u64 {
+		return false
+	}
+	let pdptIdx = (virt >> 30u64) & 0x1FFu64
+	let pdIdx = (virt >> 21u64) & 0x1FFu64
+	let ptIdx = (virt >> 12u64) & 0x1FFu64
+
+	let pdpt = EnsureUserSubtable(pml4, pml4Idx)
+	if pdpt == 0u64 {
+		return false
+	}
+	let pd = EnsureUserSubtable(pdpt, pdptIdx)
+	if pd == 0u64 {
+		return false
+	}
+	let pt = EnsureUserSubtable(pd, pdIdx)
+	if pt == 0u64 {
+		return false
+	}
+
+	var flags = PTE_P | PTE_U
+	if writable {
+		flags = flags | PTE_W
+	}
+	unsafe {
+		*TableEntryPtr(pt, ptIdx) = (phys & PTE_ADDR_MASK) | flags
+	}
+	if VmmGetCr3() == pml4 {
+		VmmInvlpg(virt)
+	}
+	true
+}
+
+@NoGc
+pub fun VmmUnmapUserPage(pml4: U64, virt: U64) -> U64 {
+	if pml4 == 0u64 {
+		return 0u64
+	}
+	let pml4Idx = (virt >> 39u64) & 0x1FFu64
+	if pml4Idx != USER_PML4_INDEX || (virt >> 48u64) != 0u64 {
+		return 0u64
+	}
+	unsafe {
+		let pml4e = *TableEntryPtr(pml4, pml4Idx)
+		if (pml4e & PTE_P) == 0u64 {
+			return 0u64
+		}
+		let pdpt = pml4e & PTE_ADDR_MASK
+		let pdpte = *TableEntryPtr(pdpt, (virt >> 30u64) & 0x1FFu64)
+		if (pdpte & PTE_P) == 0u64 || (pdpte & PTE_PS) != 0u64 {
+			return 0u64
+		}
+		let pd = pdpte & PTE_ADDR_MASK
+		let pde = *TableEntryPtr(pd, (virt >> 21u64) & 0x1FFu64)
+		if (pde & PTE_P) == 0u64 || (pde & PTE_PS) != 0u64 {
+			return 0u64
+		}
+		let pt = pde & PTE_ADDR_MASK
+		let ptPtr = TableEntryPtr(pt, (virt >> 12u64) & 0x1FFu64)
+		let pte = *ptPtr
+		if (pte & PTE_P) == 0u64 {
+			return 0u64
+		}
+		*ptPtr = 0u64
+		if VmmGetCr3() == pml4 {
+			VmmInvlpg(virt)
+		}
+		pte & PTE_ADDR_MASK
+	}
+}
+
+@NoGc
+pub fun VmmVirtToPhys(pml4: U64, virt: U64) -> U64 {
+	if pml4 == 0u64 {
+		return 0u64
+	}
+	unsafe {
+		let pml4e = *TableEntryPtr(pml4, (virt >> 39u64) & 0x1FFu64)
+		if (pml4e & PTE_P) == 0u64 {
+			return 0u64
+		}
+		let pdpt = pml4e & PTE_ADDR_MASK
+		let pdpte = *TableEntryPtr(pdpt, (virt >> 30u64) & 0x1FFu64)
+		if (pdpte & PTE_P) == 0u64 {
+			return 0u64
+		}
+		if (pdpte & PTE_PS) != 0u64 {
+			return (pdpte & 0x000FFFFFC0000000u64) | (virt & 0x3FFFFFFFu64)
+		}
+		let pd = pdpte & PTE_ADDR_MASK
+		let pde = *TableEntryPtr(pd, (virt >> 21u64) & 0x1FFu64)
+		if (pde & PTE_P) == 0u64 {
+			return 0u64
+		}
+		if (pde & PTE_PS) != 0u64 {
+			return (pde & 0x000FFFFFFFE00000u64) | (virt & 0x1FFFFFu64)
+		}
+		let pt = pde & PTE_ADDR_MASK
+		let pte = *TableEntryPtr(pt, (virt >> 12u64) & 0x1FFu64)
+		if (pte & PTE_P) == 0u64 {
+			return 0u64
+		}
+		(pte & PTE_ADDR_MASK) | (virt & 0xFFFu64)
+	}
+}
+
+@NoGc
+pub fun VmmIsUserRangeMapped(pml4: U64, addr: U64, len: U64, requireWrite: Bool) -> Bool {
+	if len == 0u64 {
+		return true
+	}
+	if pml4 == 0u64 || addr == 0u64 {
+		return false
+	}
+	let end = addr + len
+	if end < addr {
+		return false
+	}
+	var cur = addr & (0u64 - abi.PAGE_SIZE)
+	let last = (end - 1u64) & (0u64 - abi.PAGE_SIZE)
+	unsafe {
+		for cur <= last {
+			let pml4Idx = (cur >> 39u64) & 0x1FFu64
+			if pml4Idx != USER_PML4_INDEX || (cur >> 48u64) != 0u64 {
+				return false
+			}
+			let pml4e = *TableEntryPtr(pml4, pml4Idx)
+			if (pml4e & (PTE_P | PTE_U)) != (PTE_P | PTE_U) {
+				return false
+			}
+			let pdpt = pml4e & PTE_ADDR_MASK
+			let pdpte = *TableEntryPtr(pdpt, (cur >> 30u64) & 0x1FFu64)
+			if (pdpte & (PTE_P | PTE_U)) != (PTE_P | PTE_U) || (pdpte & PTE_PS) != 0u64 {
+				return false
+			}
+			let pd = pdpte & PTE_ADDR_MASK
+			let pde = *TableEntryPtr(pd, (cur >> 21u64) & 0x1FFu64)
+			if (pde & (PTE_P | PTE_U)) != (PTE_P | PTE_U) || (pde & PTE_PS) != 0u64 {
+				return false
+			}
+			let pt = pde & PTE_ADDR_MASK
+			let pte = *TableEntryPtr(pt, (cur >> 12u64) & 0x1FFu64)
+			var req = PTE_P | PTE_U
+			if requireWrite {
+				req = req | PTE_W
+			}
+			if (pte & req) != req {
+				return false
+			}
+			if cur == last {
+				break
+			}
+			cur = cur + abi.PAGE_SIZE
+		}
+	}
+	true
+}
+
+@NoGc
+pub fun VmmDestroyProcessCr3(pml4: U64) {
+	unsafe {
+		if pml4 == 0u64 || pml4 == gKernelCr3 {
+			return
+		}
+		// Never touch PML4[0] (shared kernel map); only free user page tables under PML4[1].
+		let pml4e = *TableEntryPtr(pml4, USER_PML4_INDEX)
+		if (pml4e & PTE_P) != 0u64 {
+			let pdpt = pml4e & PTE_ADDR_MASK
+			var i: U64 = 0u64
+			for i < 512u64 {
+				let pdpte = *TableEntryPtr(pdpt, i)
+				if (pdpte & PTE_P) != 0u64 && (pdpte & PTE_PS) == 0u64 {
+					let pd = pdpte & PTE_ADDR_MASK
+					var j: U64 = 0u64
+					for j < 512u64 {
+						let pde = *TableEntryPtr(pd, j)
+						if (pde & PTE_P) != 0u64 && (pde & PTE_PS) == 0u64 {
+							PmmFreePage(pde & PTE_ADDR_MASK)
+						}
+						j = j + 1u64
+					}
+					PmmFreePage(pd)
+				}
+				i = i + 1u64
+			}
+			PmmFreePage(pdpt)
+		}
+		PmmFreePage(pml4)
+	}
+}

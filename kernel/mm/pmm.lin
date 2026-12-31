@@ -1,0 +1,366 @@
+@file:Bare
+
+// Physical page frame allocator (4 KiB bitmap) initialized from BootInfo.memRegions.
+
+import core.mem
+import kernel.abi
+
+const PMM_LOW_RESERVE: U64 = 0x200000u64 // Reserve < 2 MiB
+const PMM_MAX_PHYS: U64 = 0x100000000u64 // Track up to 4 GiB (matches PML4[0] base identity map)
+const PMM_LOW_RESERVE_PAGES: U64 = PMM_LOW_RESERVE / abi.PAGE_SIZE
+
+unsafe var gPmmBitmap: *U8 = 0 as I64 as *U8
+unsafe var gPmmBitmapBytes: U64 = 0u64
+unsafe var gPmmTotalPages: U64 = 0u64
+unsafe var gPmmFreePages: U64 = 0u64
+unsafe var gPmmNextHint: U64 = PMM_LOW_RESERVE_PAGES
+
+@NoGc
+fun AlignUpU64(val: U64, align: U64) -> U64 {
+	if align == 0u64 {
+		return val
+	}
+	let mask = align - 1u64
+	(val + mask) & (0u64 - align)
+}
+
+@NoGc
+fun AlignDownU64(val: U64, align: U64) -> U64 {
+	if align == 0u64 {
+		return val
+	}
+	val & (0u64 - align)
+}
+
+@NoGc
+fun ReadRsp() -> U64 {
+	var curRsp: U64 = 0u64
+	unsafe {
+		asm(out curRsp, "rax") {
+			mov rax, rsp
+			mov ${curRsp}, rax
+		}
+	}
+	curRsp
+}
+
+@NoGc
+fun BitmapGet(pageIdx: U64) -> Bool {
+	unsafe {
+		let byteIdx = (pageIdx >> 3u64) as I64
+		let bit = (1u64 << (pageIdx & 7u64)) as U8
+		(*(gPmmBitmap + byteIdx) & bit) != 0u8
+	}
+}
+
+@NoGc
+fun BitmapSetUsed(pageIdx: U64) {
+	unsafe {
+		let byteIdx = (pageIdx >> 3u64) as I64
+		let bit = (1u64 << (pageIdx & 7u64)) as U8
+		let ptr = gPmmBitmap + byteIdx
+		if (*ptr & bit) == 0u8 {
+			*ptr = *ptr | bit
+			if gPmmFreePages > 0u64 {
+				gPmmFreePages = gPmmFreePages - 1u64
+			}
+		}
+	}
+}
+
+@NoGc
+fun BitmapSetFree(pageIdx: U64) {
+	unsafe {
+		let byteIdx = (pageIdx >> 3u64) as I64
+		let bit = (1u64 << (pageIdx & 7u64)) as U8
+		let ptr = gPmmBitmap + byteIdx
+		if (*ptr & bit) != 0u8 {
+			*ptr = *ptr & (bit ^ 0xFFu8)
+			gPmmFreePages = gPmmFreePages + 1u64
+		}
+	}
+}
+
+@NoGc
+pub fun PmmReserveRange(physStart: U64, size: U64) {
+	unsafe {
+		if (gPmmBitmap as U64) == 0u64 || size == 0u64 {
+			return
+		}
+		var end = physStart + size
+		if end < physStart {
+			end = PMM_MAX_PHYS
+		}
+		let startPage = AlignDownU64(physStart, abi.PAGE_SIZE) / abi.PAGE_SIZE
+		var endPage = AlignUpU64(end, abi.PAGE_SIZE) / abi.PAGE_SIZE
+		if endPage > gPmmTotalPages {
+			endPage = gPmmTotalPages
+		}
+		var p = startPage
+		for p < endPage {
+			BitmapSetUsed(p)
+			p = p + 1u64
+		}
+	}
+}
+
+@NoGc
+pub fun PmmInit(bootInfo: *abi.BootInfo) -> Bool {
+	unsafe {
+		if (bootInfo as U64) == 0u64 {
+			return false
+		}
+		let regionCount = (*bootInfo).memRegionCount
+		var maxPhys: U64 = 0u64
+		var i: U32 = 0u32
+		for i < regionCount {
+			let reg = (*bootInfo).memRegions[i as I64]
+			if reg.kind == abi.MEM_KIND_USABLE && reg.pageCount > 0u64 {
+				let start = reg.physStart
+				if start < PMM_MAX_PHYS {
+					let span = reg.pageCount * abi.PAGE_SIZE
+					var end = start + span
+					if end < start || end > PMM_MAX_PHYS {
+						end = PMM_MAX_PHYS
+					}
+					if end > maxPhys {
+						maxPhys = end
+					}
+				}
+			}
+			i = i + 1u32
+		}
+		if maxPhys <= PMM_LOW_RESERVE {
+			return false
+		}
+
+		let totalPages = AlignDownU64(maxPhys, abi.PAGE_SIZE) / abi.PAGE_SIZE
+		let bitmapBytes = (totalPages + 7u64) >> 3u64
+		let bitmapSpan = AlignUpU64(bitmapBytes, abi.PAGE_SIZE)
+
+		// Place bitmap inside the first usable region slice >= 2 MiB that can fit it
+		// without overlapping the GOP framebuffer or preloaded ESP apps.
+		var bitmapPhys: U64 = 0u64
+		i = 0u32
+		for i < regionCount && bitmapPhys == 0u64 {
+			let reg = (*bootInfo).memRegions[i as I64]
+			if reg.kind == abi.MEM_KIND_USABLE && reg.pageCount > 0u64 {
+				var start = AlignUpU64(reg.physStart, abi.PAGE_SIZE)
+				if start < PMM_LOW_RESERVE {
+					start = PMM_LOW_RESERVE
+				}
+				var end = reg.physStart + (reg.pageCount * abi.PAGE_SIZE)
+				if end < reg.physStart || end > maxPhys {
+					end = maxPhys
+				}
+				if end > start && (end - start) >= bitmapSpan {
+					bitmapPhys = start
+				}
+			}
+			i = i + 1u32
+		}
+		if bitmapPhys == 0u64 {
+			return false
+		}
+
+		gPmmBitmap = bitmapPhys as *U8
+		gPmmBitmapBytes = bitmapBytes
+		gPmmTotalPages = totalPages
+		gPmmFreePages = 0u64
+		gPmmNextHint = PMM_LOW_RESERVE_PAGES
+
+		// Default: mark every page used (0xFF)
+		var bi: U64 = 0u64
+		for bi < bitmapSpan {
+			*(gPmmBitmap + (bi as I64)) = 0xFFu8
+			bi = bi + 1u64
+		}
+
+		// Mark usable regions >= 2 MiB free
+		i = 0u32
+		for i < regionCount {
+			let reg = (*bootInfo).memRegions[i as I64]
+			if reg.kind == abi.MEM_KIND_USABLE && reg.pageCount > 0u64 {
+				var start = AlignUpU64(reg.physStart, abi.PAGE_SIZE)
+				if start < PMM_LOW_RESERVE {
+					start = PMM_LOW_RESERVE
+				}
+				var end = reg.physStart + (reg.pageCount * abi.PAGE_SIZE)
+				if end < reg.physStart || end > maxPhys {
+					end = maxPhys
+				}
+				let startPage = start / abi.PAGE_SIZE
+				let endPage = AlignDownU64(end, abi.PAGE_SIZE) / abi.PAGE_SIZE
+				var p = startPage
+				for p < endPage {
+					BitmapSetFree(p)
+					p = p + 1u64
+				}
+			}
+			i = i + 1u32
+		}
+
+		// Re-reserve any non-usable regions in case of overlapping UEFI descriptors
+		i = 0u32
+		for i < regionCount {
+			let reg = (*bootInfo).memRegions[i as I64]
+			if reg.kind != abi.MEM_KIND_USABLE && reg.pageCount > 0u64 {
+				PmmReserveRange(reg.physStart, reg.pageCount * abi.PAGE_SIZE)
+			}
+			i = i + 1u32
+		}
+
+		// Explicitly reserve low memory < 2 MiB
+		PmmReserveRange(0u64, PMM_LOW_RESERVE)
+
+		// Reserve bitmap itself
+		PmmReserveRange(bitmapPhys, bitmapSpan)
+
+		// Reserve framebuffer
+		if (*bootInfo).fbPhys != 0u64 && (*bootInfo).fbSize != 0u64 {
+			PmmReserveRange((*bootInfo).fbPhys, (*bootInfo).fbSize)
+		}
+
+		// Reserve preloaded apps
+		var ai: U32 = 0u32
+		for ai < (*bootInfo).appCount {
+			let app = (*bootInfo).apps[ai as I64]
+			if app.physAddr != 0u64 && app.size != 0u64 {
+				PmmReserveRange(app.physAddr, app.size)
+			}
+			ai = ai + 1u32
+		}
+
+		// Protect the currently active UEFI boot stack (could reside in EfiBootServicesData)
+		let rsp = ReadRsp()
+		if rsp > PMM_LOW_RESERVE && rsp < PMM_MAX_PHYS {
+			let stkLow = if rsp > 0x40000u64 { rsp - 0x40000u64 } else { 0u64 }
+			PmmReserveRange(stkLow, 0x80000u64)
+		}
+
+		true
+	}
+}
+
+@NoGc
+pub fun PmmAllocPage() -> U64 {
+	unsafe {
+		if (gPmmBitmap as U64) == 0u64 || gPmmFreePages == 0u64 {
+			return 0u64
+		}
+		var pass = 0
+		for pass < 2 {
+			let start = if pass == 0 { gPmmNextHint } else { PMM_LOW_RESERVE_PAGES }
+			let end = if pass == 0 { gPmmTotalPages } else { gPmmNextHint }
+			var p = start
+			for p < end {
+				let byteIdx = (p >> 3u64) as I64
+				let bv = *(gPmmBitmap + byteIdx)
+				if bv != 0xFFu8 {
+					var bit: U64 = 0u64
+					for bit < 8u64 {
+						let idx = (p & 0xFFFFFFFFFFFFFFF8u64) + bit
+						if idx >= start && idx < end && !BitmapGet(idx) {
+							BitmapSetUsed(idx)
+							gPmmNextHint = idx + 1u64
+							return idx * abi.PAGE_SIZE
+						}
+						bit = bit + 1u64
+					}
+				}
+				p = (p & 0xFFFFFFFFFFFFFFF8u64) + 8u64
+			}
+			pass = pass + 1
+		}
+		0u64
+	}
+}
+
+@NoGc
+pub fun PmmAllocZeroPage() -> U64 {
+	let phys = PmmAllocPage()
+	if phys == 0u64 {
+		return 0u64
+	}
+	unsafe {
+		mem.Zero(phys as *U8, abi.PAGE_SIZE as I64)
+	}
+	phys
+}
+
+@NoGc
+pub fun PmmAllocPages(count: U64) -> U64 {
+	unsafe {
+		if count == 0u64 || (gPmmBitmap as U64) == 0u64 || gPmmFreePages < count {
+			return 0u64
+		}
+		if count == 1u64 {
+			return PmmAllocPage()
+		}
+		var p = PMM_LOW_RESERVE_PAGES
+		var run: U64 = 0u64
+		var runStart: U64 = p
+		for p < gPmmTotalPages {
+			if !BitmapGet(p) {
+				if run == 0u64 {
+					runStart = p
+				}
+				run = run + 1u64
+				if run == count {
+					var k: U64 = 0u64
+					for k < count {
+						BitmapSetUsed(runStart + k)
+						k = k + 1u64
+					}
+					if runStart == gPmmNextHint {
+						gPmmNextHint = runStart + count
+					}
+					return runStart * abi.PAGE_SIZE
+				}
+			} else {
+				run = 0u64
+			}
+			p = p + 1u64
+		}
+		0u64
+	}
+}
+
+@NoGc
+pub fun PmmFreePage(phys: U64) {
+	unsafe {
+		if (gPmmBitmap as U64) == 0u64 || phys < PMM_LOW_RESERVE {
+			return
+		}
+		if (phys & (abi.PAGE_SIZE - 1u64)) != 0u64 {
+			return
+		}
+		let idx = phys / abi.PAGE_SIZE
+		if idx >= gPmmTotalPages {
+			return
+		}
+		BitmapSetFree(idx)
+		if idx < gPmmNextHint {
+			gPmmNextHint = idx
+		}
+	}
+}
+
+@NoGc
+pub fun PmmFreePages(phys: U64, count: U64) {
+	var i: U64 = 0u64
+	for i < count {
+		PmmFreePage(phys + (i * abi.PAGE_SIZE))
+		i = i + 1u64
+	}
+}
+
+@NoGc
+pub fun PmmFreePagesCount() -> U64 {
+	unsafe gPmmFreePages
+}
+
+@NoGc
+pub fun PmmTotalPagesCount() -> U64 {
+	unsafe gPmmTotalPages
+}

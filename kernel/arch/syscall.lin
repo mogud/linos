@@ -1,0 +1,452 @@
+@file:Bare
+
+// SYSCALL/SYSRET MSR setup, PerCpu GS struct, @Naked SyscallEntry, and
+// linos_syscall_dispatch (SysV64 ABI) covering Tier 0 PAL + OS Window ABI.
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import kernel.boot
+import kernel.mm
+
+const IA32_EFER: U32 = 0xC0000080u32
+const IA32_STAR: U32 = 0xC0000081u32
+const IA32_LSTAR: U32 = 0xC0000082u32
+const IA32_FMASK: U32 = 0xC0000084u32
+const IA32_GS_BASE: U32 = 0xC0000101u32
+const IA32_KERNEL_GS_BASE: U32 = 0xC0000102u32
+
+const EFER_SCE: U64 = 1u64 << 0u64
+
+@ReprC
+struct PerCpu {
+	pub kernelRsp: U64           // gs:[0]
+	pub userRspScratch: U64      // gs:[8]
+	pub syscallDispatchAddr: U64 // gs:[16]
+	pub currentPid: U64          // gs:[24]
+}
+
+unsafe var gPerCpu: PerCpu = PerCpu{
+	kernelRsp: 0u64
+	userRspScratch: 0u64
+	syscallDispatchAddr: 0u64
+	currentPid: 0u64
+}
+
+unsafe var gRngState: U64 = 0x9E3779B97F4A7C15u64
+
+// Process callbacks wired by kernel.proc.ProcInit() (avoids circular import)
+unsafe var gAllocUserPages: ?CFunc[(U64, U64) -> U64] = .None
+unsafe var gFreeUserPages: ?CFunc[(U64, U64) -> Unit] = .None
+unsafe var gOnUserExit: ?CFunc[(I32) -> Unit] = .None
+unsafe var gOnUserAbort: ?CFunc[() -> Unit] = .None
+
+@NoGc
+pub fun ArchSetProcessCallbacks(
+	allocPages: ?CFunc[(U64, U64) -> U64],
+	freePages: ?CFunc[(U64, U64) -> Unit],
+	onExit: ?CFunc[(I32) -> Unit],
+	onAbort: ?CFunc[() -> Unit],
+) {
+	unsafe {
+		gAllocUserPages = allocPages
+		gFreeUserPages = freePages
+		gOnUserExit = onExit
+		gOnUserAbort = onAbort
+	}
+}
+
+@NoGc
+pub fun ArchReadMsr(msr: U32) -> U64 {
+	let m = msr as U64
+	var lo: U64 = 0u64
+	var hi: U64 = 0u64
+	unsafe {
+		asm(m, out lo, out hi, "rax", "rcx", "rdx") {
+			mov rcx, ${m}
+			rdmsr
+			mov ${lo}, rax
+			mov ${hi}, rdx
+		}
+	}
+	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
+}
+
+@NoGc
+pub fun ArchWriteMsr(msr: U32, val: U64) {
+	let m = msr as U64
+	let lo = val & 0xFFFFFFFFu64
+	let hi = val >> 32u64
+	unsafe {
+		asm(m, lo, hi, "rax", "rcx", "rdx") {
+			mov rcx, ${m}
+			mov rax, ${lo}
+			mov rdx, ${hi}
+			wrmsr
+		}
+	}
+}
+
+@NoGc
+pub fun ArchReadTsc() -> U64 {
+	var lo: U64 = 0u64
+	var hi: U64 = 0u64
+	unsafe {
+		asm(out lo, out hi, "rax", "rdx") {
+			rdtsc
+			mov ${lo}, rax
+			mov ${hi}, rdx
+		}
+	}
+	(hi << 32u64) | (lo & 0xFFFFFFFFu64)
+}
+
+@NoGc
+pub fun ArchSetKernelRsp(rsp: U64) {
+	unsafe {
+		gPerCpu.kernelRsp = rsp
+	}
+}
+
+@NoGc
+pub fun ArchGetKernelRsp() -> U64 {
+	unsafe gPerCpu.kernelRsp
+}
+
+@NoGc
+pub fun ArchSetCurrentPid(pid: U64) {
+	unsafe {
+		gPerCpu.currentPid = pid
+	}
+}
+
+@NoGc
+pub fun ArchResetGsBase() {
+	unsafe {
+		ArchWriteMsr(IA32_GS_BASE, 0u64)
+		ArchWriteMsr(IA32_KERNEL_GS_BASE, &gPerCpu as U64)
+	}
+}
+
+@NoGc
+fun NextRandU64() -> U64 {
+	unsafe {
+		var x = gRngState ^ ArchReadTsc()
+		if x == 0u64 {
+			x = 0xD1B54A32D192ED03u64
+		}
+		x = x ^ (x >> 12u64)
+		x = x ^ (x << 25u64)
+		x = x ^ (x >> 27u64)
+		gRngState = x
+		x * 0x2545F4914F6CDD1Du64
+	}
+}
+
+@NoGc
+fun HandlePalWrite(stream: I32, ptr: U64, len: U64) -> I64 {
+	if len == 0u64 {
+		return 0
+	}
+	if !mm.VmmIsUserRangeMapped(mm.VmmGetCr3(), ptr, len, false) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		match gArchHooks.consoleWrite {
+			.Some(cb) => cb(stream, ptr as *U8, len)
+			.None => {
+				boot.SerialWriteBytes(ptr as *U8, len)
+				len as I64
+			}
+		}
+	}
+}
+
+@NoGc
+fun HandlePalRandomBytes(dst: U64, len: U64) -> I64 {
+	if len == 0u64 {
+		return 0
+	}
+	if !mm.VmmIsUserRangeMapped(mm.VmmGetCr3(), dst, len, true) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	var i: U64 = 0u64
+	var curRand: U64 = 0u64
+	var left = 0
+	unsafe {
+		for i < len {
+			if left == 0 {
+				curRand = NextRandU64()
+				left = 8
+			}
+			*((dst + i) as *U8) = (curRand & 0xFFu64) as U8
+			curRand = curRand >> 8u64
+			left = left - 1
+			i = i + 1u64
+		}
+	}
+	0
+}
+
+@NoGc
+fun HandlePalStackBounds(outLow: U64, outHigh: U64) -> I64 {
+	let cr3 = mm.VmmGetCr3()
+	if !mm.VmmIsUserRangeMapped(cr3, outLow, 8u64, true) ||
+			!mm.VmmIsUserRangeMapped(cr3, outHigh, 8u64, true) {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		*(outLow as *U64) = abi.USER_STACK_LOW
+		*(outHigh as *U64) = abi.USER_STACK_TOP
+	}
+	0
+}
+
+@NoGc
+@Export("linos_syscall_dispatch", abi: "sysv64")
+pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
+	unsafe {
+		let nr = (*frame).rax
+		let a0 = (*frame).rdi
+		let a1 = (*frame).rsi
+		let a2 = (*frame).rdx
+		let a3 = (*frame).r10
+		let a4 = (*frame).r8
+		let _a5 = (*frame).r9
+		let cr3 = mm.VmmGetCr3()
+
+		var ret: I64 = abi.LIN_PAL_ERR_UNSUPPORTED
+
+		if nr == abi.SYS_PAL_ALLOC_PAGES {
+			match gAllocUserPages {
+				.Some(cb) => {
+					ret = cb(a0, a1) as I64
+				}
+				.None => {
+					ret = 0
+				}
+			}
+		} else if nr == abi.SYS_PAL_FREE_PAGES {
+			match gFreeUserPages {
+				.Some(cb) => {
+					cb(a0, a1)
+				}
+				.None => {}
+			}
+			ret = 0
+		} else if nr == abi.SYS_PAL_WRITE {
+			ret = HandlePalWrite(a0 as I32, a1, a2)
+		} else if nr == abi.SYS_PAL_EXIT {
+			match gOnUserExit {
+				.Some(cb) => {
+					cb(a0 as I32)
+				}
+				.None => {}
+			}
+			ret = 0
+		} else if nr == abi.SYS_PAL_ABORT {
+			match gOnUserAbort {
+				.Some(cb) => {
+					cb()
+				}
+				.None => {}
+			}
+			ret = 0
+		} else if nr == abi.SYS_PAL_CLOCK_NS {
+			match gArchHooks.clockNs {
+				.Some(cb) => {
+					ret = cb(a0 as I32)
+				}
+				.None => {
+					// Fallback ~2 GHz TSC approximation if timer hook is not wired
+					ret = (ArchReadTsc() >> 1u64) as I64
+				}
+			}
+		} else if nr == abi.SYS_PAL_RANDOM_BYTES {
+			ret = HandlePalRandomBytes(a0, a1)
+		} else if nr == abi.SYS_PAL_STACK_BOUNDS {
+			ret = HandlePalStackBounds(a0, a1)
+		} else if nr == abi.SYS_PAL_YIELD {
+			match gArchHooks.pumpUi {
+				.Some(cb) => cb()
+				.None => {}
+			}
+			ret = 0
+		} else if nr == abi.SYS_PAL_SLEEP_NS {
+			match gArchHooks.sleepNs {
+				.Some(cb) => cb(a0 as I64)
+				.None => {}
+			}
+			ret = 0
+		} else if nr == abi.SYS_PAL_CPU_COUNT {
+			ret = 1
+		} else if nr >= 10u64 && nr <= 46u64 {
+			ret = abi.LIN_PAL_ERR_UNSUPPORTED
+		} else if nr == abi.SYS_OS_WIN_CREATE {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.winCreate {
+					.Some(cb) => {
+						ret = cb(a0 as *U8, a1, a2 as I32, a3 as I32)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_OS_WIN_PRESENT_XRGB {
+			let w = a2 as I32
+			let h = a3 as I32
+			let stride = a4 as I32
+			if w < 0i32 || h < 0i32 || stride < 0i32 {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				let byteCount = (h as U64) * (stride as U64) * 4u64
+				if byteCount > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, byteCount, false) {
+					ret = abi.LIN_PAL_ERR_INVALID
+				} else {
+					match gArchHooks.winPresent {
+						.Some(cb) => {
+							ret = cb(a0 as I64, a1 as *U32, w, h, stride) as I64
+						}
+						.None => {
+							ret = abi.LIN_PAL_ERR_UNSUPPORTED
+						}
+					}
+				}
+			}
+		} else if nr == abi.SYS_OS_WIN_POLL_EVENT {
+			if !mm.VmmIsUserRangeMapped(cr3, a1, SizeOf[abi.WinEvent]() as U64, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.winPollEvent {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *abi.WinEvent) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_OS_WIN_SET_TITLE {
+			if a2 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, a2, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.winSetTitle {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *U8, a2) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_OS_WIN_DESTROY {
+			match gArchHooks.winDestroy {
+				.Some(cb) => {
+					ret = cb(a0 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_OS_WIN_GET_SCREEN_INFO {
+			if !mm.VmmIsUserRangeMapped(cr3, a0, SizeOf[abi.ScreenInfo]() as U64, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.winGetScreenInfo {
+					.Some(cb) => {
+						ret = cb(a0 as *abi.ScreenInfo) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		}
+
+		(*frame).rax = ret as U64
+	}
+}
+
+@NoGc
+@Naked
+fun SyscallEntry() {
+	unsafe {
+		asm {
+			swapgs
+			mov gs:[8], rsp
+			mov rsp, gs:[0]
+			and rsp, -16
+			sub rsp, 8
+			push r11
+			mov r11, gs:[8]
+			mov [rsp + 8], r11
+			push rcx
+			push rax
+			push rdi
+			push rsi
+			push rdx
+			push r10
+			push r8
+			push r9
+			push rbx
+			push rbp
+			push r12
+			push r13
+			push r14
+			push r15
+			mov rdi, rsp
+			mov rax, gs:[16]
+			.byte 0xFF, 0xD0
+			pop r15
+			pop r14
+			pop r13
+			pop r12
+			pop rbp
+			pop rbx
+			pop r9
+			pop r8
+			pop r10
+			pop rdx
+			pop rsi
+			pop rdi
+			pop rax
+			pop rcx
+			pop r11
+			pop rsp
+			swapgs
+			sysretq
+		}
+	}
+}
+
+@NoGc
+pub fun SyscallInit(initialKernelRsp: U64) {
+	unsafe {
+		gPerCpu.kernelRsp = initialKernelRsp
+		gPerCpu.userRspScratch = 0u64
+		gPerCpu.syscallDispatchAddr = CFunc.Of(SyscallDispatch) as U64
+		gPerCpu.currentPid = 0u64
+		gRngState = 0x9E3779B97F4A7C15u64 ^ ArchReadTsc()
+
+		// Enable SYSCALL/SYSRET in IA32_EFER
+		let efer = ArchReadMsr(IA32_EFER)
+		ArchWriteMsr(IA32_EFER, efer | EFER_SCE)
+
+		// STAR: [47:32] = 0x0008 (SYSCALL CS=0x08, SS=0x10)
+		//       [63:48] = 0x0010 (SYSRET  SS=0x1B, CS=0x23)
+		let star = (0x0010u64 << 48u64) | (0x0008u64 << 32u64)
+		ArchWriteMsr(IA32_STAR, star)
+
+		// LSTAR: entry stub address
+		ArchWriteMsr(IA32_LSTAR, CFunc.Of(SyscallEntry) as U64)
+
+		// FMASK: clear IF (0x200), DF (0x400), TF (0x100) on SYSCALL entry
+		ArchWriteMsr(IA32_FMASK, 0x700u64)
+
+		// GS_BASE = 0, KERNEL_GS_BASE = &gPerCpu
+		ArchResetGsBase()
+	}
+}

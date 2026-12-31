@@ -1,0 +1,67 @@
+@file:Bare
+
+// Top-level architecture initialization and interrupt/CPU helpers.
+
+import core.mem
+import kernel.abi
+import kernel.mm
+
+unsafe var gArchHooks: abi.KernelHooks = mem.Uninit[abi.KernelHooks]()
+unsafe var gArchKernelStack: Array[U8, 16384] = Array.Zero()
+
+@NoGc
+pub fun ArchEnableInterrupts() {
+	unsafe {
+		asm {
+			sti
+		}
+	}
+}
+
+@NoGc
+pub fun ArchDisableInterrupts() {
+	unsafe {
+		asm {
+			cli
+		}
+	}
+}
+
+@NoGc
+pub fun ArchReadFlags() -> U64 {
+	var flags: U64 = 0u64
+	unsafe {
+		asm(out flags, "rax") {
+			pushfq
+			pop rax
+			mov ${flags}, rax
+		}
+	}
+	flags
+}
+
+@NoGc
+pub fun ArchSetHooks(hooks: *abi.KernelHooks) {
+	unsafe {
+		if (hooks as U64) == 0u64 {
+			mem.Zero(&gArchHooks as *U8, SizeOf[abi.KernelHooks]())
+			return
+		}
+		gArchHooks = *hooks
+	}
+}
+
+@NoGc
+pub fun ArchInit(bootInfo: *abi.BootInfo, hooks: *abi.KernelHooks) {
+	_ = bootInfo
+	ArchDisableInterrupts()
+	ArchSetHooks(hooks)
+
+	let initialRsp0 = unsafe {
+		((&gArchKernelStack[0] as U64) + 16384u64) & 0xFFFFFFFFFFFFFFF0u64
+	}
+	GdtInit(initialRsp0)
+	PicInit()
+	IdtInit()
+	SyscallInit(initialRsp0)
+}

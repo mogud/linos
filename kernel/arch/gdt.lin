@@ -1,0 +1,96 @@
+@file:Bare
+
+// GDT (Null, KernelCS 0x08, KernelDS 0x10, UserDS 0x1B, UserCS 0x23, TSS 0x28)
+// and 64-bit TSS management.
+
+import core.mem
+import kernel.abi
+
+// 7 qwords = 56 bytes: 5 standard descriptors + 16-byte TSS descriptor at offset 0x28
+unsafe var gGdt: Array[U64, 7] = Array.Zero()
+
+// Exact packed 104-byte x86_64 TSS64 (avoids @ReprC padding on rsp0 at offset +4)
+unsafe var gTssBytes: Array[U8, 104] = Array.Zero()
+
+// Exact packed 10-byte GDTR (limit: U16 at +0, base: U64 at +2)
+unsafe var gGdtrBytes: Array[U8, 10] = Array.Zero()
+
+unsafe var gTssRsp0: U64 = 0u64
+
+@NoGc
+pub fun ArchSetTssRsp0(rsp0: U64) {
+	unsafe {
+		gTssRsp0 = rsp0
+		let base = &gTssBytes[0]
+		*((base + 4) as *U32) = (rsp0 & 0xFFFFFFFFu64) as U32
+		*((base + 8) as *U32) = (rsp0 >> 32u64) as U32
+	}
+}
+
+@NoGc
+pub fun ArchGetTssRsp0() -> U64 {
+	unsafe gTssRsp0
+}
+
+@NoGc
+fun LoadGdtAndReloadSegments(gdtrAddr: U64, codeSel: U64, dataSel: U64, tssSel: U64) {
+	unsafe {
+		asm(gdtrAddr, codeSel, dataSel, tssSel, "rax", "rcx", "rdx") {
+			mov rax, ${gdtrAddr}
+			lgdt [rax]
+			mov rcx, ${codeSel}
+			mov rdx, ${dataSel}
+			push rcx
+			.byte 0x48, 0x8D, 0x05, 0x03, 0x00, 0x00, 0x00
+			push rax
+			retfq
+			mov ds, rdx
+			mov es, rdx
+			mov ss, rdx
+			mov fs, rdx
+			mov gs, rdx
+			mov rax, ${tssSel}
+			ltr ax
+		}
+	}
+}
+
+@NoGc
+pub fun GdtInit(initialRsp0: U64) {
+	unsafe {
+		mem.Zero(&gTssBytes[0], 104)
+		// IOPB offset = sizeof(TSS) disables user I/O bitmap
+		*(((&gTssBytes[0]) + 102) as *U16) = 104u16
+		ArchSetTssRsp0(initialRsp0)
+
+		gGdt[0] = 0x0000000000000000u64 // 0x00: Null
+		gGdt[1] = 0x00AF9A000000FFFFu64 // 0x08: Kernel CS (64-bit, DPL=0)
+		gGdt[2] = 0x00CF92000000FFFFu64 // 0x10: Kernel DS (DPL=0)
+		gGdt[3] = 0x00CFF2000000FFFFu64 // 0x1B: User DS (DPL=3)
+		gGdt[4] = 0x00AFFA000000FFFFu64 // 0x23: User CS (64-bit, DPL=3)
+
+		// 0x28: 64-bit Available TSS descriptor (type 0x9, present 0x80 => 0x89)
+		let tssBase = &gTssBytes[0] as U64
+		let tssLimit: U64 = 103u64
+		let tssLow = (tssLimit & 0xFFFFu64) |
+			((tssBase & 0xFFFFFFu64) << 16u64) |
+			(0x89u64 << 40u64) |
+			(((tssLimit >> 16u64) & 0xFu64) << 48u64) |
+			(((tssBase >> 24u64) & 0xFFu64) << 56u64)
+		let tssHigh = tssBase >> 32u64
+		gGdt[5] = tssLow
+		gGdt[6] = tssHigh
+
+		let gdtBase = &gGdt[0] as U64
+		let gdtr = &gGdtrBytes[0]
+		*(gdtr as *U16) = 55u16 // 7 * 8 - 1
+		*((gdtr + 2) as *U64) = gdtBase
+
+		LoadGdtAndReloadSegments(
+			gdtr as U64,
+			abi.GDT_KERNEL_CS as U64,
+			abi.GDT_KERNEL_DS as U64,
+			abi.GDT_TSS_SEL as U64,
+		)
+	}
+}

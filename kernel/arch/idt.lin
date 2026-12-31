@@ -1,0 +1,305 @@
+@file:Bare
+
+// 256-entry 64-bit IDT using Lin's native @Interrupt handlers.
+// Handles CPU exceptions (routing Ring 3 faults to registered user-fault callback)
+// and remapped PIC IRQs: IRQ0 (32), IRQ1 (33), IRQ12 (44).
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+import kernel.boot
+
+// 256 entries * 16 bytes = 4096 bytes
+unsafe var gIdtBytes: Array[U8, 4096] = Array.Zero()
+
+// Packed 10-byte IDTR (limit: U16 at +0, base: U64 at +2)
+unsafe var gIdtrBytes: Array[U8, 10] = Array.Zero()
+
+// Callback invoked on Ring 3 CPU fault: (vec, errCode, rip, cr2) -> noreturn
+unsafe var gOnUserFault: ?CFunc[(U64, U64, U64, U64) -> Unit] = .None
+
+@NoGc
+pub fun ArchSetUserFaultHandler(handler: ?CFunc[(U64, U64, U64, U64) -> Unit]) {
+	unsafe {
+		gOnUserFault = handler
+	}
+}
+
+@NoGc
+fun ReadCr2() -> U64 {
+	var cr2: U64 = 0u64
+	unsafe {
+		asm(out cr2, "rax") {
+			mov rax, cr2
+			mov ${cr2}, rax
+		}
+	}
+	cr2
+}
+
+@NoGc
+fun HaltForever() {
+	unsafe {
+		asm {
+			cli
+		}
+	}
+	for true {
+		unsafe {
+			asm {
+				hlt
+			}
+		}
+	}
+}
+
+@NoGc
+fun HandleException(vec: U64, errCode: U64, frame: *U64) {
+	// Per x64_lower.lin @Interrupt lowering: frame points to RIP for both error-code
+	// and non-error-code vectors. frame[0]=RIP, frame[1]=CS, frame[2]=RFLAGS, frame[3]=RSP.
+	var rip: U64 = 0u64
+	var cs: U64 = 0u64
+	var cr2: U64 = 0u64
+	unsafe {
+		rip = *((frame as U64) as *U64)
+		cs = *((frame as U64 + 8u64) as *U64)
+	}
+	if vec == 14u64 {
+		cr2 = ReadCr2()
+	}
+
+	if (cs & 3u64) == 3u64 {
+		unsafe {
+			match gOnUserFault {
+				.Some(cb) => {
+					cb(vec, errCode, rip, cr2)
+				}
+				.None => {}
+			}
+		}
+	}
+
+	boot.SerialWriteStr("KERNEL_EXCEPTION vec=")
+	boot.SerialWriteU64(vec)
+	boot.SerialWriteStr(" err=")
+	boot.SerialWriteHex64(errCode)
+	boot.SerialWriteStr(" rip=")
+	boot.SerialWriteHex64(rip)
+	boot.SerialWriteStr(" cs=")
+	boot.SerialWriteHex64(cs)
+	boot.SerialWriteStr(" cr2=")
+	boot.SerialWriteHex64(cr2)
+	boot.SerialWriteLine("")
+	HaltForever()
+}
+
+@NoGc @Interrupt("DE")
+fun Isr0(frame: *U64) {
+	HandleException(0u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("DB")
+fun Isr1(frame: *U64) {
+	HandleException(1u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("NMI")
+fun Isr2(frame: *U64) {
+	HandleException(2u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("BP")
+fun Isr3(frame: *U64) {
+	HandleException(3u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("OF")
+fun Isr4(frame: *U64) {
+	HandleException(4u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("BR")
+fun Isr5(frame: *U64) {
+	HandleException(5u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("UD")
+fun Isr6(frame: *U64) {
+	HandleException(6u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("NM")
+fun Isr7(frame: *U64) {
+	HandleException(7u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("DF")
+fun Isr8(frame: *U64, errCode: U64) {
+	HandleException(8u64, errCode, frame)
+}
+
+@NoGc @Interrupt("TS")
+fun Isr10(frame: *U64, errCode: U64) {
+	HandleException(10u64, errCode, frame)
+}
+
+@NoGc @Interrupt("NP")
+fun Isr11(frame: *U64, errCode: U64) {
+	HandleException(11u64, errCode, frame)
+}
+
+@NoGc @Interrupt("SS")
+fun Isr12(frame: *U64, errCode: U64) {
+	HandleException(12u64, errCode, frame)
+}
+
+@NoGc @Interrupt("GP")
+fun Isr13(frame: *U64, errCode: U64) {
+	HandleException(13u64, errCode, frame)
+}
+
+@NoGc @Interrupt("PF")
+fun Isr14(frame: *U64, errCode: U64) {
+	HandleException(14u64, errCode, frame)
+}
+
+@NoGc @Interrupt("MF")
+fun Isr16(frame: *U64) {
+	HandleException(16u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("AC")
+fun Isr17(frame: *U64, errCode: U64) {
+	HandleException(17u64, errCode, frame)
+}
+
+@NoGc @Interrupt("irq")
+fun Isr18(frame: *U64) {
+	HandleException(18u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("XM")
+fun Isr19(frame: *U64) {
+	HandleException(19u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("VE")
+fun Isr20(frame: *U64) {
+	HandleException(20u64, 0u64, frame)
+}
+
+@NoGc @Interrupt("CP")
+fun Isr21(frame: *U64, errCode: U64) {
+	HandleException(21u64, errCode, frame)
+}
+
+@NoGc @Interrupt("irq")
+fun IsrIrq0(frame: *U64) {
+	_ = frame
+	unsafe {
+		match gArchHooks.onTimerTick {
+			.Some(cb) => cb()
+			.None => {}
+		}
+	}
+	PicSendEoi(0u8)
+}
+
+@NoGc @Interrupt("irq")
+fun IsrIrq1(frame: *U64) {
+	_ = frame
+	unsafe {
+		match gArchHooks.onKeyIrq {
+			.Some(cb) => cb()
+			.None => {}
+		}
+	}
+	PicSendEoi(1u8)
+}
+
+@NoGc @Interrupt("irq")
+fun IsrIrq12(frame: *U64) {
+	_ = frame
+	unsafe {
+		match gArchHooks.onMouseIrq {
+			.Some(cb) => cb()
+			.None => {}
+		}
+	}
+	PicSendEoi(12u8)
+}
+
+@NoGc @Interrupt("irq")
+fun IsrSpurious(frame: *U64) {
+	_ = frame
+}
+
+@NoGc
+fun IdtSetGate(vec: U8, handlerAddr: U64, attr: U8) {
+	unsafe {
+		let off = (vec as I64) * 16
+		let ptr = (&gIdtBytes[0]) + off
+		*(ptr as *U16) = (handlerAddr & 0xFFFFu64) as U16
+		*((ptr + 2) as *U16) = abi.GDT_KERNEL_CS
+		*(ptr + 4) = 0u8 // IST = 0
+		*(ptr + 5) = attr
+		*((ptr + 6) as *U16) = ((handlerAddr >> 16u64) & 0xFFFFu64) as U16
+		*((ptr + 8) as *U32) = ((handlerAddr >> 32u64) & 0xFFFFFFFFu64) as U32
+		*((ptr + 12) as *U32) = 0u32
+	}
+}
+
+@NoGc
+fun LoadIdt(idtrAddr: U64) {
+	unsafe {
+		asm(idtrAddr, "rax") {
+			mov rax, ${idtrAddr}
+			lidt [rax]
+		}
+	}
+}
+
+@NoGc
+pub fun IdtInit() {
+	unsafe {
+		mem.Zero(&gIdtBytes[0], 4096)
+		let spurious = CFunc.Of(IsrSpurious) as U64
+		var v = 0
+		for v < 256 {
+			IdtSetGate(v as U8, spurious, 0x8Eu8)
+			v = v + 1
+		}
+
+		// CPU exceptions 0..31
+		IdtSetGate(0u8, CFunc.Of(Isr0) as U64, 0x8Eu8)
+		IdtSetGate(1u8, CFunc.Of(Isr1) as U64, 0x8Eu8)
+		IdtSetGate(2u8, CFunc.Of(Isr2) as U64, 0x8Eu8)
+		IdtSetGate(3u8, CFunc.Of(Isr3) as U64, 0x8Eu8)
+		IdtSetGate(4u8, CFunc.Of(Isr4) as U64, 0x8Eu8)
+		IdtSetGate(5u8, CFunc.Of(Isr5) as U64, 0x8Eu8)
+		IdtSetGate(6u8, CFunc.Of(Isr6) as U64, 0x8Eu8)
+		IdtSetGate(7u8, CFunc.Of(Isr7) as U64, 0x8Eu8)
+		IdtSetGate(8u8, CFunc.Of(Isr8) as U64, 0x8Eu8)
+		IdtSetGate(10u8, CFunc.Of(Isr10) as U64, 0x8Eu8)
+		IdtSetGate(11u8, CFunc.Of(Isr11) as U64, 0x8Eu8)
+		IdtSetGate(12u8, CFunc.Of(Isr12) as U64, 0x8Eu8)
+		IdtSetGate(13u8, CFunc.Of(Isr13) as U64, 0x8Eu8)
+		IdtSetGate(14u8, CFunc.Of(Isr14) as U64, 0x8Eu8)
+		IdtSetGate(16u8, CFunc.Of(Isr16) as U64, 0x8Eu8)
+		IdtSetGate(17u8, CFunc.Of(Isr17) as U64, 0x8Eu8)
+		IdtSetGate(18u8, CFunc.Of(Isr18) as U64, 0x8Eu8)
+		IdtSetGate(19u8, CFunc.Of(Isr19) as U64, 0x8Eu8)
+		IdtSetGate(20u8, CFunc.Of(Isr20) as U64, 0x8Eu8)
+		IdtSetGate(21u8, CFunc.Of(Isr21) as U64, 0x8Eu8)
+
+		// Remapped PIC IRQs
+		IdtSetGate(32u8, CFunc.Of(IsrIrq0) as U64, 0x8Eu8) // IRQ0 timer
+		IdtSetGate(33u8, CFunc.Of(IsrIrq1) as U64, 0x8Eu8) // IRQ1 keyboard
+		IdtSetGate(44u8, CFunc.Of(IsrIrq12) as U64, 0x8Eu8) // IRQ12 mouse
+
+		let idtr = &gIdtrBytes[0]
+		*(idtr as *U16) = 4095u16 // 256 * 16 - 1
+		*((idtr + 2) as *U64) = &gIdtBytes[0] as U64
+		LoadIdt(idtr as U64)
+	}
+}
