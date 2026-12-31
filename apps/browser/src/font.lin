@@ -1,12 +1,15 @@
-// Self-contained 8x16 printable ASCII bitmap font (0x20..0x7E, 95 glyphs x 16 bytes),
-// UTF-8 codec, bounded direct-mapped TrueType glyph cache, and hybrid anti-aliased
-// XRGB8888 drawing primitives for LinOS Browser (zero kernel dependency).
+// Self-contained 8x16 printable ASCII bitmap font (for browser chrome / no-TTF fallback),
+// UTF-8 codec, 2048-entry direct-mapped TrueType glyph cache (arbitrary 10..64 px for all
+// ASCII + Unicode text), AA rounded/alpha 2D box renderer, and bilinear RGBA image blitter.
 
 pub const FONT_W: I32 = 8i32
 pub const FONT_H: I32 = 16i32
 
-const GLYPH_CACHE_SIZE: I64 = 1024
-const GLYPH_CACHE_MASK: U64 = 1023u64
+const GLYPH_CACHE_SIZE: I64 = 2048
+const GLYPH_CACHE_MASK: U64 = 2047u64
+
+const MIN_FONT_PX: I32 = 10i32
+const MAX_FONT_PX: I32 = 64i32
 
 const FONT_DATA: Array[U8, 1520] = [
 	// 0x20 ' '
@@ -309,7 +312,6 @@ pub fun DecodeUtf8(bs: Slice[U8], idx: I64) -> struct(U32, I64) {
 	if b0 < 0x80u32 {
 		return .(b0, idx + 1)
 	}
-	// 2-byte sequence: 0xC2..0xDF
 	if b0 >= 0xC2u32 && b0 <= 0xDFu32 {
 		if idx + 1 < n {
 			let b1 = bs[idx + 1] as U32
@@ -320,7 +322,6 @@ pub fun DecodeUtf8(bs: Slice[U8], idx: I64) -> struct(U32, I64) {
 		}
 		return .(0xFFFDu32, idx + 1)
 	}
-	// 3-byte sequence: 0xE0..0xEF
 	if b0 >= 0xE0u32 && b0 <= 0xEFu32 {
 		if idx + 2 < n {
 			let b1 = bs[idx + 1] as U32
@@ -334,7 +335,6 @@ pub fun DecodeUtf8(bs: Slice[U8], idx: I64) -> struct(U32, I64) {
 		}
 		return .(0xFFFDu32, idx + 1)
 	}
-	// 4-byte sequence: 0xF0..0xF4
 	if b0 >= 0xF0u32 && b0 <= 0xF4u32 {
 		if idx + 3 < n {
 			let b1 = bs[idx + 1] as U32
@@ -381,13 +381,13 @@ pub fun IsBreakableCjk(cp: U32) -> Bool {
 	(cp >= 0x2E80u32 && cp != 0xFFFDu32) || cp >= 0xFF00u32
 }
 
-// --- Direct-Mapped TrueType Glyph Cache ---
+// --- Direct-Mapped TrueType Glyph Cache (2048 slots) ---
 
 pub struct CachedGlyph {
 	pub valid: Bool
 	pub missing: Bool
 	pub cp: U32
-	pub emPx: I32
+	pub fontSizePx: I32
 	pub width: I32
 	pub height: I32
 	pub left: I32
@@ -406,7 +406,7 @@ fun EmptyCachedGlyph() -> CachedGlyph {
 		valid: false
 		missing: false
 		cp: 0u32
-		emPx: 0i32
+		fontSizePx: 0i32
 		width: 0i32
 		height: 0i32
 		left: 0i32
@@ -429,30 +429,67 @@ pub fun NewFontRenderer(ttf: ?Font) -> FontRenderer {
 	}
 }
 
-fun CacheSlot(cp: U32, emPx: I32) -> I64 {
-	let h = ((cp as U64) * 2654435761u64) ^ ((emPx as U64) * 40503u64)
+fun ClampFontPx(fontSizePx: I32) -> I32 {
+	if fontSizePx < MIN_FONT_PX {
+		MIN_FONT_PX
+	} else if fontSizePx > MAX_FONT_PX {
+		MAX_FONT_PX
+	} else {
+		fontSizePx
+	}
+}
+
+fun MissingFallbackAdvancePx(cp: U32, fontSizePx: I32) -> I32 {
+	if cp == 0x20u32 {
+		let adv = (fontSizePx + 2i32) / 4i32
+		return if adv < 3i32 { 3i32 } else { adv }
+	}
+	if cp <= 0x7Eu32 {
+		let adv = (fontSizePx + 1i32) / 2i32
+		return if adv < 5i32 { 5i32 } else { adv }
+	}
+	fontSizePx
+}
+
+fun CacheSlot(cp: U32, fontSizePx: I32) -> I64 {
+	let h = ((cp as U64) * 2654435761u64) ^ ((fontSizePx as U64) * 40503u64)
 	(h & GLYPH_CACHE_MASK) as I64
 }
 
-fun LookupOrRasterGlyph(var fr: FontRenderer, cp: U32, scale: I32) -> I64 {
-	let emPx = 16i32 * scale
-	let slot = CacheSlot(cp, emPx)
+pub fun FontAscentPx(fr: FontRenderer, fontSizePx: I32) -> I32 {
+	let sz = ClampFontPx(fontSizePx)
+	match fr.ttf {
+		.Some(f) => {
+			let upem = f.UnitsPerEm()
+			if upem > 0 {
+				return RoundToI64(f.Ascent() as F64 * (sz as F64 / upem as F64)) as I32
+			}
+			(sz * 4i32) / 5i32
+		}
+		.None => (sz * 4i32) / 5i32
+	}
+}
+
+fun LookupOrRasterGlyphPx(var fr: FontRenderer, cp: U32, fontSizePx: I32) -> I64 {
+	let sz = ClampFontPx(fontSizePx)
+	let slot = CacheSlot(cp, sz)
 	let cur = fr.cache[slot]
-	if cur.valid && cur.cp == cp && cur.emPx == emPx {
+	if cur.valid && cur.cp == cp && cur.fontSizePx == sz {
 		return slot
 	}
+	let fallbackAdv = MissingFallbackAdvancePx(cp, sz)
 	match fr.ttf {
 		.None => {
 			fr.cache[slot] = CachedGlyph{
 				valid: true
 				missing: true
 				cp: cp
-				emPx: emPx
+				fontSizePx: sz
 				width: 0i32
 				height: 0i32
 				left: 0i32
 				top: 0i32
-				advancePx: 8i32 * scale
+				advancePx: fallbackAdv
 				coverage: []
 			}
 			slot
@@ -464,23 +501,23 @@ fun LookupOrRasterGlyph(var fr: FontRenderer, cp: U32, scale: I32) -> I64 {
 					valid: true
 					missing: true
 					cp: cp
-					emPx: emPx
+					fontSizePx: sz
 					width: 0i32
 					height: 0i32
 					left: 0i32
 					top: 0i32
-					advancePx: 8i32 * scale
+					advancePx: fallbackAdv
 					coverage: []
 				}
 				return slot
 			}
-			match f.Rasterize(gid, emPx as F64) {
+			match f.Rasterize(gid, sz as F64) {
 				.Ok(bm) => {
 					fr.cache[slot] = CachedGlyph{
 						valid: true
 						missing: false
 						cp: cp
-						emPx: emPx
+						fontSizePx: sz
 						width: bm.width as I32
 						height: bm.height as I32
 						left: bm.left as I32
@@ -495,12 +532,12 @@ fun LookupOrRasterGlyph(var fr: FontRenderer, cp: U32, scale: I32) -> I64 {
 						valid: true
 						missing: true
 						cp: cp
-						emPx: emPx
+						fontSizePx: sz
 						width: 0i32
 						height: 0i32
 						left: 0i32
 						top: 0i32
-						advancePx: 8i32 * scale
+						advancePx: fallbackAdv
 						coverage: []
 					}
 					slot
@@ -510,15 +547,66 @@ fun LookupOrRasterGlyph(var fr: FontRenderer, cp: U32, scale: I32) -> I64 {
 	}
 }
 
-/// Computes pixel advance width for a single Unicode codepoint without rasterizing when uncached.
+/// Computes exact pixel advance width for any codepoint at arbitrary TrueType `fontSizePx` (10..64),
+/// without rasterizing when uncached. Falls back to 8x16 bitmap widths when no TTF is loaded.
+pub fun MeasureCodepointPx(fr: FontRenderer, cp: U32, fontSizePx: I32) -> I32 {
+	if cp < 0x20u32 {
+		return 0i32
+	}
+	let sz = ClampFontPx(fontSizePx)
+	match fr.ttf {
+		.None => {
+			let scale = if sz >= 24i32 { 2i32 } else { 1i32 }
+			FONT_W * scale
+		}
+		.Some(f) => {
+			let slot = CacheSlot(cp, sz)
+			let cur = fr.cache[slot]
+			if cur.valid && cur.cp == cp && cur.fontSizePx == sz {
+				return cur.advancePx
+			}
+			let gid = f.GlyphId(cp)
+			if gid == 0u32 {
+				return MissingFallbackAdvancePx(cp, sz)
+			}
+			match f.GlyphMetricsOf(gid) {
+				.Ok(m) => {
+					let adv = RoundToI64(m.advanceWidth as F64 * (sz as F64 / f.UnitsPerEm() as F64))
+					adv as I32
+				}
+				.Err(_) => MissingFallbackAdvancePx(cp, sz)
+			}
+		}
+	}
+}
+
+/// Computes exact pixel width of a UTF-8 byte slice at `fontSizePx`.
+pub fun MeasureBytesPx(fr: FontRenderer, bs: Slice[U8], fontSizePx: I32) -> I32 {
+	var total: I32 = 0i32
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		let .(cp, next) = DecodeUtf8(bs, i)
+		total += MeasureCodepointPx(fr, cp, fontSizePx)
+		i = next
+	}
+	total
+}
+
+/// Computes exact pixel width of a UTF-8 string at `fontSizePx`.
+pub fun MeasureTextPx(fr: FontRenderer, text: String, fontSizePx: I32) -> I32 {
+	MeasureBytesPx(fr, text.Bytes(), fontSizePx)
+}
+
+/// Legacy scale-based measurement helper (8x16 ASCII + TTF CJK at `16*scale`).
 pub fun MeasureCodepointWidth(fr: FontRenderer, cp: U32, scale: I32) -> I32 {
 	if cp >= 0x20u32 && cp <= 0x7Eu32 {
 		return FONT_W * scale
 	}
-	let emPx = 16i32 * scale
-	let slot = CacheSlot(cp, emPx)
+	let sz = ClampFontPx(16i32 * scale)
+	let slot = CacheSlot(cp, sz)
 	let cur = fr.cache[slot]
-	if cur.valid && cur.cp == cp && cur.emPx == emPx {
+	if cur.valid && cur.cp == cp && cur.fontSizePx == sz {
 		return cur.advancePx
 	}
 	match fr.ttf {
@@ -530,7 +618,7 @@ pub fun MeasureCodepointWidth(fr: FontRenderer, cp: U32, scale: I32) -> I32 {
 			}
 			match f.GlyphMetricsOf(gid) {
 				.Ok(m) => {
-					let adv = RoundToI64(m.advanceWidth as F64 * (emPx as F64 / f.UnitsPerEm() as F64))
+					let adv = RoundToI64(m.advanceWidth as F64 * (sz as F64 / f.UnitsPerEm() as F64))
 					adv as I32
 				}
 				.Err(_) => FONT_W * scale
@@ -539,7 +627,7 @@ pub fun MeasureCodepointWidth(fr: FontRenderer, cp: U32, scale: I32) -> I32 {
 	}
 }
 
-/// Computes exact pixel width of a UTF-8 byte slice matching `DrawTextClip` advance logic 1:1.
+/// Legacy scale-based byte slice width helper.
 pub fun MeasureBytesWidth(fr: FontRenderer, bs: Slice[U8], scale: I32) -> I32 {
 	var total: I32 = 0i32
 	var i: I64 = 0
@@ -552,12 +640,12 @@ pub fun MeasureBytesWidth(fr: FontRenderer, bs: Slice[U8], scale: I32) -> I32 {
 	total
 }
 
-/// Computes exact pixel width of a UTF-8 string matching `DrawTextClip` advance logic 1:1.
+/// Legacy scale-based string width helper.
 pub fun MeasureTextWidth(fr: FontRenderer, text: String, scale: I32) -> I32 {
 	MeasureBytesWidth(fr, text.Bytes(), scale)
 }
 
-// --- 8x16 ASCII & Clipped Hybrid XRGB8888 Primitives ---
+// --- Clipped 2D Alpha, Rounded-Box & Bilinear Image Primitives ---
 
 pub fun GlyphRow(ch: U8, row: I32) -> U8 {
 	if row < 0i32 || row >= FONT_H {
@@ -570,6 +658,112 @@ pub fun GlyphRow(ch: U8, row: I32) -> U8 {
 		idx = ((0x3Fu8 - 0x20u8) as I64) * 16
 	}
 	FONT_DATA[idx + (row as I64)]
+}
+
+fun BlendPixelXYClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	fg: U32,
+	alpha: U8,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if alpha == 0u8 || x < clipX0 || x >= clipX1 || x < 0i32 || x >= stride || y < clipY0 || y >= clipY1 {
+		return
+	}
+	let off = (y * stride + x) as I64
+	unsafe {
+		let p = buf + off
+		if alpha == 255u8 {
+			*p = fg
+		} else {
+			let bg = *p
+			let a = alpha as U32
+			let inv = 255u32 - a
+			let r = (((fg >> 16u32) & 0xFFu32) * a + ((bg >> 16u32) & 0xFFu32) * inv) / 255u32
+			let g = (((fg >> 8u32) & 0xFFu32) * a + ((bg >> 8u32) & 0xFFu32) * inv) / 255u32
+			let b = ((fg & 0xFFu32) * a + (bg & 0xFFu32) * inv) / 255u32
+			*p = (r << 16u32) | (g << 8u32) | b
+		}
+	}
+}
+
+fun BlendPixelClip(buf: *U32, stride: I32, x: I32, y: I32, fg: U32, alpha: U8, maxX: I32, clipY0: I32, clipY1: I32) {
+	BlendPixelXYClip(buf, stride, x, y, fg, alpha, 0i32, maxX, clipY0, clipY1)
+}
+
+fun ClampRadius(radius: I32, w: I32, h: I32) -> I32 {
+	if radius <= 0i32 || w <= 0i32 || h <= 0i32 {
+		return 0i32
+	}
+	let maxR = (if w < h { w } else { h }) / 2i32
+	if radius > maxR { maxR } else { radius }
+}
+
+/// 4x4 subpixel anti-aliased coverage (0..=255) for a rounded rectangle `[0,w) x [0,h)`.
+/// Fast-paths flat interior pixels in O(1); uses zero `Sqrt` calls.
+fun RoundedRectCoverage(lx: I32, ly: I32, w: I32, h: I32, rad: I32) -> U8 {
+	if lx < 0i32 || ly < 0i32 || lx >= w || ly >= h {
+		return 0u8
+	}
+	if rad <= 0i32 {
+		return 255u8
+	}
+	var cx: F64 = 0.0
+	var cy: F64 = 0.0
+	var inCorner = false
+	if lx < rad && ly < rad {
+		cx = rad as F64
+		cy = rad as F64
+		inCorner = true
+	} else if lx >= w - rad && ly < rad {
+		cx = (w - rad) as F64
+		cy = rad as F64
+		inCorner = true
+	} else if lx < rad && ly >= h - rad {
+		cx = rad as F64
+		cy = (h - rad) as F64
+		inCorner = true
+	} else if lx >= w - rad && ly >= h - rad {
+		cx = (w - rad) as F64
+		cy = (h - rad) as F64
+		inCorner = true
+	}
+	if !inCorner {
+		return 255u8
+	}
+	let rF = rad as F64
+	let r2 = rF * rF
+	let lxF = lx as F64
+	let lyF = ly as F64
+	var hits: I32 = 0i32
+	var sj: I32 = 0i32
+	for sj < 4i32 {
+		let sy = lyF + (sj as F64 + 0.5) * 0.25
+		let dy = sy - cy
+		let dy2 = dy * dy
+		var si: I32 = 0i32
+		for si < 4i32 {
+			let sx = lxF + (si as F64 + 0.5) * 0.25
+			let dx = sx - cx
+			if dx * dx + dy2 <= r2 {
+				hits += 1i32
+			}
+			si += 1i32
+		}
+		sj += 1i32
+	}
+	if hits <= 0i32 {
+		0u8
+	} else if hits >= 16i32 {
+		255u8
+	} else {
+		((hits * 255i32 + 8i32) / 16i32) as U8
+	}
 }
 
 pub fun FillRectClip(
@@ -601,6 +795,345 @@ pub fun FillRectClip(
 			x += 1i32
 		}
 		y += 1i32
+	}
+}
+
+pub fun FillRectAlphaClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	w: I32,
+	h: I32,
+	rgb: U32,
+	alpha: U8,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if w <= 0i32 || h <= 0i32 || alpha == 0u8 {
+		return
+	}
+	var sx0 = if x < clipX0 { clipX0 } else { x }
+	if sx0 < 0i32 { sx0 = 0i32 }
+	var sx1 = if x + w > clipX1 { clipX1 } else { x + w }
+	if sx1 > stride { sx1 = stride }
+	let sy0 = if y < clipY0 { clipY0 } else { y }
+	let sy1 = if y + h > clipY1 { clipY1 } else { y + h }
+	if sx0 >= sx1 || sy0 >= sy1 {
+		return
+	}
+	if alpha == 255u8 {
+		var py = sy0
+		for py < sy1 {
+			let rowOff = (py * stride) as I64
+			var px = sx0
+			for px < sx1 {
+				unsafe {
+					*(buf + rowOff + (px as I64)) = rgb
+				}
+				px += 1i32
+			}
+			py += 1i32
+		}
+		return
+	}
+	var py = sy0
+	for py < sy1 {
+		var px = sx0
+		for px < sx1 {
+			BlendPixelXYClip(buf, stride, px, py, rgb, alpha, sx0, sx1, sy0, sy1)
+			px += 1i32
+		}
+		py += 1i32
+	}
+}
+
+pub fun DrawBoxClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	w: I32,
+	h: I32,
+	bgRgb: U32,
+	bgAlpha: U8,
+	borderT: I32,
+	borderR: I32,
+	borderB: I32,
+	borderL: I32,
+	colT: U32,
+	colR: U32,
+	colB: U32,
+	colL: U32,
+	radius: I32,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	var cx0 = if clipX0 < 0i32 { 0i32 } else { clipX0 }
+	var cx1 = if clipX1 > stride { stride } else { clipX1 }
+	var sx0 = if x < cx0 { cx0 } else { x }
+	var sx1 = if x + w > cx1 { cx1 } else { x + w }
+	var sy0 = if y < clipY0 { clipY0 } else { y }
+	var sy1 = if y + h > clipY1 { clipY1 } else { y + h }
+	if sx0 >= sx1 || sy0 >= sy1 {
+		return
+	}
+
+	let rad = ClampRadius(radius, w, h)
+	let bt = if borderT > 0i32 { borderT } else { 0i32 }
+	let br = if borderR > 0i32 { borderR } else { 0i32 }
+	let bb = if borderB > 0i32 { borderB } else { 0i32 }
+	let bl = if borderL > 0i32 { borderL } else { 0i32 }
+	let uniformBorder = bt > 0i32 && bt == br && br == bb && bb == bl &&
+		colT == colR && colR == colB && colB == colL
+
+	if uniformBorder && rad > 0i32 {
+		let b = bt
+		let iw = w - 2i32 * b
+		let ih = h - 2i32 * b
+		let irad = if rad > b { rad - b } else { 0i32 }
+		var py = sy0
+		for py < sy1 {
+			let ly = py - y
+			let inFlatY = ly >= rad && ly < h - rad
+			var px = sx0
+			for px < sx1 {
+				let lx = px - x
+				if inFlatY {
+					if lx < b || lx >= w - b {
+						BlendPixelXYClip(buf, stride, px, py, colT, 255u8, cx0, cx1, clipY0, clipY1)
+					} else if bgAlpha > 0u8 {
+						BlendPixelXYClip(buf, stride, px, py, bgRgb, bgAlpha, cx0, cx1, clipY0, clipY1)
+					}
+				} else {
+					let oCov = RoundedRectCoverage(lx, ly, w, h, rad)
+					if oCov > 0u8 {
+						if iw > 0i32 && ih > 0i32 && lx >= b && lx < b + iw && ly >= b && ly < b + ih {
+							let iCov = RoundedRectCoverage(lx - b, ly - b, iw, ih, irad)
+							if iCov == 255u8 {
+								if bgAlpha > 0u8 {
+									BlendPixelXYClip(buf, stride, px, py, bgRgb, bgAlpha, cx0, cx1, clipY0, clipY1)
+								}
+							} else if iCov == 0u8 {
+								BlendPixelXYClip(buf, stride, px, py, colT, oCov, cx0, cx1, clipY0, clipY1)
+							} else {
+								BlendPixelXYClip(buf, stride, px, py, colT, oCov, cx0, cx1, clipY0, clipY1)
+								if bgAlpha > 0u8 {
+									let ba = (((bgAlpha as U32) * (iCov as U32)) / 255u32) as U8
+									BlendPixelXYClip(buf, stride, px, py, bgRgb, ba, cx0, cx1, clipY0, clipY1)
+								}
+							}
+						} else {
+							BlendPixelXYClip(buf, stride, px, py, colT, oCov, cx0, cx1, clipY0, clipY1)
+						}
+					}
+				}
+				px += 1i32
+			}
+			py += 1i32
+		}
+		return
+	}
+
+	// Background fill
+	if bgAlpha > 0u8 {
+		if rad <= 0i32 {
+			FillRectAlphaClip(buf, stride, x, y, w, h, bgRgb, bgAlpha, cx0, cx1, clipY0, clipY1)
+		} else {
+			var py = sy0
+			for py < sy1 {
+				let ly = py - y
+				if ly >= rad && ly < h - rad {
+					FillRectAlphaClip(buf, stride, sx0, py, sx1 - sx0, 1i32, bgRgb, bgAlpha, cx0, cx1, clipY0, clipY1)
+				} else {
+					var px = sx0
+					for px < sx1 {
+						let cov = RoundedRectCoverage(px - x, ly, w, h, rad)
+						if cov > 0u8 {
+							let a = if bgAlpha == 255u8 { cov } else { (((bgAlpha as U32) * (cov as U32)) / 255u32) as U8 }
+							BlendPixelXYClip(buf, stride, px, py, bgRgb, a, cx0, cx1, clipY0, clipY1)
+						}
+						px += 1i32
+					}
+				}
+				py += 1i32
+			}
+		}
+	}
+
+	// Per-side borders (masked against outer rounded rect when radius > 0)
+	if rad <= 0i32 {
+		if bt > 0i32 {
+			FillRectAlphaClip(buf, stride, x, y, w, bt, colT, 255u8, cx0, cx1, clipY0, clipY1)
+		}
+		if bb > 0i32 {
+			FillRectAlphaClip(buf, stride, x, y + h - bb, w, bb, colB, 255u8, cx0, cx1, clipY0, clipY1)
+		}
+		if bl > 0i32 {
+			FillRectAlphaClip(buf, stride, x, y, bl, h, colL, 255u8, cx0, cx1, clipY0, clipY1)
+		}
+		if br > 0i32 {
+			FillRectAlphaClip(buf, stride, x + w - br, y, br, h, colR, 255u8, cx0, cx1, clipY0, clipY1)
+		}
+		return
+	}
+	if bt > 0i32 || br > 0i32 || bb > 0i32 || bl > 0i32 {
+		var py = sy0
+		for py < sy1 {
+			let ly = py - y
+			var px = sx0
+			for px < sx1 {
+				let lx = px - x
+				let inT = bt > 0i32 && ly < bt
+				let inB = bb > 0i32 && ly >= h - bb
+				let inL = bl > 0i32 && lx < bl
+				let inR = br > 0i32 && lx >= w - br
+				if inT || inB || inL || inR {
+					let cov = RoundedRectCoverage(lx, ly, w, h, rad)
+					if cov > 0u8 {
+						let col = if inT { colT } else if inB { colB } else if inL { colL } else { colR }
+						BlendPixelXYClip(buf, stride, px, py, col, cov, cx0, cx1, clipY0, clipY1)
+					}
+				}
+				px += 1i32
+			}
+			py += 1i32
+		}
+	}
+}
+
+pub fun BlitImageClip(
+	buf: *U32,
+	stride: I32,
+	dx: I32,
+	dy: I32,
+	dw: I32,
+	dh: I32,
+	imgW: I32,
+	imgH: I32,
+	rgba: List[U8],
+	radius: I32,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if dw <= 0i32 || dh <= 0i32 || imgW <= 0i32 || imgH <= 0i32 {
+		return
+	}
+	let need = (imgW as I64) * (imgH as I64) * 4
+	if rgba.Len() < need {
+		return
+	}
+	var cx0 = if clipX0 < 0i32 { 0i32 } else { clipX0 }
+	var cx1 = if clipX1 > stride { stride } else { clipX1 }
+	var sx0 = if dx < cx0 { cx0 } else { dx }
+	var sx1 = if dx + dw > cx1 { cx1 } else { dx + dw }
+	var sy0 = if dy < clipY0 { clipY0 } else { dy }
+	var sy1 = if dy + dh > clipY1 { clipY1 } else { dy + dh }
+	if sx0 >= sx1 || sy0 >= sy1 {
+		return
+	}
+
+	let rad = ClampRadius(radius, dw, dh)
+	let isOneToOne = dw == imgW && dh == imgH
+	let imgW64 = imgW as I64
+
+	if isOneToOne {
+		var py = sy0
+		for py < sy1 {
+			let ly = py - dy
+			let rowBase = (ly as I64) * imgW64 * 4
+			var px = sx0
+			for px < sx1 {
+				let lx = px - dx
+				let idx = rowBase + (lx as I64) * 4
+				var a = rgba[idx + 3]
+				if a > 0u8 {
+					if rad > 0i32 {
+						let cov = RoundedRectCoverage(lx, ly, dw, dh, rad)
+						a = (((a as U32) * (cov as U32)) / 255u32) as U8
+					}
+					if a > 0u8 {
+						let rgb = ((rgba[idx] as U32) << 16u32) | ((rgba[idx + 1] as U32) << 8u32) | (rgba[idx + 2] as U32)
+						BlendPixelXYClip(buf, stride, px, py, rgb, a, cx0, cx1, clipY0, clipY1)
+					}
+				}
+				px += 1i32
+			}
+			py += 1i32
+		}
+		return
+	}
+
+	// Bilinear scaling using fixed-point 8-bit fractional weights (zero FPU overhead per pixel)
+	let maxSx = (imgW - 1i32) as I64
+	let maxSy = (imgH - 1i32) as I64
+	let dw64 = dw as I64
+	let dh64 = dh as I64
+	var py = sy0
+	for py < sy1 {
+		let ly = py - dy
+		let syFp = ((ly as I64) * (imgH as I64) * 256) / dh64
+		var y0 = syFp >> 8
+		var fy = syFp & 255
+		if y0 > maxSy {
+			y0 = maxSy
+			fy = 0
+		}
+		let y1 = if y0 < maxSy { y0 + 1 } else { maxSy }
+		let invFy = 256 - fy
+		let row0 = y0 * imgW64 * 4
+		let row1 = y1 * imgW64 * 4
+
+		var px = sx0
+		for px < sx1 {
+			let lx = px - dx
+			let sxFp = ((lx as I64) * (imgW as I64) * 256) / dw64
+			var x0 = sxFp >> 8
+			var fx = sxFp & 255
+			if x0 > maxSx {
+				x0 = maxSx
+				fx = 0
+			}
+			let x1 = if x0 < maxSx { x0 + 1 } else { maxSx }
+			let invFx = 256 - fx
+
+			let i00 = row0 + x0 * 4
+			let i10 = row0 + x1 * 4
+			let i01 = row1 + x0 * 4
+			let i11 = row1 + x1 * 4
+
+			let w00 = invFx * invFy
+			let w10 = fx * invFy
+			let w01 = invFx * fy
+			let w11 = fx * fy
+
+			let aS = (rgba[i00 + 3] as I64 * w00 + rgba[i10 + 3] as I64 * w10 + rgba[i01 + 3] as I64 * w01 + rgba[i11 + 3] as I64 * w11) >> 16
+			if aS > 0 {
+				var a = if aS > 255 { 255u8 } else { aS as U8 }
+				if rad > 0i32 {
+					let cov = RoundedRectCoverage(lx, ly, dw, dh, rad)
+					a = (((a as U32) * (cov as U32)) / 255u32) as U8
+				}
+				if a > 0u8 {
+					let r = (rgba[i00] as I64 * w00 + rgba[i10] as I64 * w10 + rgba[i01] as I64 * w01 + rgba[i11] as I64 * w11) >> 16
+					let g = (rgba[i00 + 1] as I64 * w00 + rgba[i10 + 1] as I64 * w10 + rgba[i01 + 1] as I64 * w01 + rgba[i11 + 1] as I64 * w11) >> 16
+					let b = (rgba[i00 + 2] as I64 * w00 + rgba[i10 + 2] as I64 * w10 + rgba[i01 + 2] as I64 * w01 + rgba[i11 + 2] as I64 * w11) >> 16
+					let rgb = ((r as U32) << 16u32) | ((g as U32) << 8u32) | (b as U32)
+					BlendPixelXYClip(buf, stride, px, py, rgb, a, cx0, cx1, clipY0, clipY1)
+				}
+			}
+			px += 1i32
+		}
+		py += 1i32
 	}
 }
 
@@ -668,24 +1201,35 @@ pub fun DrawCharClip(
 	}
 }
 
-fun BlendPixelClip(buf: *U32, stride: I32, x: I32, y: I32, fg: U32, alpha: U8, maxX: I32, clipY0: I32, clipY1: I32) {
-	if alpha == 0u8 || x < 0i32 || x >= maxX || x >= stride || y < clipY0 || y >= clipY1 {
+fun DrawMissingGlyphPxClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	fg: U32,
+	fontSizePx: I32,
+	adv: I32,
+	maxX: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	let bw = if adv > 4i32 { adv - 2i32 } else { adv }
+	let bh = (fontSizePx * 11i32) / 16i32
+	let bx = x + 1i32
+	let by = y + (fontSizePx * 2i32) / 16i32
+	if bw < 3i32 || bh < 4i32 {
 		return
 	}
-	let off = (y * stride + x) as I64
-	unsafe {
-		let p = buf + off
-		if alpha == 255u8 {
-			*p = fg
-		} else {
-			let bg = *p
-			let a = alpha as U32
-			let inv = 255u32 - a
-			let r = (((fg >> 16u32) & 0xFFu32) * a + ((bg >> 16u32) & 0xFFu32) * inv) / 255u32
-			let g = (((fg >> 8u32) & 0xFFu32) * a + ((bg >> 8u32) & 0xFFu32) * inv) / 255u32
-			let b = ((fg & 0xFFu32) * a + (bg & 0xFFu32) * inv) / 255u32
-			*p = (r << 16u32) | (g << 8u32) | b
-		}
+	let rx1 = if bx + bw > maxX { maxX } else { bx + bw }
+	if rx1 <= bx {
+		return
+	}
+	let rw = rx1 - bx
+	FillRectClip(buf, stride, bx, by, rw, 1i32, fg, clipY0, clipY1)
+	FillRectClip(buf, stride, bx, by + bh - 1i32, rw, 1i32, fg, clipY0, clipY1)
+	FillRectClip(buf, stride, bx, by, 1i32, bh, fg, clipY0, clipY1)
+	if bx + bw <= maxX {
+		FillRectClip(buf, stride, bx + bw - 1i32, by, 1i32, bh, fg, clipY0, clipY1)
 	}
 }
 
@@ -707,15 +1251,15 @@ fun DrawMissingGlyphClip(buf: *U32, stride: I32, x: I32, y: I32, fg: U32, scale:
 	}
 }
 
-fun BlitCachedGlyphClip(
+fun BlitCachedGlyphPxClip(
 	buf: *U32,
 	stride: I32,
 	cx: I32,
-	y: I32,
+	baseY: I32,
 	entry: CachedGlyph,
 	fg: U32,
-	scale: I32,
 	bold: Bool,
+	italic: Bool,
 	maxX: I32,
 	clipY0: I32,
 	clipY1: I32,
@@ -723,7 +1267,6 @@ fun BlitCachedGlyphClip(
 	if entry.width <= 0i32 || entry.height <= 0i32 {
 		return
 	}
-	let baseY = y + 13i32 * scale
 	let gy0 = baseY - entry.top
 	if gy0 + entry.height <= clipY0 || gy0 >= clipY1 {
 		return
@@ -731,16 +1274,18 @@ fun BlitCachedGlyphClip(
 	let gx0 = cx + entry.left
 	let w = entry.width
 	let h = entry.height
+	let halfH = h / 2i32
 	var row: I32 = 0i32
 	for row < h {
 		let py = gy0 + row
 		if py >= clipY0 && py < clipY1 {
+			let shear = if italic && row < halfH { 1i32 } else { 0i32 }
 			let rowBase = (row * w) as I64
 			var col: I32 = 0i32
 			for col < w {
 				let cov = entry.coverage[rowBase + (col as I64)]
 				if cov != 0u8 {
-					let px = gx0 + col
+					let px = gx0 + col + shear
 					BlendPixelClip(buf, stride, px, py, fg, cov, maxX, clipY0, clipY1)
 					if bold {
 						BlendPixelClip(buf, stride, px + 1i32, py, fg, cov, maxX, clipY0, clipY1)
@@ -753,6 +1298,66 @@ fun BlitCachedGlyphClip(
 	}
 }
 
+/// Renders UTF-8 text using the TrueType font at arbitrary `fontSizePx` (clamped 10..64)
+/// for BOTH ASCII and non-ASCII Unicode. Falls back to 8x16 bitmap font if no TTF is loaded.
+pub fun DrawTextPxClip(
+	var fr: FontRenderer,
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	text: String,
+	fg: U32,
+	fontSizePx: I32,
+	bold: Bool,
+	italic: Bool,
+	underline: Bool,
+	maxX: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	let sz = ClampFontPx(fontSizePx)
+	match fr.ttf {
+		.None => {
+			let scale = if sz >= 24i32 { 2i32 } else { 1i32 }
+			DrawTextClip(var fr, buf, stride, x, y, text, fg, scale, bold, italic, underline, maxX, clipY0, clipY1)
+		}
+		.Some(_) => {
+			let baseY = y + FontAscentPx(fr, sz)
+			let bs = text.Bytes()
+			let n = bs.Len()
+			var cx = x
+			var i: I64 = 0
+			for i < n {
+				let .(cp, next) = DecodeUtf8(bs, i)
+				if cp >= 0x20u32 {
+					let slot = LookupOrRasterGlyphPx(var fr, cp, sz)
+					let entry = fr.cache[slot]
+					if cx + entry.advancePx > maxX && cx > x {
+						break
+					}
+					if entry.missing {
+						if cp != 0x20u32 {
+							DrawMissingGlyphPxClip(buf, stride, cx, y, fg, sz, entry.advancePx, maxX, clipY0, clipY1)
+						}
+					} else {
+						BlitCachedGlyphPxClip(buf, stride, cx, baseY, entry, fg, bold, italic, maxX, clipY0, clipY1)
+					}
+					cx += entry.advancePx
+				}
+				i = next
+			}
+			if underline && cx > x {
+				let uy = baseY + (if sz >= 24i32 { 3i32 } else { 2i32 })
+				let uh = if sz >= 24i32 { 2i32 } else { 1i32 }
+				FillRectClip(buf, stride, x, uy, cx - x, uh, fg, clipY0, clipY1)
+			}
+		}
+	}
+}
+
+/// Legacy hybrid renderer: crisp 8x16 bitmap for printable ASCII (chrome / fallback) +
+/// cached anti-aliased TrueType for non-ASCII Unicode at `16 * scale` px.
 pub fun DrawTextClip(
 	var fr: FontRenderer,
 	buf: *U32,
@@ -772,6 +1377,8 @@ pub fun DrawTextClip(
 	let bs = text.Bytes()
 	let n = bs.Len()
 	let asciiAdv = FONT_W * scale
+	let sz = ClampFontPx(16i32 * scale)
+	let baseY = y + 13i32 * scale
 	var cx = x
 	var i: I64 = 0
 	for i < n {
@@ -783,7 +1390,7 @@ pub fun DrawTextClip(
 			DrawCharClip(buf, stride, cx, y, cp as U8, fg, scale, bold, italic, clipY0, clipY1)
 			cx += asciiAdv
 		} else if cp > 0x7Eu32 {
-			let slot = LookupOrRasterGlyph(var fr, cp, scale)
+			let slot = LookupOrRasterGlyphPx(var fr, cp, sz)
 			let entry = fr.cache[slot]
 			if cx + entry.advancePx > maxX && cx > x {
 				break
@@ -791,7 +1398,7 @@ pub fun DrawTextClip(
 			if entry.missing {
 				DrawMissingGlyphClip(buf, stride, cx, y, fg, scale, maxX, clipY0, clipY1)
 			} else {
-				BlitCachedGlyphClip(buf, stride, cx, y, entry, fg, scale, bold, maxX, clipY0, clipY1)
+				BlitCachedGlyphPxClip(buf, stride, cx, baseY, entry, fg, bold, false, maxX, clipY0, clipY1)
 			}
 			cx += entry.advancePx
 		}
