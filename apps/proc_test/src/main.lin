@@ -1,0 +1,94 @@
+// LinOS M2 Ring 3 process & stdio pipe integration test (`PROC_TEST.A`).
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true apps/proc_test -o build/esp/APPS/PROC_TEST.A
+
+import std.os
+import std.process
+
+fun Fail(msg: String) {
+	Println("PROC_TEST_FAIL: " + msg)
+	os.Exit(1)
+}
+
+fun Contains(haystack: String, needle: String) -> Bool {
+	let h = haystack.Bytes()
+	let n = needle.Bytes()
+	if n.Len() == 0 {
+		return true
+	}
+	if h.Len() < n.Len() {
+		return false
+	}
+	var i: I64 = 0
+	let limit = h.Len() - n.Len()
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < n.Len() {
+			if h[i + j] != n[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+pub fun Main() {
+	// 1. Verify os.Args() and os.Cwd()
+	let args = os.Args()
+	Println("PROC_ARGS_COUNT=" + args.Len().ToString())
+
+	match os.Cwd() {
+		.Err(e) => Fail("Cwd initial: " + e.ToString())
+		.Ok(cwd) => {
+			Println("PROC_CWD_INIT=" + cwd)
+		}
+	}
+
+	// 2. Verify os.SetEnv / os.Env round-trip
+	match os.SetEnv("LINOS_TEST_VAR", "ok42") {
+		.Err(e) => Fail("SetEnv: " + e.ToString())
+		.Ok(_) => {}
+	}
+	let envVal = os.Env("LINOS_TEST_VAR")
+	if envVal != "ok42" {
+		Fail("Env round-trip mismatch: got=" + envVal)
+	}
+
+	// 3. Verify os.Chdir("/apps") and os.Cwd() == "/apps"
+	match os.Chdir("/apps") {
+		.Err(e) => Fail("Chdir /apps: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match os.Cwd() {
+		.Err(e) => Fail("Cwd after chdir: " + e.ToString())
+		.Ok(cwd) => {
+			if cwd != "/apps" {
+				Fail("expected cwd=/apps, got=" + cwd)
+			}
+		}
+	}
+
+	// 4. Spawn /apps/hello.a --selftest with piped stdout and verify output + exit code 0
+	var cmd = process.Command.New("/apps/hello.a")
+	cmd.Arg("--selftest")
+	let outRes = cmd.Output()
+	match outRes {
+		.Err(e) => Fail("spawn /apps/hello.a: " + e.ToString())
+		.Ok(out) => {
+			if out.status != 0 {
+				Fail("hello.a exit status=" + out.status.ToString())
+			}
+			if !Contains(out.stdout, "HELLO_FROM_RING3_OK") {
+				Fail("hello.a captured stdout missing HELLO_FROM_RING3_OK; got=" + out.stdout)
+			}
+		}
+	}
+
+	Println("PROC_TEST_ALL_PASS")
+}

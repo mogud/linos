@@ -1,0 +1,213 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun ReadBootFieldU16(img: Slice[U8], off: I64) -> U16 {
+	ReadU16LE(img, off)
+}
+
+fun ReadBootFieldU32(img: Slice[U8], off: I64) -> U32 {
+	ReadU32LE(img, off)
+}
+
+fun CalcEntryChecksum(img: Slice[U8], entryOff: I64) -> U8 {
+	var s11: Array[U8, 11] = Array.Zero()
+	var i: I64 = 0
+	for i < 11 {
+		s11[i] = img[entryOff + i]
+		i += 1
+	}
+	ShortNameChecksum(s11)
+}
+
+fun FindShortNameInCluster(img: Slice[U8], dataStartSec: I64, secPerClus: I64, clus: I64, target: String) -> I64 {
+	let off = (dataStartSec + (clus - 2) * secPerClus) * 512
+	let maxOff = off + secPerClus * 512
+	let tbs = target.Bytes()
+	var cur = off
+	for cur + 32 <= maxOff {
+		let first = img[cur]
+		if first == 0u8 {
+			break
+		}
+		if img[cur + 11] != 0x0Fu8 {
+			var matched = true
+			var i: I64 = 0
+			for i < 11 {
+				if img[cur + i] != tbs[i] {
+					matched = false
+					break
+				}
+				i += 1
+			}
+			if matched {
+				return cur
+			}
+		}
+		cur += 32
+	}
+	-1
+}
+
+fun ReadLfnAbove(img: Slice[U8], entryOff: I64) -> String {
+	// Collect preceding LFN entries in order (entryOff - 32 is seq 1).
+	var chars: List[U8] = []
+	var cur = entryOff - 32
+	var done = false
+	for cur >= 0 && !done {
+		if img[cur + 11] != 0x0Fu8 {
+			break
+		}
+		let ord = img[cur]
+		let offsets: Array[I64, 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+		var k: I64 = 0
+		for k < 13 {
+			let ch = ReadU16LE(img, cur + offsets[k])
+			if ch == 0u16 {
+				done = true
+				break
+			}
+			chars.Push(ch as U8)
+			k += 1
+		}
+		if (ord & 0x40u8) != 0u8 {
+			break
+		}
+		cur -= 32
+	}
+	let sb = StringBuilder.WithCapacity(chars.Len())
+	var i: I64 = 0
+	for i < chars.Len() {
+		sb.AppendByte(chars[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestMkfat32BpbAndRoundTrip(t: ^testing.Test) {
+	let baseDir = "build/test_mkfat32_src"
+	let subDir = baseDir + "/sub_dir"
+	_ = fs.RemoveAllForce(baseDir)
+	t.Assert(fs.EnsureDir(subDir).IsOk(), "mkdir test src")
+	t.Assert(fs.WriteText(baseDir + "/readme.txt", "Hello LinOS FAT32!\n").IsOk(), "write readme")
+	t.Assert(fs.WriteText(baseDir + "/README.TXT", "Upper clash test\n").IsOk(), "write clash")
+
+	// Multi-cluster file (5000 bytes -> spans 10 clusters at 512B/clus)
+	var big: List[U8] = []
+	var bi: I64 = 0
+	for bi < 5000 {
+		big.Push(((bi * 31 + 7) & 0xFF) as U8)
+		bi += 1
+	}
+	t.Assert(fs.WriteBytes(subDir + "/very_long_filename_test.bin", big[0..big.Len()]).IsOk(), "write big")
+
+	let imgRes = BuildFat32Image(40, baseDir)
+	_ = fs.RemoveAllForce(baseDir)
+	var img: List[U8] = []
+	match imgRes {
+		.Ok(b) => { img = b }
+		.Err(e) => {
+			t.Assert(false, "BuildFat32Image failed: " + e)
+			return
+		}
+	}
+	let sl = img[0..img.Len()]
+
+	// Verify BPB and backup boot sector
+	t.Equal(img.Len(), 40 * 1024 * 1024)
+	t.Equal(ReadBootFieldU16(sl, 11) as I64, 512)
+	let secPerClus = sl[13] as I64
+	t.Equal(secPerClus, 1) // < 260 MiB -> 1 sec/clus
+	t.Equal(ReadBootFieldU16(sl, 14) as I64, 32)
+	t.Equal(sl[16] as I64, 2)
+	let totSec = ReadBootFieldU32(sl, 32) as I64
+	let fatSz = ReadBootFieldU32(sl, 36) as I64
+	let rootClus = ReadBootFieldU32(sl, 44) as I64
+	let dataStartSec = 32 + 2 * fatSz
+	let clusterCount = (totSec - dataStartSec) / secPerClus
+	t.Assert(clusterCount >= 65525, "FAT32 requires >= 65525 clusters")
+	t.Equal(rootClus, 2)
+	t.Equal(sl[510] as I64, 0x55)
+	t.Equal(sl[511] as I64, 0xAA)
+	// Backup boot sector matches LBA 0
+	t.Equal(ReadBootFieldU32(sl, 6 * 512 + 32) as I64, totSec)
+	t.Equal(ReadBootFieldU32(sl, 6 * 512 + 36) as I64, fatSz)
+
+	// FAT[0], FAT[1], FAT[2]
+	let fat0Off = 32 * 512
+	let fat1Off = (32 + fatSz) * 512
+	t.Equal(ReadU32LE(sl, fat0Off) as I64, 0x0FFFFFF8)
+	t.Equal(ReadU32LE(sl, fat0Off + 4) as I64, 0x0FFFFFFF)
+	t.Equal(ReadU32LE(sl, fat1Off) as I64, 0x0FFFFFF8)
+	t.Equal(ReadU32LE(sl, fat1Off + 4) as I64, 0x0FFFFFFF)
+
+	// Check FSInfo signatures
+	t.Equal(ReadU32LE(sl, 512) as I64, 0x41615252)
+	t.Equal(ReadU32LE(sl, 512 + 484) as I64, 0x61417272)
+
+	// Verify sub_dir exists, has valid LFN checksum, and "." / ".." (parent == 0 for root)
+	let subEntryOff = FindShortNameInCluster(sl, dataStartSec, secPerClus, 2, "SUB_DIR    ")
+	t.Assert(subEntryOff > 0, "SUB_DIR entry must exist in root")
+	t.Equal(ReadLfnAbove(sl, subEntryOff), "sub_dir")
+	t.Equal(sl[subEntryOff - 32 + 13] as I64, CalcEntryChecksum(sl, subEntryOff) as I64)
+
+	let subClus = (ReadU16LE(sl, subEntryOff + 26) as I64) | ((ReadU16LE(sl, subEntryOff + 20) as I64) << 16)
+	let dotOff = FindShortNameInCluster(sl, dataStartSec, secPerClus, subClus, ".          ")
+	let dotdotOff = FindShortNameInCluster(sl, dataStartSec, secPerClus, subClus, "..         ")
+	t.Assert(dotOff >= 0, ". entry missing")
+	t.Assert(dotdotOff >= 0, ".. entry missing")
+	let dotClus = (ReadU16LE(sl, dotOff + 26) as I64) | ((ReadU16LE(sl, dotOff + 20) as I64) << 16)
+	let dotdotClus = (ReadU16LE(sl, dotdotOff + 26) as I64) | ((ReadU16LE(sl, dotdotOff + 20) as I64) << 16)
+	t.Equal(dotClus, subClus)
+	t.Equal(dotdotClus, 0) // Parent is root cluster 2 -> must be 0 per FAT32 spec
+
+	// Verify multi-cluster LFN file bytes round-trip cleanly
+	let bigEntryOff = FindShortNameInCluster(sl, dataStartSec, secPerClus, subClus, "VERY_L~1BIN")
+	t.Assert(bigEntryOff > 0, "LFN short entry VERY_L~1BIN must exist")
+	t.Equal(ReadLfnAbove(sl, bigEntryOff), "very_long_filename_test.bin")
+	t.Equal(sl[bigEntryOff - 32 + 13] as I64, CalcEntryChecksum(sl, bigEntryOff) as I64)
+	let fileSz = ReadU32LE(sl, bigEntryOff + 28) as I64
+	t.Equal(fileSz, 5000)
+	var curClus = (ReadU16LE(sl, bigEntryOff + 26) as I64) | ((ReadU16LE(sl, bigEntryOff + 20) as I64) << 16)
+	var readBack: List[U8] = []
+	for readBack.Len() < fileSz {
+		let cOff = (dataStartSec + (curClus - 2) * secPerClus) * 512
+		var k: I64 = 0
+		for k < 512 && readBack.Len() < fileSz {
+			readBack.Push(sl[cOff + k])
+			k += 1
+		}
+		if readBack.Len() < fileSz {
+			curClus = (ReadU32LE(sl, fat0Off + curClus * 4) & 0x0FFFFFFFu32) as I64
+			t.Assert(curClus >= 2 && curClus < 0x0FFFFFF8, "valid FAT chain link")
+		}
+	}
+	var vi: I64 = 0
+	for vi < 5000 {
+		t.Equal(readBack[vi] as I64, big[vi] as I64)
+		vi += 1
+	}
+}
+
+@Test
+fun TestMkfat32RejectsTooSmall(t: ^testing.Test) {
+	let res = BuildFat32Image(16, ".")
+	t.Assert(res.IsErr(), "16 MiB must be rejected as < 65525 clusters")
+}
+
+@Test
+fun TestShortNameCollisionTails(t: ^testing.Test) {
+	var used: List[Array[U8, 11]] = []
+	let r1 = MakeShortName("longfile_alpha.txt", used)
+	used.Push(r1.short11)
+	let r2 = MakeShortName("longfile_beta.txt", used)
+	used.Push(r2.short11)
+	t.Assert(r1.needsLfn && r2.needsLfn, "long names need LFN")
+	t.Assert(!Short11Eq(r1.short11, r2.short11), "short names must not collide")
+	t.Equal(r1.short11[6] as I64, 0x7E) // '~'
+	t.Equal(r1.short11[7] as I64, 0x31) // '1'
+	t.Equal(r2.short11[6] as I64, 0x7E) // '~'
+	t.Equal(r2.short11[7] as I64, 0x32) // '2'
+}

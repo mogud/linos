@@ -1,0 +1,165 @@
+// LinOS M2 Ring 3 filesystem integration test (`FS_TEST.A`).
+// Built with: lin build --target x86_64-custom --static -P pal_fs=true apps/fs_test -o build/esp/APPS/FS_TEST.A
+
+import std.fs
+
+@Extern("lin_pal_exit")
+unsafe fun LinPalExit(code: I32)
+
+fun Fail(msg: String) {
+	Println("FS_TEST_FAIL: " + msg)
+	unsafe {
+		LinPalExit(1i32)
+	}
+}
+
+fun FirstLine(s: String) -> String {
+	let bs = s.Bytes()
+	var end: I64 = 0
+	for end < bs.Len() {
+		if bs[end] == 0x0Au8 || bs[end] == 0x0Du8 {
+			break
+		}
+		end += 1
+	}
+	if end == bs.Len() {
+		s
+	} else {
+		let sb = StringBuilder.WithCapacity(end)
+		var i: I64 = 0
+		for i < end {
+			sb.AppendByte(bs[i])
+			i += 1
+		}
+		sb.Build()
+	}
+}
+
+pub fun Main() {
+	// 1. Read /readme.txt and print first line
+	let readmeRes = fs.ReadText("/readme.txt")
+	match readmeRes {
+		.Err(e) => Fail("read /readme.txt: " + e.ToString())
+		.Ok(txt) => {
+			Println("FS_README: " + FirstLine(txt))
+		}
+	}
+
+	// 2. Ensure /tmp directory exists (idempotent on re-run)
+	let mkRes = fs.EnsureDir("/tmp")
+	match mkRes {
+		.Err(e) => Fail("EnsureDir /tmp: " + e.ToString())
+		.Ok(_) => {}
+	}
+
+	// 3. Write /tmp/persist.txt and verify round-trip (kept on disk for Boot 2!)
+	let persistContent = "LINOS_FAT32_PERSIST_OK"
+	match fs.WriteText("/tmp/persist.txt", persistContent) {
+		.Err(e) => Fail("WriteText /tmp/persist.txt: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match fs.ReadText("/tmp/persist.txt") {
+		.Err(e) => Fail("ReadText /tmp/persist.txt: " + e.ToString())
+		.Ok(got) => {
+			if got != persistContent {
+				Fail("persist.txt mismatch: " + got)
+			}
+		}
+	}
+
+	// 4. Write multi-cluster /tmp/big.bin (10,240 bytes) and verify byte-for-byte
+	let bigLen: I64 = 10240
+	var big: List[U8] = []
+	var i: I64 = 0
+	for i < bigLen {
+		big.Push(((i * 73 + 19) & 0xFF) as U8)
+		i += 1
+	}
+	match fs.WriteBytes("/tmp/big.bin", big[0..big.Len()]) {
+		.Err(e) => Fail("WriteBytes /tmp/big.bin: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match fs.ReadBytes("/tmp/big.bin") {
+		.Err(e) => Fail("ReadBytes /tmp/big.bin: " + e.ToString())
+		.Ok(gotBytes) => {
+			if gotBytes.Len() != bigLen {
+				Fail("big.bin length mismatch: " + gotBytes.Len().ToString())
+			}
+			var k: I64 = 0
+			for k < bigLen {
+				if gotBytes[k] != big[k] {
+					Fail("big.bin byte mismatch at " + k.ToString())
+				}
+				k += 1
+			}
+		}
+	}
+
+	// 5. Stat check on /tmp/big.bin and /tmp
+	match fs.Stat("/tmp/big.bin") {
+		.Err(e) => Fail("Stat /tmp/big.bin: " + e.ToString())
+		.Ok(m) => {
+			if !m.isFile || m.size != bigLen {
+				Fail("Stat /tmp/big.bin invalid metadata")
+			}
+		}
+	}
+	match fs.Stat("/tmp") {
+		.Err(e) => Fail("Stat /tmp: " + e.ToString())
+		.Ok(m) => {
+			if !m.isDir {
+				Fail("Stat /tmp expected directory")
+			}
+		}
+	}
+
+	// 6. Rename test: /tmp/rename_a.txt -> /tmp/rename_b.txt
+	match fs.WriteText("/tmp/rename_a.txt", "RENAME_OK") {
+		.Err(e) => Fail("WriteText /tmp/rename_a.txt: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match fs.Rename("/tmp/rename_a.txt", "/tmp/rename_b.txt") {
+		.Err(e) => Fail("Rename /tmp/rename_a.txt -> rename_b.txt: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match fs.ReadText("/tmp/rename_b.txt") {
+		.Err(e) => Fail("ReadText /tmp/rename_b.txt: " + e.ToString())
+		.Ok(got) => {
+			if got != "RENAME_OK" {
+				Fail("rename_b.txt mismatch: " + got)
+			}
+		}
+	}
+
+	// 7. ListEntries /tmp and verify expected entries exist
+	match fs.ListEntries("/tmp") {
+		.Err(e) => Fail("ListEntries /tmp: " + e.ToString())
+		.Ok(list) => {
+			var foundPersist = false
+			var foundBig = false
+			var foundRenB = false
+			var j: I64 = 0
+			for j < list.Len() {
+				if list[j] == "persist.txt" { foundPersist = true }
+				if list[j] == "big.bin" { foundBig = true }
+				if list[j] == "rename_b.txt" { foundRenB = true }
+				j += 1
+			}
+			if !foundPersist || !foundBig || !foundRenB {
+				Fail("ListEntries /tmp missing expected entries")
+			}
+		}
+	}
+
+	// 8. Remove /tmp/big.bin and /tmp/rename_b.txt (leave /tmp/persist.txt for Boot 2!)
+	match fs.Remove("/tmp/big.bin") {
+		.Err(e) => Fail("Remove /tmp/big.bin: " + e.ToString())
+		.Ok(_) => {}
+	}
+	match fs.Remove("/tmp/rename_b.txt") {
+		.Err(e) => Fail("Remove /tmp/rename_b.txt: " + e.ToString())
+		.Ok(_) => {}
+	}
+
+	Println("FS_TEST_ALL_PASS")
+}
