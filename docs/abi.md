@@ -24,6 +24,16 @@
 - **Virtual pipe handles**: handles `>= 10000` are reserved by `kernel/proc` for anonymous stdio pipes; FAT32 handles are strictly `< 10000`.
 - **PAL coverage**: M2 lights up `pal_fs` (11 syscalls: `10..20`) and `pal_process` (9 syscalls: `21..29`), reaching **30 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
 
+### Wave 3 (M3) Extensions
+- **Main user stack** expanded to **4 MiB** (`USER_STACK_LOW = 0x0000_0080_7FC0_0000`, `USER_STACK_TOP = 0x0000_0080_8000_0000`, guard page `0x0000_0080_7FBF_F000`) to accommodate `lin` compiler recursion.
+- **Worker thread stacks**: `USER_THREAD_STACK_TOP = 0x0000_0080_7F00_0000`, `USER_THREAD_STACK_STRIDE = 0x0020_0000` (1 MiB mapped + 1 MiB guard per worker thread, up to 64 threads).
+- **PAL coverage**: M3 lights up `pal_threads` (7 syscalls: `30..36` — `thread_spawn`, `thread_join`, `cpu_count`, `futex_wait`, `futex_wake`, `tls_get`, `tls_set`), reaching **37 / 47** `lin_pal_*` + **6** `os_win_*` syscalls.
+- **Wave 3 ownership**:
+  - `arch-mm`: `kernel/arch/`, `kernel/mm/`, `kernel/proc/`
+  - `loader-pal`: `kernel/loader/`, `apps/thread_test/`, `tools/mkfat32/`
+  - `rv32-scope`: in-place changes in `rv32` and `scope` repositories
+  - `gfx-wm` (Wave 3 integrator): merges approved branches, wires `kernel/main.lin` & `justfile`, runs QEMU M3 acceptance verification.
+
 ---
 
 ## 2. Virtual Memory Layout (4-Level x86_64 Paging)
@@ -35,8 +45,8 @@
 | `0x0000_0080_0040_0000` (`USER_APP_BASE`) | 1 | `P|U|[W]` | Per-process loaded `ET_REL` app (`.text`, `.rodata`, `.data`) |
 | `0x0000_0080_1000_0000` (`USER_HEAP_BASE`) | 1 | `P|U|W` | Per-process heap growing upward via `lin_pal_alloc_pages` |
 | `0x0000_0080_7000_0000` (`USER_PAL_BASE`) | 1 | `P|U|[W]` | Shared `PAL.A` syscall trampoline image mapped in every process `CR3` |
-| `0x0000_0080_7FEF_F000 .. 0x0000_0080_7FEF_FFFF` | 1 | `P=0` | Unmapped user stack guard page |
-| `0x0000_0080_7FF0_0000 .. 0x0000_0080_8000_0000` | 1 | `P|U|W` | 1 MiB user stack (`USER_STACK_LOW` .. `USER_STACK_TOP`). Entry `RSP = USER_STACK_TOP - 8` (or 16B-aligned frame). |
+| `0x0000_0080_7FBF_F000 .. 0x0000_0080_7FBF_FFFF` | 1 | `P=0` | Unmapped main user stack guard page |
+| `0x0000_0080_7FC0_0000 .. 0x0000_0080_8000_0000` | 1 | `P|U|W` | 4 MiB main user stack (`USER_STACK_LOW` .. `USER_STACK_TOP`). Entry `RSP = USER_STACK_TOP - 8` (or 16B-aligned frame). |
 
 - Page size: `4096` bytes (`PAGE_SIZE = 4096u64`).
 - `fbEnd` must be rounded up to at least 2 MiB boundary and mapped into `PML4[0]` (supervisor-only).

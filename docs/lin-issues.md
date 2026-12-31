@@ -16,6 +16,7 @@
 | `LIN-002` | High | Bare Runtime Gap | Open | `--bare` emits calls to missing `lin_list_check_bounds` and `lin_str_byte_at` |
 | `LIN-003` | Medium | Inline Asm Gap | Open | `x86_64` `asm { ... }` lacks `call reg`, `jmp reg`, and `lea reg, [rip + disp]` |
 | `LIN-004` | Low | Frontend / Ergonomics | Open | `&s.arrField[i]` fails with `SEM010: target is not an addressable lvalue` |
+| `LIN-005` | Medium | Inline Asm Gap | Open | `x86_64` `asm { ... }` lacks `fxsave64` / `fxrstor64` mnemonics |
 
 ---
 
@@ -85,7 +86,18 @@
 
 ---
 
-## Template for Future Issues (`LIN-005+`)
+## `LIN-005` — `x86_64` inline `asm` lacks `fxsave64` / `fxrstor64`
+
+- **Severity**: Medium (forces raw `.byte` sequences for Ring 3 SSE context switching)
+- **Found in**: M3 (`kernel/proc/proc.lin` thread context switch planning)
+- **Affected targets**: `x86_64-none`, `x86_64-uefi`
+- **Symptom**: `fxsave64 [rax]` and `fxrstor64 [rax]` are not in the `x86_64` inline assembler mnemonic table (even though `mfence`/`sfence`/`lfence` under `0x0F 0xAE` are supported).
+- **Current workaround in LinOS**: Emit raw `.byte 0x48, 0x0F, 0xAE, 0x00` (`fxsave64 [rax]`) and `.byte 0x48, 0x0F, 0xAE, 0x08` (`fxrstor64 [rax]`) on 16-byte-aligned 512-byte FXSAVE buffers.
+- **Suggested upstream fix**: Add `fxsave [base ± imm]`, `fxrstor [base ± imm]`, `fxsave64 [base ± imm]`, and `fxrstor64 [base ± imm]` to `x86_64` inline asm.
+
+---
+
+## Template for Future Issues (`LIN-006+`)
 
 ```markdown
 ## `LIN-00X` — <Short Title>
