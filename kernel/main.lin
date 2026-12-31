@@ -1,7 +1,7 @@
 @file:Bare
 
-// LinOS M2 Kernel Entry — wires boot, mm, arch, proc, timer, input, gfx, wm,
-// PCI/VirtIO-blk, FAT32 (30/47 PAL), loader, and interactive disk shell.
+// LinOS M3 Kernel Entry — wires boot, mm, arch (SSE/FXSAVE64/threads), proc,
+// timer, input, gfx, wm, PCI/VirtIO-blk, FAT32 (37/47 PAL), loader, and shell.
 // Owned exclusively by Coordinator.
 
 import core.ffi { CFunc }
@@ -453,7 +453,27 @@ fun LoadAppFromDisk(
 }
 
 @NoGc
-fun RunLoadedApp(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, initRip: U64, entryRip: U64, shutdownRip: U64, argvPtr: *U8, argvLen: U64) -> abi.ProcRunResult {
+fun SetProcEnvLit(p: *proc.Process, entry: String) {
+	let bs = entry.Bytes()
+	let n = bs.Len()
+	if n <= 0 || n >= 2046 {
+		return
+	}
+	unsafe {
+		let envBase = (p as *U8) + OffsetOf[proc.Process]("envBuf")
+		var i = 0
+		for i < n {
+			*(envBase + i) = bs[i]
+			i += 1
+		}
+		*(envBase + n) = 0u8
+		*(envBase + n + 1) = 0u8
+		(*p).envLen = (n + 1) as U64
+	}
+}
+
+@NoGc
+fun RunLoadedAppWithEnv(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, initRip: U64, entryRip: U64, shutdownRip: U64, argvPtr: *U8, argvLen: U64, envLit: String) -> abi.ProcRunResult {
 	var failRes = abi.ProcRunResult{
 		status: abi.PROC_EXIT_ABORT
 		exitCode: -1i32
@@ -473,6 +493,9 @@ fun RunLoadedApp(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, init
 		}
 		proc.ProcSetArgv(p, argvPtr, argvLen)
 		proc.ProcSetCwd(p, &gShellCwd[0], gShellCwdLen)
+		if envLit.Bytes().Len() > 0 {
+			SetProcEnvLit(p, envLit)
+		}
 		if !proc.ProcMapSharedPal(p, gPalPhys, gPalSize) {
 			LogLine("[exec] ProcMapSharedPal failed")
 			proc.ProcDestroy(p)
@@ -507,6 +530,11 @@ fun RunLoadedApp(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, init
 		wm.WmRenderFrame()
 		res
 	}
+}
+
+@NoGc
+fun RunLoadedApp(labelPtr: *U8, labelLen: U64, appPhys: U64, appPages: U64, initRip: U64, entryRip: U64, shutdownRip: U64, argvPtr: *U8, argvLen: U64) -> abi.ProcRunResult {
+	RunLoadedAppWithEnv(labelPtr, labelLen, appPhys, appPages, initRip, entryRip, shutdownRip, argvPtr, argvLen, "")
 }
 
 @NoGc
@@ -867,7 +895,7 @@ fun HandleCommand(ptr: *U8, len: U64) {
 	let restLen = len - restStart
 
 	if BytesEqLit(cmdPtr, cmdLen, "help") {
-		LogLine("Commands: help ls cat cd pwd mkdir rm write run hello fault fs_test proc_test mem clear")
+		LogLine("Commands: help ls cat cd pwd mkdir rm write run scope lin hello fault fs_test proc_test thread_test mem clear")
 	} else if BytesEqLit(cmdPtr, cmdLen, "pwd") {
 		unsafe {
 			_ = wm.WmConsoleWrite(0i32, &gShellCwd[0], gShellCwdLen)
@@ -933,6 +961,83 @@ fun HandleCommand(ptr: *U8, len: U64) {
 		wm.WmConsoleWriteStr(" exit=")
 		LogI64(res.exitCode as I64)
 		wm.WmConsoleWriteStr("\n")
+	} else if BytesEqLit(cmdPtr, cmdLen, "thread_test") {
+		let argv: Array[U8, 12] = [116u8, 104u8, 114u8, 101u8, 97u8, 100u8, 95u8, 116u8, 101u8, 115u8, 116u8, 0u8]
+		let res = unsafe RunAppFromDiskOrEsp("/apps/thread_test.a", "THREAD_TEST.A", &argv[0], 12u64)
+		wm.WmConsoleWriteStr("[thread_test] status=")
+		LogI64(res.status as I64)
+		wm.WmConsoleWriteStr(" exit=")
+		LogI64(res.exitCode as I64)
+		wm.WmConsoleWriteStr("\n")
+	} else if BytesEqLit(cmdPtr, cmdLen, "scope") {
+		// Runs /apps/rv32.a /apps/scope.elf
+		let cmd = b"rv32.a /apps/scope.elf"
+		var buf: Array[U8, 22] = Array.Zero()
+		var i = 0
+		for i < 22 {
+			buf[i] = cmd[i]
+			i += 1
+		}
+		unsafe CmdRun(&buf[0], 22u64)
+	} else if BytesEqLit(cmdPtr, cmdLen, "lin") {
+		unsafe {
+			// Build NUL-separated argv: "lin\0<rest tokens...>\0"
+			var avLen: U64 = 0u64
+			gShellArgvBuf[0] = b'l'
+			gShellArgvBuf[1] = b'i'
+			gShellArgvBuf[2] = b'n'
+			gShellArgvBuf[3] = 0u8
+			avLen = 4u64
+			var pos: U64 = 0u64
+			for pos < restLen {
+				pos = SkipSpaces(restPtr, restLen, pos)
+				if pos >= restLen {
+					break
+				}
+				let tokEnd = NextTokenEnd(restPtr, restLen, pos)
+				let tokLen = tokEnd - pos
+				if avLen + tokLen + 1u64 <= 256u64 {
+					var k: U64 = 0u64
+					for k < tokLen {
+						gShellArgvBuf[(avLen + k) as I64] = *(restPtr + ((pos + k) as I64))
+						k = k + 1u64
+					}
+					gShellArgvBuf[(avLen + tokLen) as I64] = 0u8
+					avLen = avLen + tokLen + 1u64
+				}
+				pos = tokEnd
+			}
+			let linPath = "/apps/lin.a"
+			let lbs = linPath.Bytes()
+			var appPhys: U64 = 0u64
+			var appPages: U64 = 0u64
+			var initRip: U64 = 0u64
+			var entryRip: U64 = 0u64
+			var shutdownRip: U64 = 0u64
+			var rc: I32 = -1i32
+			fixed (lbs) {
+				rc = LoadAppFromDisk(lbs.AsPtr(), lbs.Len() as U64, &appPhys, &appPages, &initRip, &entryRip, &shutdownRip)
+			}
+			if rc != 0i32 {
+				wm.WmConsoleWriteStr("lin: failed to load /apps/lin.a (")
+				LogI64(rc as I64)
+				wm.WmConsoleWriteStr(")\n")
+			} else {
+				var res: abi.ProcRunResult = mem.Uninit[abi.ProcRunResult]()
+				fixed (lbs) {
+					res = RunLoadedAppWithEnv(lbs.AsPtr(), lbs.Len() as U64, appPhys, appPages, initRip, entryRip, shutdownRip, &gShellArgvBuf[0], avLen, "LIN_SYSROOT=/sysroot")
+				}
+				if res.status == abi.PROC_EXIT_FAULT {
+					ReportFault("lin.a", res)
+				} else {
+					wm.WmConsoleWriteStr("[lin] status=")
+					LogI64(res.status as I64)
+					wm.WmConsoleWriteStr(" exit=")
+					LogI64(res.exitCode as I64)
+					wm.WmConsoleWriteStr("\n")
+				}
+			}
+		}
 	} else if BytesEqLit(cmdPtr, cmdLen, "mem") {
 		PrintMemInfo()
 	} else if BytesEqLit(cmdPtr, cmdLen, "clear") {
@@ -1073,7 +1178,7 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 		proc.ProcInit()
 		arch.ArchEnableInterrupts()
 
-		LogLine("LinOS v0.2 (pure Lin | Ring 3 | VirtIO-blk | FAT32 | 30/47 PAL)")
+		LogLine("LinOS v0.3 (pure Lin | Ring 3 | FAT32 | Threads | 37/47 PAL)")
 		PrintMemInfo()
 		boot.SerialWriteLine("LINOS_KERNEL_INIT_OK")
 		wm.WmRenderFrame()
@@ -1130,10 +1235,21 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 				LogI64(procRes.exitCode as I64)
 				wm.WmConsoleWriteStr("\n")
 			}
+
+			let thrRes = RunAppFromDiskOrEsp("/apps/thread_test.a", "THREAD_TEST.A", 0 as I64 as *U8, 0u64)
+			if thrRes.status == abi.PROC_EXIT_CLEAN && thrRes.exitCode == 0i32 {
+				LogLine("LINOS_THREAD_TEST_OK")
+			} else {
+				wm.WmConsoleWriteStr("LINOS_THREAD_TEST_FAIL status=")
+				LogI64(thrRes.status as I64)
+				wm.WmConsoleWriteStr(" exit=")
+				LogI64(thrRes.exitCode as I64)
+				wm.WmConsoleWriteStr("\n")
+			}
 		}
 
-		LogLine("LINOS_M2_SELF_TEST_PASS")
-		LogLine("Type 'help', 'ls /apps', 'cat /readme.txt', or 'run hello'.")
+		LogLine("LINOS_M3_SELF_TEST_PASS")
+		LogLine("Type 'help', 'scope', 'lin --version', or 'ls /apps'.")
 		wm.WmRenderFrame()
 
 		// 7. Interactive desktop & disk shell loop
