@@ -40,6 +40,182 @@ unsafe var gExtended: Bool = false
 unsafe var gMods: U32 = 0u32
 unsafe var gCapsLock: Bool = false
 
+// QEMU / VMware ISA vmmouse absolute pointer state
+const VMMOUSE_PORT: U64 = 0x5658u64
+const VMMOUSE_MAGIC: U64 = 0x564D5868u64
+const VMMOUSE_CMD_GETVERSION: U64 = 10u64
+const VMMOUSE_CMD_ABSPOINTER_DATA: U64 = 39u64
+const VMMOUSE_CMD_ABSPOINTER_STATUS: U64 = 40u64
+const VMMOUSE_CMD_ABSPOINTER_COMMAND: U64 = 41u64
+const VMMOUSE_CMD_ENABLE: U64 = 0x45414552u64
+const VMMOUSE_CMD_DISABLE: U64 = 0xF5u64
+const VMMOUSE_CMD_REQUEST_ABSOLUTE: U64 = 0x53424152u64
+const VMMOUSE_VERSION_ID: U64 = 0x3442554Au64
+
+@ReprC
+struct VmmouseRegs {
+	eax: U64
+	ebx: U64
+	ecx: U64
+	edx: U64
+}
+
+unsafe var gVmmouseEnabled: Bool = false
+
+@NoGc
+fun VmmouseCall(cmd: U64, arg: U64, out: *VmmouseRegs) {
+	unsafe {
+		(*out).eax = VMMOUSE_MAGIC
+		(*out).ebx = arg
+		(*out).ecx = cmd
+		(*out).edx = VMMOUSE_PORT
+		let p = out
+		asm(p, "rax", "rbx", "rcx", "rdx", "memory") {
+			mov rax, [${p} + 0]
+			mov rbx, [${p} + 8]
+			mov rcx, [${p} + 16]
+			mov rdx, [${p} + 24]
+			in eax, dx
+			mov [${p} + 0], rax
+			mov [${p} + 8], rbx
+			mov [${p} + 16], rcx
+			mov [${p} + 24], rdx
+		}
+	}
+}
+
+@NoGc
+fun VmmouseEnableLocked() -> Bool {
+	var r = VmmouseRegs{ eax: 0u64; ebx: 0u64; ecx: 0u64; edx: 0u64 }
+	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_DISABLE, &r)
+	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_ENABLE, &r)
+	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_STATUS, 0u64, &r)
+	let avail = r.eax & 0xFFFFu64
+	if avail == 0u64 || avail == 0xFFFFu64 {
+		return false
+	}
+	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_DATA, 1u64, &r)
+	if (r.eax & 0xFFFFFFFFu64) != VMMOUSE_VERSION_ID {
+		return false
+	}
+	VmmouseCall(VMMOUSE_CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_REQUEST_ABSOLUTE, &r)
+	true
+}
+
+@NoGc
+fun VmmouseInit() -> Bool {
+	var r = VmmouseRegs{ eax: 0u64; ebx: 0u64; ecx: 0u64; edx: 0u64 }
+	VmmouseCall(VMMOUSE_CMD_GETVERSION, 0u64, &r)
+	if (r.ebx & 0xFFFFFFFFu64) != VMMOUSE_MAGIC {
+		return false
+	}
+	if !VmmouseEnableLocked() {
+		return false
+	}
+	unsafe {
+		gVmmouseEnabled = true
+	}
+	boot.SerialWriteLine("INPUT_VMMOUSE_OK")
+	true
+}
+
+@NoGc
+fun VmmousePollLocked() {
+	unsafe {
+		if !gVmmouseEnabled {
+			return
+		}
+		var r = VmmouseRegs{ eax: 0u64; ebx: 0u64; ecx: 0u64; edx: 0u64 }
+		var packets = 0i32
+		for packets < 32i32 {
+			VmmouseCall(VMMOUSE_CMD_ABSPOINTER_STATUS, 0u64, &r)
+			let status = r.eax & 0xFFFFu64
+			if status == 0xFFFFu64 {
+				// Host/device reset: re-enable cleanly.
+				if !VmmouseEnableLocked() {
+					gVmmouseEnabled = false
+				}
+				return
+			}
+			if status < 4u64 {
+				return
+			}
+			VmmouseCall(VMMOUSE_CMD_ABSPOINTER_DATA, 4u64, &r)
+			let flags = r.eax & 0xFFFFFFFFu64
+			let absX = r.ebx & 0xFFFFu64
+			let absY = r.ecx & 0xFFFFu64
+
+			var nx = ((absX * ((gBoundW - 1i32) as U64)) / 65535u64) as I32
+			var ny = ((absY * ((gBoundH - 1i32) as U64)) / 65535u64) as I32
+			if nx < 0i32 {
+				nx = 0i32
+			}
+			if nx >= gBoundW {
+				nx = gBoundW - 1i32
+			}
+			if ny < 0i32 {
+				ny = 0i32
+			}
+			if ny >= gBoundH {
+				ny = gBoundH - 1i32
+			}
+			let moved = (nx != gMouseX) || (ny != gMouseY)
+			gMouseX = nx
+			gMouseY = ny
+
+			// vmmouse button bits: 0x20 = Left, 0x10 = Right, 0x08 = Middle
+			var newBtns: U32 = 0u32
+			if (flags & 0x20u64) != 0u64 {
+				newBtns = newBtns | 1u32
+			}
+			if (flags & 0x10u64) != 0u64 {
+				newBtns = newBtns | 2u32
+			}
+			if (flags & 0x08u64) != 0u64 {
+				newBtns = newBtns | 4u32
+			}
+			let oldBtns = gMouseButtons
+			gMouseButtons = newBtns
+
+			if moved {
+				let mv = abi.WinEvent {
+					kind: abi.WIN_EVT_MOUSE_MOVE
+					code: 0u32
+					ch: 0u32
+					mods: gMods
+					x: gMouseX
+					y: gMouseY
+					reserved0: gMouseButtons
+					reserved1: 0u32
+				}
+				PushEventLocked(mv)
+			}
+
+			var bit: U32 = 1u32
+			for bit <= 4u32 {
+				let wasDown = (oldBtns & bit) != 0u32
+				let isDown = (newBtns & bit) != 0u32
+				if wasDown != isDown {
+					let kind = if isDown { abi.WIN_EVT_MOUSE_DOWN } else { abi.WIN_EVT_MOUSE_UP }
+					let ev = abi.WinEvent {
+						kind: kind
+						code: bit
+						ch: 0u32
+						mods: gMods
+						x: gMouseX
+						y: gMouseY
+						reserved0: gMouseButtons
+						reserved1: 0u32
+					}
+					PushEventLocked(ev)
+				}
+				bit = bit << 1u32
+			}
+			packets += 1i32
+		}
+	}
+}
+
 @NoGc
 fun IrqSaveDisable() -> U64 {
 	var flags: U64 = 0u64
@@ -437,7 +613,13 @@ pub fun InputInit() {
 	_ = Ps2MouseSend(0xF4u8)
 
 	Ps2Flush()
+	_ = VmmouseInit()
 	IrqRestore(flags)
+}
+
+@NoGc
+pub fun InputIsVmmouseActive() -> Bool {
+	unsafe gVmmouseEnabled
 }
 
 @NoGc
@@ -451,11 +633,16 @@ pub fun InputOnKeyIrq() {
 		}
 		let b = boot.IoIn8(PS2_DATA)
 		if (st & PS2_STAT_AUX) != 0u8 {
-			ProcessMouseByteLocked(b)
+			if !(unsafe gVmmouseEnabled) {
+				ProcessMouseByteLocked(b)
+			}
 		} else {
 			ProcessKeyByteLocked(b)
 		}
 		i += 1
+	}
+	if unsafe gVmmouseEnabled {
+		VmmousePollLocked()
 	}
 	IrqRestore(flags)
 }
@@ -471,11 +658,16 @@ pub fun InputOnMouseIrq() {
 		}
 		let b = boot.IoIn8(PS2_DATA)
 		if (st & PS2_STAT_AUX) != 0u8 {
-			ProcessMouseByteLocked(b)
+			if !(unsafe gVmmouseEnabled) {
+				ProcessMouseByteLocked(b)
+			}
 		} else {
 			ProcessKeyByteLocked(b)
 		}
 		i += 1
+	}
+	if unsafe gVmmouseEnabled {
+		VmmousePollLocked()
 	}
 	IrqRestore(flags)
 }
@@ -491,11 +683,16 @@ pub fun InputPoll() {
 		}
 		let b = boot.IoIn8(PS2_DATA)
 		if (st & PS2_STAT_AUX) != 0u8 {
-			ProcessMouseByteLocked(b)
+			if !(unsafe gVmmouseEnabled) {
+				ProcessMouseByteLocked(b)
+			}
 		} else {
 			ProcessKeyByteLocked(b)
 		}
 		i += 1
+	}
+	if unsafe gVmmouseEnabled {
+		VmmousePollLocked()
 	}
 	IrqRestore(flags)
 }

@@ -40,6 +40,14 @@ unsafe var gAllocUserPages: ?CFunc[(U64, U64) -> U64] = .None
 unsafe var gFreeUserPages: ?CFunc[(U64, U64) -> Unit] = .None
 unsafe var gOnUserExit: ?CFunc[(I32) -> Unit] = .None
 unsafe var gOnUserAbort: ?CFunc[() -> Unit] = .None
+unsafe var gProcArgsCb: ?CFunc[(U64, U64) -> I64] = .None
+
+@NoGc
+pub fun ArchSetProcArgsCallback(cb: ?CFunc[(U64, U64) -> I64]) {
+	unsafe {
+		gProcArgsCb = cb
+	}
+}
 
 @NoGc
 pub fun ArchSetProcessCallbacks(
@@ -278,6 +286,19 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 				.None => {}
 			}
 			ret = 0
+		} else if nr == abi.SYS_PAL_PROC_ARGS {
+			if a0 != 0u64 && a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcArgsCb {
+					.Some(cb) => {
+						ret = cb(a0, a1)
+					}
+					.None => {
+						ret = 0
+					}
+				}
+			}
 		} else if nr == abi.SYS_PAL_CPU_COUNT {
 			ret = 1
 		} else if nr >= 10u64 && nr <= 46u64 {

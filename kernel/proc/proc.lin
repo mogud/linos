@@ -46,6 +46,8 @@ pub struct Process {
 	pub userHeapNext: U64
 	pub userStubPhys: U64
 	pub userStackPhys: Array[U64, 256]
+	pub argvBuf: Array[U8, 256]
+	pub argvLen: U64
 	pub result: abi.ProcRunResult
 	pub ctx: ProcContext
 }
@@ -294,6 +296,47 @@ fun WriteUserEntryStub(stubPhys: U64) {
 }
 
 @NoGc
+pub fun ProcSetArgv(proc: *Process, ptr: *U8, len: U64) {
+	unsafe {
+		if (proc as U64) == 0u64 {
+			return
+		}
+		mem.Zero(&(*proc).argvBuf[0] as *U8, 256)
+		if (ptr as U64) == 0u64 || len == 0u64 {
+			(*proc).argvLen = 0u64
+			return
+		}
+		let n = if len > 256u64 { 256u64 } else { len }
+		var i: U64 = 0u64
+		for i < n {
+			(*proc).argvBuf[i as I64] = *(ptr + (i as I64))
+			i = i + 1u64
+		}
+		(*proc).argvLen = n
+	}
+}
+
+@NoGc
+fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			return 0
+		}
+		let need = (*proc).argvLen
+		if dst == 0u64 || cap < need {
+			return need as I64
+		}
+		var i: U64 = 0u64
+		for i < need {
+			*((dst + i) as *U8) = (*proc).argvBuf[i as I64]
+			i = i + 1u64
+		}
+		need as I64
+	}
+}
+
+@NoGc
 pub fun ProcInit() {
 	unsafe {
 		mem.Zero(&gProcs[0] as *U8, SizeOf[Array[Process, 16]]())
@@ -307,6 +350,7 @@ pub fun ProcInit() {
 		.Some(CFunc.Of(OnUserExit)),
 		.Some(CFunc.Of(OnUserAbort)),
 	)
+	arch.ArchSetProcArgsCallback(.Some(CFunc.Of(ReadArgvForCurrent)))
 }
 
 @NoGc

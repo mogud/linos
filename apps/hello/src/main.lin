@@ -1,13 +1,23 @@
 // LinOS M1 Ring 3 managed demo app (`HELLO.A`).
-// Exercises Lin's GC (String, List[String], concatenation), console output,
-// monotonic clock, and the OS Window ABI (`os_win_*`).
+// - With `--selftest` arg (boot self-test): renders colorful 320x200 card,
+//   runs ~0.8s, prints LINOS_HELLO_WINDOW_READY + HELLO_FROM_RING3_OK, exits 0.
+// - Interactive mode (`hello` from desktop terminal): opens a 480x320 drawing
+//   canvas with 5 color swatches, clear button (or right-click), smooth mouse
+//   brush strokes, and live crosshair. Closes cleanly on `[x]`, `Esc`, or `q`.
 
 const LIN_PAL_CLOCK_MONOTONIC: I32 = 0i32
 const WIN_EVT_KEY_DOWN: U32 = 1u32
+const WIN_EVT_MOUSE_MOVE: U32 = 3u32
+const WIN_EVT_MOUSE_DOWN: U32 = 4u32
+const WIN_EVT_MOUSE_UP: U32 = 5u32
 const WIN_EVT_CLOSE: U32 = 6u32
 
-const WIN_W: I32 = 320i32
-const WIN_H: I32 = 200i32
+const TEST_W: I32 = 320i32
+const TEST_H: I32 = 200i32
+
+const PAINT_W: I32 = 480i32
+const PAINT_H: I32 = 320i32
+const TOOLBAR_H: I32 = 36i32
 
 @ReprC
 struct ScreenInfo {
@@ -50,24 +60,52 @@ unsafe fun LinPalClockNs(kind: I32) -> I64
 @Extern("lin_pal_sleep_ns")
 unsafe fun LinPalSleepNs(ns: I64)
 
+@Extern("lin_pal_proc_args")
+unsafe fun LinPalProcArgs(buf: *U8, cap: USize) -> I64
+
+fun HasSelftestArg() -> Bool {
+	var buf: Array[U8, 128] = Array.Zero()
+	let n = unsafe LinPalProcArgs(&buf[0], 128usize)
+	if n <= 0 {
+		return false
+	}
+	let limit = if n > 128 { 128 } else { n }
+	let needle = b"--selftest"
+	let nLen = needle.Len()
+	var i: I64 = 0
+	for i + nLen <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < nLen {
+			if buf[i + j] != needle[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 fun RenderCard(pixels: *U32, frame: I32) {
-	let w = WIN_W
-	let h = WIN_H
+	let w = TEST_W
+	let h = TEST_H
 	var y: I32 = 0i32
 	for y < h {
 		let rowOff = (y * w) as I64
 		var x: I32 = 0i32
 		for x < w {
 			var col: U32 = 0x001E293Bu32
-			// Crisp outer frame
 			if x < 4i32 || x >= w - 4i32 || y < 4i32 || y >= h - 4i32 {
 				col = 0x0038BDF8u32
 			} else if y < 32i32 {
-				// Accent header banner
 				let t = ((x + frame * 3i32) & 0xFFi32) as U32
 				col = (0x000EA5E9u32 & 0x00FFFF00u32) | (0x00000080u32 + (t >> 1u32))
 			} else {
-				// Diagonal animated colorful stripes card
 				let band = ((x + y + frame * 4i32) / 16i32) % 6i32
 				if band == 0i32 {
 					col = 0x000F172Au32
@@ -82,7 +120,6 @@ fun RenderCard(pixels: *U32, frame: I32) {
 				} else {
 					col = 0x008B5CF6u32
 				}
-				// Inner centered white badge
 				if x >= 88i32 && x < 232i32 && y >= 76i32 && y < 124i32 {
 					if x < 92i32 || x >= 228i32 || y < 80i32 || y >= 120i32 {
 						col = 0x00F8FAFCu32
@@ -100,8 +137,337 @@ fun RenderCard(pixels: *U32, frame: I32) {
 	}
 }
 
+fun PaletteColor(idx: I32) -> U32 {
+	if idx == 0i32 {
+		0x0038BDF8u32 // Cyan
+	} else if idx == 1i32 {
+		0x0010B981u32 // Emerald
+	} else if idx == 2i32 {
+		0x00F59E0Bu32 // Amber
+	} else if idx == 3i32 {
+		0x00F43F5Eu32 // Rose
+	} else {
+		0x00A78BFAu32 // Violet
+	}
+}
+
+fun FillRect(buf: *U32, stride: I32, maxH: I32, x0: I32, y0: I32, rw: I32, rh: I32, col: U32) {
+	var y = y0
+	let yEnd = y0 + rh
+	for y < yEnd {
+		if y >= 0i32 && y < maxH {
+			let row = (y * stride) as I64
+			var x = x0
+			let xEnd = x0 + rw
+			for x < xEnd {
+				if x >= 0i32 && x < stride {
+					unsafe {
+						*(buf + row + (x as I64)) = col
+					}
+				}
+				x += 1i32
+			}
+		}
+		y += 1i32
+	}
+}
+
+fun DrawBorder(buf: *U32, stride: I32, maxH: I32, x0: I32, y0: I32, rw: I32, rh: I32, col: U32) {
+	FillRect(buf, stride, maxH, x0, y0, rw, 2i32, col)
+	FillRect(buf, stride, maxH, x0, y0 + rh - 2i32, rw, 2i32, col)
+	FillRect(buf, stride, maxH, x0, y0, 2i32, rh, col)
+	FillRect(buf, stride, maxH, x0 + rw - 2i32, y0, 2i32, rh, col)
+}
+
+fun ClearCanvas(canvas: *U32) {
+	var y: I32 = 0i32
+	for y < PAINT_H {
+		let row = (y * PAINT_W) as I64
+		var x: I32 = 0i32
+		for x < PAINT_W {
+			var col = 0x000B1220u32
+			if y >= TOOLBAR_H && ((x % 24i32) == 0i32) && ((y % 24i32) == 0i32) {
+				col = 0x001E293Bu32
+			}
+			unsafe {
+				*(canvas + row + (x as I64)) = col
+			}
+			x += 1i32
+		}
+		y += 1i32
+	}
+}
+
+fun DrawBrushDot(canvas: *U32, cx: I32, cy: I32, col: U32) {
+	var dy: I32 = -2i32
+	for dy <= 2i32 {
+		let py = cy + dy
+		if py >= TOOLBAR_H && py < PAINT_H {
+			var dx: I32 = -2i32
+			for dx <= 2i32 {
+				let px = cx + dx
+				if px >= 0i32 && px < PAINT_W {
+					if dx * dx + dy * dy <= 6i32 {
+						unsafe {
+							*(canvas + ((py * PAINT_W + px) as I64)) = col
+						}
+					}
+				}
+				dx += 1i32
+			}
+		}
+		dy += 1i32
+	}
+}
+
+fun DrawBrushLine(canvas: *U32, x0: I32, y0: I32, x1: I32, y1: I32, col: U32) {
+	let dx = x1 - x0
+	let dy = y1 - y0
+	let adx = if dx < 0i32 { -dx } else { dx }
+	let ady = if dy < 0i32 { -dy } else { dy }
+	let steps = if adx > ady { adx } else { ady }
+	if steps == 0i32 {
+		DrawBrushDot(canvas, x0, y0, col)
+		return
+	}
+	var s: I32 = 0i32
+	for s <= steps {
+		let px = x0 + (dx * s) / steps
+		let py = y0 + (dy * s) / steps
+		DrawBrushDot(canvas, px, py, col)
+		s += 1i32
+	}
+}
+
+fun DrawClrGlyph(buf: *U32, bx: I32, by: I32, col: U32) {
+	// Crisp 3-letter "CLR" pixel label inside the Clear button
+	// 'C'
+	FillRect(buf, PAINT_W, PAINT_H, bx, by, 8i32, 2i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx, by, 2i32, 10i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx, by + 8i32, 8i32, 2i32, col)
+	// 'L'
+	FillRect(buf, PAINT_W, PAINT_H, bx + 12i32, by, 2i32, 10i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx + 12i32, by + 8i32, 8i32, 2i32, col)
+	// 'R'
+	FillRect(buf, PAINT_W, PAINT_H, bx + 24i32, by, 2i32, 10i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx + 24i32, by, 7i32, 2i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx + 30i32, by + 1i32, 2i32, 4i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx + 24i32, by + 4i32, 7i32, 2i32, col)
+	FillRect(buf, PAINT_W, PAINT_H, bx + 29i32, by + 6i32, 2i32, 4i32, col)
+}
+
+fun ComposeInteractive(canvas: *U32, out: *U32, selIdx: I32, curX: I32, curY: I32) {
+	let total = (PAINT_W * PAINT_H) as I64
+	var i: I64 = 0
+	for i < total {
+		unsafe {
+			*(out + i) = *(canvas + i)
+		}
+		i += 1
+	}
+
+	// Toolbar background & separator
+	FillRect(out, PAINT_W, PAINT_H, 0i32, 0i32, PAINT_W, TOOLBAR_H, 0x001E293Bu32)
+	FillRect(out, PAINT_W, PAINT_H, 0i32, TOOLBAR_H - 2i32, PAINT_W, 2i32, 0x00334155u32)
+
+	// 5 color swatches
+	var s: I32 = 0i32
+	for s < 5i32 {
+		let sx = 10i32 + s * 34i32
+		let sy = 6i32
+		FillRect(out, PAINT_W, PAINT_H, sx, sy, 26i32, 22i32, PaletteColor(s))
+		if s == selIdx {
+			DrawBorder(out, PAINT_W, PAINT_H, sx - 2i32, sy - 2i32, 30i32, 26i32, 0x00F8FAFCu32)
+		}
+		s += 1i32
+	}
+
+	// Clear button (right side of toolbar)
+	FillRect(out, PAINT_W, PAINT_H, PAINT_W - 68i32, 6i32, 56i32, 22i32, 0x00334155u32)
+	DrawBorder(out, PAINT_W, PAINT_H, PAINT_W - 68i32, 6i32, 56i32, 22i32, 0x0064748Bu32)
+	DrawClrGlyph(out, PAINT_W - 56i32, 12i32, 0x00F8FAFCu32)
+
+	// Subtle live crosshair cursor inside canvas area
+	if curX >= 0i32 && curX < PAINT_W && curY >= TOOLBAR_H && curY < PAINT_H {
+		FillRect(out, PAINT_W, PAINT_H, curX - 5i32, curY, 11i32, 1i32, 0x0094A3B8u32)
+		FillRect(out, PAINT_W, PAINT_H, curX, curY - 5i32, 1i32, 11i32, 0x0094A3B8u32)
+	}
+}
+
+fun RunSelftest(winId: I64) {
+	var fb: List[U32] = []
+	let pixelCount = (TEST_W * TEST_H) as I64
+	var p: I64 = 0
+	for p < pixelCount {
+		fb.Push(0u32)
+		p += 1
+	}
+
+	fixed (fb) {
+		let ptr = fb.AsPtr()
+		RenderCard(ptr, 0i32)
+		_ = unsafe OsWinPresentXrgb(winId, ptr, TEST_W, TEST_H, TEST_W)
+	}
+	Println("LINOS_HELLO_WINDOW_READY")
+
+	let startNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
+	let durationNs: I64 = 800000000
+	var frame: I32 = 1i32
+	var evt = WinEvent{
+		kind: 0u32
+		code: 0u32
+		ch: 0u32
+		mods: 0u32
+		x: 0i32
+		y: 0i32
+		reserved0: 0u32
+		reserved1: 0u32
+	}
+	for frame <= 40i32 {
+		let got = unsafe OsWinPollEvent(winId, &evt)
+		if got > 0i32 && (evt.kind == WIN_EVT_CLOSE || evt.kind == WIN_EVT_KEY_DOWN) {
+			break
+		}
+		fixed (fb) {
+			let ptr = fb.AsPtr()
+			RenderCard(ptr, frame)
+			_ = unsafe OsWinPresentXrgb(winId, ptr, TEST_W, TEST_H, TEST_W)
+		}
+		unsafe LinPalSleepNs(25000000)
+		let nowNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
+		if startNs > 0 && nowNs > startNs && (nowNs - startNs) >= durationNs {
+			break
+		}
+		frame += 1i32
+	}
+}
+
+fun RunInteractive(winId: I64) {
+	var canvas: List[U32] = []
+	var frameBuf: List[U32] = []
+	let total = (PAINT_W * PAINT_H) as I64
+	var i: I64 = 0
+	for i < total {
+		canvas.Push(0x000B1220u32)
+		frameBuf.Push(0x000B1220u32)
+		i += 1
+	}
+
+	var selIdx: I32 = 0i32
+	var drawing = false
+	var lastX: I32 = -1i32
+	var lastY: I32 = -1i32
+	var curX: I32 = -1i32
+	var curY: I32 = -1i32
+	var dirty = true
+
+	fixed (canvas, frameBuf) {
+		ClearCanvas(canvas.AsPtr())
+		ComposeInteractive(canvas.AsPtr(), frameBuf.AsPtr(), selIdx, curX, curY)
+		_ = unsafe OsWinPresentXrgb(winId, frameBuf.AsPtr(), PAINT_W, PAINT_H, PAINT_W)
+	}
+	Println("LINOS_HELLO_WINDOW_READY")
+
+	var evt = WinEvent{
+		kind: 0u32
+		code: 0u32
+		ch: 0u32
+		mods: 0u32
+		x: 0i32
+		y: 0i32
+		reserved0: 0u32
+		reserved1: 0u32
+	}
+
+	var running = true
+	for running {
+		var drained = 0i32
+		for drained < 32i32 {
+			let got = unsafe OsWinPollEvent(winId, &evt)
+			if got <= 0i32 {
+				break
+			}
+			drained += 1i32
+			if evt.kind == WIN_EVT_CLOSE {
+				running = false
+				break
+			} else if evt.kind == WIN_EVT_KEY_DOWN {
+				if evt.ch == 27u32 || evt.ch == 113u32 || evt.ch == 81u32 { // Esc / q / Q
+					running = false
+					break
+				} else if evt.ch == 99u32 || evt.ch == 67u32 { // c / C clears canvas
+					fixed (canvas) {
+						ClearCanvas(canvas.AsPtr())
+					}
+					dirty = true
+				}
+			} else if evt.kind == WIN_EVT_MOUSE_DOWN {
+				curX = evt.x
+				curY = evt.y
+				if evt.code == 2u32 { // Right click clears canvas
+					fixed (canvas) {
+						ClearCanvas(canvas.AsPtr())
+					}
+					dirty = true
+				} else if evt.code == 1u32 {
+					if evt.y < TOOLBAR_H {
+						// Check swatches
+						var s: I32 = 0i32
+						for s < 5i32 {
+							let sx = 10i32 + s * 34i32
+							if evt.x >= sx && evt.x < sx + 26i32 && evt.y >= 6i32 && evt.y < 28i32 {
+								selIdx = s
+								dirty = true
+							}
+							s += 1i32
+						}
+						// Check CLR button
+						if evt.x >= PAINT_W - 68i32 && evt.x < PAINT_W - 12i32 && evt.y >= 6i32 && evt.y < 28i32 {
+							fixed (canvas) {
+								ClearCanvas(canvas.AsPtr())
+							}
+							dirty = true
+						}
+					} else {
+						drawing = true
+						lastX = evt.x
+						lastY = evt.y
+						fixed (canvas) {
+							DrawBrushDot(canvas.AsPtr(), evt.x, evt.y, PaletteColor(selIdx))
+						}
+						dirty = true
+					}
+				}
+			} else if evt.kind == WIN_EVT_MOUSE_MOVE {
+				curX = evt.x
+				curY = evt.y
+				if drawing && evt.y >= TOOLBAR_H {
+					fixed (canvas) {
+						DrawBrushLine(canvas.AsPtr(), lastX, lastY, evt.x, evt.y, PaletteColor(selIdx))
+					}
+					lastX = evt.x
+					lastY = evt.y
+				}
+				dirty = true
+			} else if evt.kind == WIN_EVT_MOUSE_UP {
+				if evt.code == 1u32 {
+					drawing = false
+				}
+			}
+		}
+
+		if dirty && running {
+			fixed (canvas, frameBuf) {
+				ComposeInteractive(canvas.AsPtr(), frameBuf.AsPtr(), selIdx, curX, curY)
+				_ = unsafe OsWinPresentXrgb(winId, frameBuf.AsPtr(), PAINT_W, PAINT_H, PAINT_W)
+			}
+			dirty = false
+		}
+		unsafe LinPalSleepNs(12000000)
+	}
+}
+
 pub fun Main() {
-	// Exercise GC allocations: List[String] + dynamic concatenation + formatting.
 	var items: List[String] = []
 	items.Push("pure-Lin")
 	items.Push("Ring-3")
@@ -123,60 +489,21 @@ pub fun Main() {
 		Println("HELLO_SCREEN: " + (scr.width as I64).ToString() + "x" + (scr.height as I64).ToString())
 	}
 
+	let selftest = HasSelftestArg()
+	let winW = if selftest { TEST_W } else { PAINT_W }
+	let winH = if selftest { TEST_H } else { PAINT_H }
+
 	let title = "LinOS Hello App"
 	var winId: I64 = -1
 	fixed (title) {
-		winId = unsafe OsWinCreate(title.AsPtr(), title.Len() as USize, WIN_W, WIN_H)
+		winId = unsafe OsWinCreate(title.AsPtr(), title.Len() as USize, winW, winH)
 	}
 
 	if winId >= 1 {
-		var fb: List[U32] = []
-		let pixelCount = (WIN_W * WIN_H) as I64
-		var p: I64 = 0
-		for p < pixelCount {
-			fb.Push(0u32)
-			p += 1
-		}
-
-		// Render initial frame and announce readiness
-		fixed (fb) {
-			let ptr = fb.AsPtr()
-			RenderCard(ptr, 0i32)
-			_ = unsafe OsWinPresentXrgb(winId, ptr, WIN_W, WIN_H, WIN_W)
-		}
-		Println("LINOS_HELLO_WINDOW_READY")
-
-		// Keep window visible & animated for ~1.2s while polling events so
-		// screenshots capture it and headless CI proceeds cleanly.
-		let startNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
-		let durationNs: I64 = 1200000000
-		var frame: I32 = 1i32
-		var evt = WinEvent{
-			kind: 0u32
-			code: 0u32
-			ch: 0u32
-			mods: 0u32
-			x: 0i32
-			y: 0i32
-			reserved0: 0u32
-			reserved1: 0u32
-		}
-		for frame <= 60i32 {
-			let got = unsafe OsWinPollEvent(winId, &evt)
-			if got > 0i32 && (evt.kind == WIN_EVT_CLOSE || evt.kind == WIN_EVT_KEY_DOWN) {
-				break
-			}
-			fixed (fb) {
-				let ptr = fb.AsPtr()
-				RenderCard(ptr, frame)
-				_ = unsafe OsWinPresentXrgb(winId, ptr, WIN_W, WIN_H, WIN_W)
-			}
-			unsafe LinPalSleepNs(25000000)
-			let nowNs = unsafe LinPalClockNs(LIN_PAL_CLOCK_MONOTONIC)
-			if startNs > 0 && nowNs > startNs && (nowNs - startNs) >= durationNs {
-				break
-			}
-			frame += 1i32
+		if selftest {
+			RunSelftest(winId)
+		} else {
+			RunInteractive(winId)
 		}
 		_ = unsafe OsWinDestroy(winId)
 	} else {

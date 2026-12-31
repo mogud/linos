@@ -237,6 +237,11 @@ fun LoadSharedPal() -> Bool {
 
 @NoGc
 fun RunAppBlob(name: String) -> abi.ProcRunResult {
+	RunAppBlobWithArgv(name, 0 as I64 as *U8, 0u64)
+}
+
+@NoGc
+fun RunAppBlobWithArgv(name: String, argvPtr: *U8, argvLen: U64) -> abi.ProcRunResult {
 	var failRes = abi.ProcRunResult{
 		status: abi.PROC_EXIT_ABORT
 		exitCode: -1i32
@@ -306,6 +311,7 @@ fun RunAppBlob(name: String) -> abi.ProcRunResult {
 					mm.PmmFreePages(appPhys, pages)
 					return failRes
 				}
+				proc.ProcSetArgv(p, argvPtr, argvLen)
 				if !proc.ProcMapSharedPal(p, gPalPhys, gPalSize) {
 					LogLine("[exec] ProcMapSharedPal failed")
 					proc.ProcDestroy(p)
@@ -380,7 +386,8 @@ fun HandleCommand(ptr: *U8, len: U64) {
 	if CmdEquals(ptr, len, "help") {
 		LogLine("Commands: help | hello | fault | mem | clear")
 	} else if CmdEquals(ptr, len, "hello") {
-		let res = RunAppBlob("HELLO.A")
+		let argv: Array[U8, 6] = [104u8, 101u8, 108u8, 108u8, 111u8, 0u8] // "hello\0"
+		let res = unsafe RunAppBlobWithArgv("HELLO.A", &argv[0], 6u64)
 		wm.WmConsoleWriteStr("[hello] status=")
 		LogI64(res.status as I64)
 		wm.WmConsoleWriteStr(" exit=")
@@ -516,8 +523,12 @@ pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
 			KernelPanic("LoadSharedPal failed")
 		}
 
-		// 5. M1 Self-test: Ring 3 HELLO.A (GC + Println + os_win_*)
-		let helloRes = RunAppBlob("HELLO.A")
+		// 5. M1 Self-test: Ring 3 HELLO.A (GC + Println + os_win_*) with --selftest
+		let selfArgv: Array[U8, 17] = [
+			104u8, 101u8, 108u8, 108u8, 111u8, 0u8,
+			45u8, 45u8, 115u8, 101u8, 108u8, 102u8, 116u8, 101u8, 115u8, 116u8, 0u8,
+		] // "hello\0--selftest\0"
+		let helloRes = RunAppBlobWithArgv("HELLO.A", &selfArgv[0], 17u64)
 		if helloRes.status == abi.PROC_EXIT_CLEAN && helloRes.exitCode == 0i32 {
 			LogLine("LINOS_HELLO_EXIT_OK")
 		} else {

@@ -656,7 +656,7 @@ fun ComputePillSpan(zId: I32, startX: I32) -> I32 {
 		let slot = (zId - 1i32) as I64
 		unsafe {
 			let n = gWindows[slot].titleLen as I32
-			chars = if n > 14i32 { 14i32 } else if n > 0i32 { n } else { 3i32 }
+			chars = if n > 20i32 { 20i32 } else if n > 0i32 { n } else { 3i32 }
 		}
 	}
 	_ = startX
@@ -690,7 +690,7 @@ fun DrawTopBar() {
 				gfx.GfxDrawText(px + 9i32, 6i32, "Terminal", COL_TEXT_BRIGHT, bg, false)
 			} else {
 				let slot = (zId - 1i32) as I64
-				let maxC = if (gWindows[slot].titleLen as I32) > 14i32 { 14u64 } else { gWindows[slot].titleLen }
+				let maxC = if (gWindows[slot].titleLen as I32) > 20i32 { 20u64 } else { gWindows[slot].titleLen }
 				if maxC > 0u64 {
 					gfx.GfxDrawTextPtr(px + 9i32, 6i32, &gWindows[slot].title[0], maxC, COL_TEXT_BRIGHT, bg, false)
 				} else {
@@ -1153,8 +1153,8 @@ pub fun WmInit(bootInfo: *abi.BootInfo, backBufPhys: U64, winPoolPhys: U64, winP
 
 		// Size and center Terminal nicely for common QEMU resolutions (800x600 .. 1280x800).
 		var tw = sw - 96i32
-		if tw > 760i32 {
-			tw = 760i32
+		if tw > 860i32 {
+			tw = 860i32
 		}
 		if tw < 480i32 {
 			tw = sw - 24i32
