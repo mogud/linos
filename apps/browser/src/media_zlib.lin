@@ -1,0 +1,603 @@
+// Copyright 2026 lin-community/png contributors
+// Adapted from lin-community/png 0.1.1 (Apache-2.0) for LinOS Browser.
+// Pure-Lin CRC-32, Adler-32, RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip decoders.
+
+unsafe var gMzCrc32Ready: Bool = false
+unsafe var gMzCrc32Table: Array[U32, 256] = Array.Zero()
+
+fun MzEnsureCrc32Table() {
+	unsafe {
+		if gMzCrc32Ready {
+			return
+		}
+		var i: I64 = 0
+		for i < 256 {
+			var c: U32 = i as U32
+			var b: I64 = 0
+			for b < 8 {
+				if (c & 1u32) != 0u32 {
+					c = (c >> 1u32) ^ 0xEDB88320u32
+				} else {
+					c = c >> 1u32
+				}
+				b += 1
+			}
+			gMzCrc32Table[i] = c
+			i += 1
+		}
+		gMzCrc32Ready = true
+	}
+}
+
+fun MzCrc32Slice(data: Slice[U8], start: I64, length: I64) -> U32 {
+	MzEnsureCrc32Table()
+	var crc: U32 = 0xFFFFFFFFu32
+	var i: I64 = 0
+	unsafe {
+		for i < length {
+			let idx = ((crc ^ (data[start + i] as U32)) & 0xFFu32) as I64
+			crc = (crc >> 8u32) ^ gMzCrc32Table[idx]
+			i += 1
+		}
+	}
+	crc ^ 0xFFFFFFFFu32
+}
+
+fun MzCrc32Bytes(data: List[U8]) -> U32 {
+	MzEnsureCrc32Table()
+	var crc: U32 = 0xFFFFFFFFu32
+	var i: I64 = 0
+	let n = data.Len()
+	unsafe {
+		for i < n {
+			let idx = ((crc ^ (data[i] as U32)) & 0xFFu32) as I64
+			crc = (crc >> 8u32) ^ gMzCrc32Table[idx]
+			i += 1
+		}
+	}
+	crc ^ 0xFFFFFFFFu32
+}
+
+fun MzAdler32(data: List[U8]) -> U32 {
+	var s1: U32 = 1u32
+	var s2: U32 = 0u32
+	let modAdler: U32 = 65521u32
+	var i: I64 = 0
+	let n = data.Len()
+	for i < n {
+		s1 = (s1 + (data[i] as U32)) % modAdler
+		s2 = (s2 + s1) % modAdler
+		i += 1
+	}
+	(s2 << 16u32) | s1
+}
+
+struct MzHuffmanTree {
+	counts: List[I64]
+	symbols: List[I64]
+}
+
+fun MzBuildHuffman(lengths: List[I64]) -> MzHuffmanTree ! String {
+	let counts: List[I64] = []
+	var i: I64 = 0
+	for i < 16 {
+		counts.Push(0)
+		i += 1
+	}
+
+	var symCount: I64 = 0
+	i = 0
+	for i < lengths.Len() {
+		let l = lengths[i]
+		if l < 0 || l > 15 {
+			return .Err("deflate: invalid huffman code length")
+		}
+		if l > 0 {
+			counts[l] = counts[l] + 1
+			symCount += 1
+		}
+		i += 1
+	}
+
+	var left: I64 = 1
+	var bits: I64 = 1
+	for bits <= 15 {
+		left = left << 1
+		left -= counts[bits]
+		if left < 0 {
+			return .Err("deflate: oversubscribed huffman tree")
+		}
+		bits += 1
+	}
+
+	let offsets: List[I64] = []
+	i = 0
+	for i < 16 {
+		offsets.Push(0)
+		i += 1
+	}
+	var acc: I64 = 0
+	bits = 1
+	for bits <= 15 {
+		offsets[bits] = acc
+		acc += counts[bits]
+		bits += 1
+	}
+
+	let symbols: List[I64] = []
+	i = 0
+	for i < symCount {
+		symbols.Push(0)
+		i += 1
+	}
+
+	i = 0
+	for i < lengths.Len() {
+		let l = lengths[i]
+		if l > 0 {
+			let pos = offsets[l]
+			symbols[pos] = i
+			offsets[l] = pos + 1
+		}
+		i += 1
+	}
+
+	.Ok(MzHuffmanTree{ counts: counts; symbols: symbols })
+}
+
+const MZ_LEN_BASE: Array[I64, 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const MZ_LEN_EXTRA: Array[I64, 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const MZ_DIST_BASE: Array[I64, 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const MZ_DIST_EXTRA: Array[I64, 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const MZ_CL_ORDER: Array[I64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fun MzBuildFixedLitLenTree() -> MzHuffmanTree ! String {
+	let lens: List[I64] = []
+	var i: I64 = 0
+	for i <= 143 {
+		lens.Push(8)
+		i += 1
+	}
+	for i <= 255 {
+		lens.Push(9)
+		i += 1
+	}
+	for i <= 279 {
+		lens.Push(7)
+		i += 1
+	}
+	for i <= 287 {
+		lens.Push(8)
+		i += 1
+	}
+	MzBuildHuffman(lens)
+}
+
+fun MzBuildFixedDistTree() -> MzHuffmanTree ! String {
+	let lens: List[I64] = []
+	var i: I64 = 0
+	for i < 32 {
+		lens.Push(5)
+		i += 1
+	}
+	MzBuildHuffman(lens)
+}
+
+struct MzBitReader {
+	data: Slice[U8]
+	bytePos: I64
+	bitBuf: U64
+	bitCount: I64
+}
+
+def MzBitReader {
+	fun NewAt(data: Slice[U8], startPos: I64) -> MzBitReader {
+		MzBitReader{
+			data: data
+			bytePos: startPos
+			bitBuf: 0u64
+			bitCount: 0
+		}
+	}
+
+	fun ReadBits(var self, n: I64) -> I64 ! String {
+		if n == 0 {
+			return .Ok(0)
+		}
+		for self.bitCount < n {
+			if self.bytePos >= self.data.Len() {
+				return .Err("deflate: unexpected end of stream")
+			}
+			let b = self.data[self.bytePos] as U64
+			self.bytePos += 1
+			self.bitBuf = self.bitBuf | (b << (self.bitCount as U64))
+			self.bitCount += 8
+		}
+		let mask: U64 = (1u64 << (n as U64)) - 1u64
+		let val = (self.bitBuf & mask) as I64
+		self.bitBuf = self.bitBuf >> (n as U64)
+		self.bitCount -= n
+		.Ok(val)
+	}
+
+	fun AlignByte(var self) {
+		let drop = self.bitCount & 7
+		if drop > 0 {
+			self.bitBuf = self.bitBuf >> (drop as U64)
+			self.bitCount -= drop
+		}
+	}
+
+	fun ReadAlignedByte(var self) -> U8 ! String {
+		if self.bitCount >= 8 {
+			let b = (self.bitBuf & 0xFFu64) as U8
+			self.bitBuf = self.bitBuf >> 8u64
+			self.bitCount -= 8
+			return .Ok(b)
+		}
+		if self.bytePos >= self.data.Len() {
+			return .Err("deflate: unexpected end of stream")
+		}
+		let b = self.data[self.bytePos]
+		self.bytePos += 1
+		.Ok(b)
+	}
+
+	fun ReadAlignedU16LE(var self) -> I64 ! String {
+		let lo = try self.ReadAlignedByte() as I64
+		let hi = try self.ReadAlignedByte() as I64
+		.Ok(lo | (hi << 8))
+	}
+
+	fun ReadAlignedU32LE(var self) -> U32 ! String {
+		let b0 = try self.ReadAlignedByte() as U32
+		let b1 = try self.ReadAlignedByte() as U32
+		let b2 = try self.ReadAlignedByte() as U32
+		let b3 = try self.ReadAlignedByte() as U32
+		.Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+	}
+
+	fun ReadAlignedU32BE(var self) -> U32 ! String {
+		let b0 = try self.ReadAlignedByte() as U32
+		let b1 = try self.ReadAlignedByte() as U32
+		let b2 = try self.ReadAlignedByte() as U32
+		let b3 = try self.ReadAlignedByte() as U32
+		.Ok((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+	}
+
+	fun DecodeSymbol(var self, tree: MzHuffmanTree) -> I64 ! String {
+		var code: I64 = 0
+		var first: I64 = 0
+		var index: I64 = 0
+		var bits: I64 = 1
+		for bits <= 15 {
+			let bit = try self.ReadBits(1)
+			code = (code << 1) | bit
+			let cnt = tree.counts[bits]
+			if code - cnt < first {
+				return .Ok(tree.symbols[index + (code - first)])
+			}
+			index += cnt
+			first = (first + cnt) << 1
+			bits += 1
+		}
+		.Err("deflate: invalid huffman code")
+	}
+
+	fun InflateHuffmanBlock(var self, litTree: MzHuffmanTree, distTree: MzHuffmanTree, out: List[U8], maxOutput: I64) -> Unit ! String {
+		for true {
+			let sym = try self.DecodeSymbol(litTree)
+			if sym < 256 {
+				if maxOutput > 0 && out.Len() >= maxOutput {
+					return .Err("deflate: decompressed output exceeds limit")
+				}
+				out.Push(sym as U8)
+			} else if sym == 256 {
+				return .Ok(.())
+			} else {
+				let lenIdx = sym - 257
+				if lenIdx < 0 || lenIdx >= 29 {
+					return .Err("deflate: invalid length symbol")
+				}
+				var length = MZ_LEN_BASE[lenIdx]
+				let lex = MZ_LEN_EXTRA[lenIdx]
+				if lex > 0 {
+					length += try self.ReadBits(lex)
+				}
+
+				let distSym = try self.DecodeSymbol(distTree)
+				if distSym < 0 || distSym >= 30 {
+					return .Err("deflate: invalid distance symbol")
+				}
+				var dist = MZ_DIST_BASE[distSym]
+				let dex = MZ_DIST_EXTRA[distSym]
+				if dex > 0 {
+					dist += try self.ReadBits(dex)
+				}
+				if dist <= 0 || dist > out.Len() {
+					return .Err("deflate: back-reference exceeds output window")
+				}
+				if maxOutput > 0 && out.Len() + length > maxOutput {
+					return .Err("deflate: decompressed output exceeds limit")
+				}
+
+				var k: I64 = 0
+				for k < length {
+					let srcIdx = out.Len() - dist
+					out.Push(out[srcIdx])
+					k += 1
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun InflateStream(var self, out: List[U8], maxOutput: I64) -> Unit ! String {
+		var done = false
+		for !done {
+			let bfinal = try self.ReadBits(1)
+			let btype = try self.ReadBits(2)
+
+			if btype == 0 {
+				self.AlignByte()
+				let length = try self.ReadAlignedU16LE()
+				let nlen = try self.ReadAlignedU16LE()
+				if (length ^ 0xFFFF) != nlen {
+					return .Err("deflate: stored block LEN/NLEN mismatch")
+				}
+				if maxOutput > 0 && out.Len() + length > maxOutput {
+					return .Err("deflate: decompressed output exceeds limit")
+				}
+				var i: I64 = 0
+				for i < length {
+					let b = try self.ReadAlignedByte()
+					out.Push(b)
+					i += 1
+				}
+			} else if btype == 1 {
+				let litTree = try MzBuildFixedLitLenTree()
+				let distTree = try MzBuildFixedDistTree()
+				try self.InflateHuffmanBlock(litTree, distTree, out, maxOutput)
+			} else if btype == 2 {
+				let hlit = try self.ReadBits(5) + 257
+				let hdist = try self.ReadBits(5) + 1
+				let hclen = try self.ReadBits(4) + 4
+				if hlit > 286 || hdist > 30 {
+					return .Err("deflate: invalid dynamic huffman header counts")
+				}
+
+				let clLens: List[I64] = []
+				var i: I64 = 0
+				for i < 19 {
+					clLens.Push(0)
+					i += 1
+				}
+				i = 0
+				for i < hclen {
+					let v = try self.ReadBits(3)
+					clLens[MZ_CL_ORDER[i]] = v
+					i += 1
+				}
+				let clTree = try MzBuildHuffman(clLens)
+
+				let total = hlit + hdist
+				let allLens: List[I64] = []
+				for allLens.Len() < total {
+					let sym = try self.DecodeSymbol(clTree)
+					if sym < 16 {
+						allLens.Push(sym)
+					} else if sym == 16 {
+						if allLens.Len() == 0 {
+							return .Err("deflate: repeat code length with no prior code")
+						}
+						let prev = allLens[allLens.Len() - 1]
+						let rep = 3 + try self.ReadBits(2)
+						var r: I64 = 0
+						for r < rep {
+							allLens.Push(prev)
+							r += 1
+						}
+					} else if sym == 17 {
+						let rep = 3 + try self.ReadBits(3)
+						var r: I64 = 0
+						for r < rep {
+							allLens.Push(0)
+							r += 1
+						}
+					} else if sym == 18 {
+						let rep = 11 + try self.ReadBits(7)
+						var r: I64 = 0
+						for r < rep {
+							allLens.Push(0)
+							r += 1
+						}
+					} else {
+						return .Err("deflate: invalid code-length symbol")
+					}
+				}
+				if allLens.Len() != total {
+					return .Err("deflate: code-length RLE overflow")
+				}
+
+				let litLens: List[I64] = []
+				i = 0
+				for i < hlit {
+					litLens.Push(allLens[i])
+					i += 1
+				}
+				let distLens: List[I64] = []
+				for i < total {
+					distLens.Push(allLens[i])
+					i += 1
+				}
+
+				let litTree = try MzBuildHuffman(litLens)
+				let distTree = try MzBuildHuffman(distLens)
+				try self.InflateHuffmanBlock(litTree, distTree, out, maxOutput)
+			} else {
+				return .Err("deflate: reserved block type 3")
+			}
+
+			if bfinal != 0 {
+				done = true
+			}
+		}
+		.Ok(.())
+	}
+}
+
+fun MzZlibDecompressSlice(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	if data.Len() < 6 {
+		return .Err("zlib: stream too short")
+	}
+	let cmf = data[0] as I64
+	let flg = data[1] as I64
+	let cm = cmf & 0x0F
+	let cinfo = (cmf >> 4) & 0x0F
+	if cm != 8 {
+		return .Err("zlib: unsupported compression method")
+	}
+	if cinfo > 7 {
+		return .Err("zlib: invalid window size")
+	}
+	if (cmf * 256 + flg) % 31 != 0 {
+		return .Err("zlib: header FCHECK failed")
+	}
+	if (flg & 0x20) != 0 {
+		return .Err("zlib: preset dictionary not supported")
+	}
+
+	var reader = MzBitReader.NewAt(data, 2)
+	let out: List[U8] = []
+	try reader.InflateStream(out, maxOutput)
+	reader.AlignByte()
+
+	let expectedAdler = match reader.ReadAlignedU32BE() {
+		.Ok(v) => v
+		.Err(_) => return .Err("zlib: missing Adler-32 trailer")
+	}
+	let actualAdler = MzAdler32(out)
+	if actualAdler != expectedAdler {
+		return .Err("zlib: Adler-32 checksum mismatch")
+	}
+	.Ok(out)
+}
+
+fun MzInflateRawSlice(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	var reader = MzBitReader.NewAt(data, 0)
+	let out: List[U8] = []
+	try reader.InflateStream(out, maxOutput)
+	.Ok(out)
+}
+
+fun MzGzipDecompressSlice(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	let n = data.Len()
+	if n < 18 {
+		return .Err("gzip: stream too short")
+	}
+	if data[0] != 0x1Fu8 || data[1] != 0x8Bu8 || data[2] != 0x08u8 {
+		return .Err("gzip: invalid header magic or method")
+	}
+	let flg = data[3] as I64
+	var pos: I64 = 10
+
+	// FEXTRA (0x04)
+	if (flg & 0x04) != 0 {
+		if pos + 2 > n - 8 {
+			return .Err("gzip: truncated FEXTRA length")
+		}
+		let xlen = (data[pos] as I64) | ((data[pos + 1] as I64) << 8)
+		pos = pos + 2
+		if pos + xlen > n - 8 {
+			return .Err("gzip: truncated FEXTRA payload")
+		}
+		pos = pos + xlen
+	}
+
+	// FNAME (0x08)
+	if (flg & 0x08) != 0 {
+		var found = false
+		for pos < n - 8 {
+			let b = data[pos]
+			pos += 1
+			if b == 0u8 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return .Err("gzip: unterminated FNAME field")
+		}
+	}
+
+	// FCOMMENT (0x10)
+	if (flg & 0x10) != 0 {
+		var found = false
+		for pos < n - 8 {
+			let b = data[pos]
+			pos += 1
+			if b == 0u8 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return .Err("gzip: unterminated FCOMMENT field")
+		}
+	}
+
+	// FHCRC (0x02)
+	if (flg & 0x02) != 0 {
+		if pos + 2 > n - 8 {
+			return .Err("gzip: truncated FHCRC")
+		}
+		let expectCrc16 = (data[pos] as U32) | ((data[pos + 1] as U32) << 8u32)
+		let actualCrc16 = MzCrc32Slice(data, 0, pos) & 0xFFFFu32
+		if actualCrc16 != expectCrc16 {
+			return .Err("gzip: header CRC-16 mismatch")
+		}
+		pos += 2
+	}
+
+	if pos >= n - 8 {
+		return .Err("gzip: missing deflate payload")
+	}
+
+	var reader = MzBitReader.NewAt(data, pos)
+	let out: List[U8] = []
+	try reader.InflateStream(out, maxOutput)
+	reader.AlignByte()
+
+	let expectedCrc = match reader.ReadAlignedU32LE() {
+		.Ok(v) => v
+		.Err(_) => return .Err("gzip: missing CRC-32 trailer")
+	}
+	let expectedIsize = match reader.ReadAlignedU32LE() {
+		.Ok(v) => v
+		.Err(_) => return .Err("gzip: missing ISIZE trailer")
+	}
+
+	let actualCrc = MzCrc32Bytes(out)
+	if actualCrc != expectedCrc {
+		return .Err("gzip: CRC-32 checksum mismatch")
+	}
+	let actualIsize = out.Len() as U32
+	if actualIsize != expectedIsize {
+		return .Err("gzip: ISIZE trailer mismatch")
+	}
+	.Ok(out)
+}
+
+fun MzDeflateDecompressSlice(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	if data.Len() >= 6 {
+		let cmf = data[0] as I64
+		let flg = data[1] as I64
+		if (cmf & 0x0F) == 8 && ((cmf >> 4) & 0x0F) <= 7 && (cmf * 256 + flg) % 31 == 0 {
+			match MzZlibDecompressSlice(data, maxOutput) {
+				.Ok(out) => return .Ok(out)
+				.Err(_) => {}
+			}
+		}
+	}
+	MzInflateRawSlice(data, maxOutput)
+}

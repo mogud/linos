@@ -1,0 +1,92 @@
+// Public media decoder facade for LinOS Browser (pure Lin, zero external deps).
+
+pub struct DecodedImage {
+	pub width: I32
+	pub height: I32
+	pub rgba: List[U8]
+}
+
+pub fun GzipDecompressBytes(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	MzGzipDecompressSlice(data, maxOutput)
+}
+
+pub fun DeflateDecompressBytes(data: Slice[U8], maxOutput: I64) -> List[U8] ! String {
+	MzDeflateDecompressSlice(data, maxOutput)
+}
+
+pub fun DecodePngBytes(data: Slice[U8]) -> DecodedImage ! String {
+	PngDecodeToRgba(data)
+}
+
+pub fun DecodeJpegBytes(data: Slice[U8]) -> DecodedImage ! String {
+	JpegDecodeToRgba(data)
+}
+
+pub fun DecodeImageBytes(data: Slice[U8]) -> DecodedImage ! String {
+	let n = data.Len()
+	if n >= 8 &&
+			data[0] == 0x89u8 &&
+			data[1] == 0x50u8 &&
+			data[2] == 0x4Eu8 &&
+			data[3] == 0x47u8 &&
+			data[4] == 0x0Du8 &&
+			data[5] == 0x0Au8 &&
+			data[6] == 0x1Au8 &&
+			data[7] == 0x0Au8 {
+		return PngDecodeToRgba(data)
+	}
+	if n >= 2 && data[0] == 0xFFu8 && data[1] == 0xD8u8 {
+		return JpegDecodeToRgba(data)
+	}
+	.Err("media: unsupported image format")
+}
+
+fun MzBase64Val(b: U8) -> I64 {
+	if b >= 65u8 && b <= 90u8 { // 'A'..'Z'
+		return (b - 65u8) as I64
+	}
+	if b >= 97u8 && b <= 122u8 { // 'a'..'z'
+		return (b - 97u8) as I64 + 26
+	}
+	if b >= 48u8 && b <= 57u8 { // '0'..'9'
+		return (b - 48u8) as I64 + 52
+	}
+	if b == 43u8 || b == 45u8 { // '+' or '-' (url-safe)
+		return 62
+	}
+	if b == 47u8 || b == 95u8 { // '/' or '_' (url-safe)
+		return 63
+	}
+	-1
+}
+
+pub fun DecodeBase64(b64: Slice[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var buf: I64 = 0
+	var bits: I64 = 0
+	let n = b64.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = b64[i]
+		i += 1
+		// Stop at padding '='
+		if b == 61u8 {
+			break
+		}
+		// Skip ASCII whitespace
+		if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+			continue
+		}
+		let v = MzBase64Val(b)
+		if v < 0 {
+			continue
+		}
+		buf = (buf << 6) | v
+		bits += 6
+		if bits >= 8 {
+			bits -= 8
+			out.Push(((buf >> bits) & 0xFF) as U8)
+		}
+	}
+	out
+}
