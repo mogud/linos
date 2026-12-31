@@ -748,6 +748,7 @@ fun ScheduleNext() {
 
 			// Otherwise wait briefly for PIT IRQ0 to advance timer deadlines
 			if hasTimedWaiter {
+				arch.ArchNetTick()
 				let hooks = arch.ArchGetHooks()
 				match (*hooks).pumpUi {
 					.Some(cb) => cb()
@@ -973,6 +974,7 @@ fun HasOtherProcessThreads(proc: *Process) -> Bool {
 
 @NoGc
 fun YieldForCurrent() {
+	arch.ArchNetTick()
 	unsafe {
 		let proc = gCurrentProc
 		if (proc as U64) != 0u64 && HasOtherProcessThreads(proc) {

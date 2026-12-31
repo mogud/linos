@@ -715,8 +715,135 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 				}
 			}
 		// --- Tier 1 Net PAL (37..46) ---
-		} else if nr >= 37u64 && nr <= 46u64 {
-			ret = abi.LIN_PAL_ERR_UNSUPPORTED
+		} else if nr == abi.SYS_PAL_NET_OPEN {
+			match gArchHooks.netOpen {
+				.Some(cb) => {
+					ret = cb(a0 as U32)
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_BIND_LISTEN {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if !mm.VmmIsUserRangeMapped(cr3, a1, addrSize, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netBindListen {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *abi.LinPalAddr, a2 as I32) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_ACCEPT {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if a1 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, addrSize, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netAccept {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *abi.LinPalAddr, a2 as I64)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_CONNECT {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if !mm.VmmIsUserRangeMapped(cr3, a1, addrSize, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netConnect {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *abi.LinPalAddr, a2 as I64) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_RECV {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if (a2 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, a2, true)) ||
+					(a3 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a3, addrSize, true)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netRecv {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *U8, a2, a3 as *abi.LinPalAddr, a4 as I64)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_SEND {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if (a2 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, a2, false)) ||
+					(a3 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a3, addrSize, false)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netSend {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as *U8, a2, a3 as *abi.LinPalAddr, a4 as I64)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_SETOPT {
+			match gArchHooks.netSetopt {
+				.Some(cb) => {
+					ret = cb(a0 as I64, a1 as U32, a2 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_GETADDR {
+			let addrSize = SizeOf[abi.LinPalAddr]() as U64
+			if !mm.VmmIsUserRangeMapped(cr3, a2, addrSize, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netGetaddr {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as I32, a2 as *abi.LinPalAddr) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_CLOSE {
+			match gArchHooks.netClose {
+				.Some(cb) => {
+					ret = cb(a0 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_NET_POLL {
+			let itemSize = SizeOf[abi.LinPalPollItem]() as U64
+			if a1 > (0xFFFFFFFFFFFFFFFFu64 / itemSize) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1 * itemSize, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gArchHooks.netPoll {
+					.Some(cb) => {
+						ret = cb(a0 as *abi.LinPalPollItem, a1, a2 as I64) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
 		// --- OS Window ABI (64..69) ---
 		} else if nr == abi.SYS_OS_WIN_CREATE {
 			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {

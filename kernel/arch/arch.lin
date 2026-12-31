@@ -59,6 +59,16 @@ pub fun ArchGetHooks() -> *abi.KernelHooks {
 }
 
 @NoGc
+pub fun ArchNetTick() {
+	unsafe {
+		match gArchHooks.netTick {
+			.Some(cb) => cb()
+			.None => {}
+		}
+	}
+}
+
+@NoGc
 pub fun ArchEnableSse() {
 	// CR0: clear EM (bit 2) and TS (bit 3), set MP (bit 1)
 	// CR4: set OSFXSR (bit 9) and OSXMMEXCPT (bit 10)
