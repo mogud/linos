@@ -8,7 +8,8 @@ import std.time
 import std.tls
 
 pub const MAX_REDIRECTS: I64 = 4
-pub const MAX_BODY_BYTES: I64 = 1048576 // 1 MiB safety cap
+pub const MAX_BODY_BYTES: I64 = 2097152 // 2 MiB safety cap
+pub const MAX_DECOMPRESSED_BYTES: I64 = 4194304 // 4 MiB decompression cap
 
 pub struct ParsedUrl {
 	pub scheme: String // "http", "https", "file", "about"
@@ -659,7 +660,40 @@ fun GuessContentType(path: String) -> String {
 	if StrContainsCI(path, ".htm") {
 		return "text/html"
 	}
+	if StrContainsCI(path, ".css") {
+		return "text/css"
+	}
+	if StrContainsCI(path, ".png") {
+		return "image/png"
+	}
+	if StrContainsCI(path, ".jpg") || StrContainsCI(path, ".jpeg") {
+		return "image/jpeg"
+	}
 	"text/plain"
+}
+
+fun DecompressBodyIfNeeded(ce: String, body: List[U8]) -> List[U8] ! String {
+	if StrContainsCI(ce, "gzip") {
+		let compLen = body.Len()
+		match GzipDecompressBytes(body.AsSlice(), MAX_DECOMPRESSED_BYTES) {
+			.Ok(raw) => {
+				Println("BROWSER_GZIP_OK " + compLen.ToString() + " -> " + raw.Len().ToString() + " B")
+				return .Ok(raw)
+			}
+			.Err(e) => return .Err("gzip decompress failed: " + e)
+		}
+	}
+	if StrContainsCI(ce, "deflate") {
+		let compLen = body.Len()
+		match DeflateDecompressBytes(body.AsSlice(), MAX_DECOMPRESSED_BYTES) {
+			.Ok(raw) => {
+				Println("BROWSER_DEFLATE_OK " + compLen.ToString() + " -> " + raw.Len().ToString() + " B")
+				return .Ok(raw)
+			}
+			.Err(e) => return .Err("deflate decompress failed: " + e)
+		}
+	}
+	.Ok(body)
 }
 
 fun HttpGetSingle(url: ParsedUrl, fullUrl: String, insecure: Bool) -> HttpResponse ! String {
@@ -701,9 +735,9 @@ fun HttpGetSingle(url: ParsedUrl, fullUrl: String, insecure: Bool) -> HttpRespon
 	}
 	let reqStr = "GET " + url.path + " HTTP/1.1\r\n" +
 		"Host: " + hostHeader + "\r\n" +
-		"User-Agent: LinOS-Browser/0.1\r\n" +
-		"Accept: text/html, text/plain, */*\r\n" +
-		"Accept-Encoding: identity\r\n" +
+		"User-Agent: LinOS-Browser/0.2\r\n" +
+		"Accept: text/html, text/css, image/png, image/jpeg, text/plain, */*\r\n" +
+		"Accept-Encoding: gzip, deflate\r\n" +
 		"Connection: close\r\n\r\n"
 	let reqBytes: List[U8] = []
 	AppendStr(reqBytes, reqStr)
@@ -728,7 +762,8 @@ fun HttpGetSingle(url: ParsedUrl, fullUrl: String, insecure: Bool) -> HttpRespon
 			.Ok(_) => {}
 			.Err(e) => return .Err("HTTPS send failed: " + e.ToString())
 		}
-		let .(hdrs, body) = try ReadHttpResponse(var st)
+		let .(hdrs, rawBody) = try ReadHttpResponse(var st)
+		let body = try DecompressBodyIfNeeded(hdrs.contentEncoding, rawBody)
 		return .Ok(HttpResponse{
 			status: hdrs.status
 			statusText: hdrs.statusText
@@ -748,7 +783,8 @@ fun HttpGetSingle(url: ParsedUrl, fullUrl: String, insecure: Bool) -> HttpRespon
 		.Ok(_) => {}
 		.Err(e) => return .Err("HTTP send failed: " + e.ToString())
 	}
-	let .(hdrs, body) = try ReadHttpResponse(var tcp)
+	let .(hdrs, rawBody) = try ReadHttpResponse(var tcp)
+	let body = try DecompressBodyIfNeeded(hdrs.contentEncoding, rawBody)
 	.Ok(HttpResponse{
 		status: hdrs.status
 		statusText: hdrs.statusText

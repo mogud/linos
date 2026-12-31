@@ -1,4 +1,6 @@
-// LinOS Wave 4 (M4.1) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
+// LinOS Wave 4 (M4.2) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
+// Supports DOM, CSS3 cascade/Flexbox/Grid, gzip/deflate, PNG/JPEG/Data-URI images,
+// #fragment anchors, and anti-aliased TrueType CJK typography.
 // Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/browser -o build/esp/APPS/BROWSER.A
 
 import std.fs
@@ -11,6 +13,10 @@ const STATUS_H: I32 = 24i32
 const VIEW_Y0: I32 = TOOLBAR_H
 const VIEW_Y1: I32 = WIN_H - STATUS_H
 const VIEW_H: I32 = VIEW_Y1 - VIEW_Y0
+const PAGE_VIEW_W: I32 = WIN_W - 10i32
+
+const MAX_EXTERNAL_CSS: I64 = 4
+const MAX_PAGE_IMAGES: I64 = 16
 
 const WIN_EVT_KEY_DOWN: U32 = 1u32
 const WIN_EVT_MOUSE_MOVE: U32 = 3u32
@@ -48,8 +54,9 @@ const COL_BADGE_HOME_FG: U32 = 0x00C7D2FEu32
 
 const COL_STATUS_BG: U32 = 0x001E293Bu32
 const COL_STATUS_FG: U32 = 0x00CBD5E1u32
-const COL_SCROLL_TRACK: U32 = 0x00E2E8F0u32
+const COL_SCROLL_TRACK: U32 = 0x001E293Bu32
 const COL_SCROLL_THUMB: U32 = 0x0064748Bu32
+const COL_LINK_HOVER: U32 = 0x007DD3FCu32
 
 // Toolbar widget hit-boxes
 const BACK_X: I32 = 10i32
@@ -114,6 +121,32 @@ struct BrowserState {
 	dirty: Bool
 }
 
+fun StripUrlFragment(rawUrl: String) -> String {
+	let bs = rawUrl.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == b'#' {
+			return StrSub(rawUrl, 0, i)
+		}
+		i += 1
+	}
+	rawUrl
+}
+
+fun FindAnchorY(layout: PageLayout, frag: String) -> ?I32 {
+	if frag.Len() == 0 {
+		return .None
+	}
+	var i: I64 = 0
+	for i < layout.anchors.Len() {
+		if layout.anchors[i].id == frag {
+			return .Some(layout.anchors[i].y)
+		}
+		i += 1
+	}
+	.None
+}
+
 /// Sanitizes UTF-8 titles to printable ASCII for the kernel WM 8x16 titlebar.
 fun SanitizeAsciiTitle(raw: String) -> String {
 	let bs = raw.Bytes()
@@ -136,7 +169,6 @@ fun SanitizeAsciiTitle(raw: String) -> String {
 		}
 		i = next
 	}
-	// Trim trailing spaces and stray leading separators
 	var lo: I64 = 0
 	var hi = out.Len()
 	for lo < hi && (out[lo] == 0x20u8 || out[lo] == b'-') {
@@ -196,7 +228,12 @@ fun LooksLikeHtml(contentType: String, body: Slice[U8]) -> Bool {
 }
 
 fun RenderErrorHtml(url: String, err: String) -> String {
-	"<html><head><title>Error - LinOS Browser</title></head><body>" +
+	"<html><head><title>Error - LinOS Browser</title><style>" +
+	"body { background: #0f172a; color: #e2e8f0; padding: 32px; font-size: 15px; }" +
+	"h1 { color: #f87171; font-size: 26px; margin-bottom: 12px; }" +
+	"pre { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 14px; color: #fca5a5; }" +
+	"a { color: #38bdf8; }" +
+	"</style></head><body>" +
 	"<h1>Unable to load page</h1>" +
 	"<p><b>Address:</b> " + url + "</p>" +
 	"<pre>" + err + "</pre>" +
@@ -204,49 +241,192 @@ fun RenderErrorHtml(url: String, err: String) -> String {
 	"</body></html>"
 }
 
-fun RenderFrame(var st: BrowserState, buf: *U32) {
-	// 1. Content viewport background
-	FillRectClip(buf, WIN_W, 0i32, VIEW_Y0, WIN_W, VIEW_H, COL_PAGE_BG, VIEW_Y0, VIEW_Y1)
+fun StrListContains(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
 
-	// 2. Page background rects (code cards, rules, bullets)
-	let sy = st.scrollY
-	var ri: I64 = 0
-	for ri < st.layout.rects.Len() {
-		let r = st.layout.rects[ri]
-		let ry = VIEW_Y0 + r.y - sy
-		if ry + r.h >= VIEW_Y0 && ry < VIEW_Y1 {
-			if r.rounded {
-				DrawRoundedCardClip(buf, WIN_W, r.x, ry, r.w, r.h, r.fill, r.border, VIEW_Y0, VIEW_Y1)
-			} else {
-				FillRectClip(buf, WIN_W, r.x, ry, r.w, r.h, r.fill, VIEW_Y0, VIEW_Y1)
+fun DecodeDataUriImage(uri: String) -> DecodedImage ! String {
+	// Format: data:image/png;base64,<payload>
+	let bs = uri.Bytes()
+	var comma: I64 = -1
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == b',' {
+			comma = i
+			break
+		}
+		i += 1
+	}
+	if comma < 0 {
+		return .Err("invalid data URI (missing comma)")
+	}
+	let header = StrSub(uri, 0, comma)
+	if !StrContainsCI(header, ";base64") {
+		return .Err("unsupported non-base64 data URI")
+	}
+	let raw = DecodeBase64(bs[comma + 1..bs.Len()])
+	DecodeImageBytes(raw.AsSlice())
+}
+
+fun BuildHtmlLayout(htmlBytes: Slice[U8], baseUrl: String, fr: FontRenderer, fetchExternal: Bool) -> PageLayout {
+	let doc = ParseHtmlDom(htmlBytes)
+
+	// 1. Collect & parse external + inline CSS stylesheets
+	let sheets: List[CssStylesheet] = []
+	if fetchExternal {
+		var si: I64 = 0
+		var fetched: I64 = 0
+		for si < doc.stylesheetHrefs.Len() && fetched < MAX_EXTERNAL_CSS {
+			let href = StrTrim(doc.stylesheetHrefs[si])
+			si += 1
+			if href.Len() == 0 { continue }
+			let cssUrl = ResolveUrl(baseUrl, href)
+			match HttpGet(cssUrl, true) {
+				.Ok(cssResp) => {
+					if cssResp.status >= 200 && cssResp.status < 300 && cssResp.body.Len() > 0 {
+						Println("BROWSER_CSS_OK " + cssUrl + " " + cssResp.body.Len().ToString() + " B")
+						sheets.Push(ParseCss(String.FromBytes(cssResp.body.AsSlice()), PAGE_VIEW_W))
+						fetched += 1
+					}
+				}
+				.Err(_) => {}
 			}
 		}
-		ri += 1
+	}
+	var isi: I64 = 0
+	for isi < doc.inlineStyles.Len() {
+		let cssTxt = doc.inlineStyles[isi]
+		if cssTxt.Len() > 0 {
+			sheets.Push(ParseCss(cssTxt, PAGE_VIEW_W))
+		}
+		isi += 1
 	}
 
-	// 3. Page text spans (hybrid ASCII 8x16 + cached anti-aliased TrueType CJK)
+	// 2. Collect unique <img> URLs (up to 16) and decode PNG/JPEG/Data-URI images
+	let pageImages: List[DecodedImage] = []
+	let imgUrlMap: List[String] = []
+	let seen: List[String] = []
+	var ni: I64 = 0
+	for ni < doc.nodes.Len() && pageImages.Len() < MAX_PAGE_IMAGES {
+		let nd = doc.nodes[ni]
+		ni += 1
+		if nd.kind != NODE_ELEMENT || nd.tag != "img" {
+			continue
+		}
+		let rawSrc = match DomGetAttr(nd, "src") {
+			.Some(s) => StrTrim(s)
+			.None => ""
+		}
+		if rawSrc.Len() == 0 {
+			continue
+		}
+		let isData = StrStartsWithCI(rawSrc, "data:")
+		let resolved = if isData { rawSrc } else { ResolveUrl(baseUrl, rawSrc) }
+		if StrListContains(seen, resolved) {
+			continue
+		}
+		seen.Push(resolved)
+
+		if isData {
+			match DecodeDataUriImage(rawSrc) {
+				.Ok(img) => {
+					Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " data:uri")
+					imgUrlMap.Push(resolved)
+					pageImages.Push(img)
+				}
+				.Err(_) => {}
+			}
+		} else if fetchExternal {
+			match HttpGet(resolved, true) {
+				.Ok(iResp) => {
+					if iResp.status >= 200 && iResp.status < 300 && iResp.body.Len() > 0 {
+						match DecodeImageBytes(iResp.body.AsSlice()) {
+							.Ok(img) => {
+								Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " " + resolved)
+								imgUrlMap.Push(resolved)
+								pageImages.Push(img)
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+	}
+
+	let styles = ComputeDocumentStyles(doc, sheets, PAGE_VIEW_W)
+	LayoutDom(doc, styles, fr, baseUrl, pageImages, imgUrlMap, PAGE_VIEW_W)
+}
+
+fun RenderFrame(var st: BrowserState, buf: *U32) {
+	// 1. Content viewport background (from body/html CSS bg)
+	FillRectClip(buf, WIN_W, 0i32, VIEW_Y0, WIN_W, VIEW_H, st.layout.pageBg, VIEW_Y0, VIEW_Y1)
+
+	let sy = st.scrollY
+
+	// 2. AA rounded / alpha / bordered boxes
+	var bi: I64 = 0
+	for bi < st.layout.boxes.Len() {
+		let b = st.layout.boxes[bi]
+		let dy = VIEW_Y0 + b.y - sy
+		if dy + b.h >= VIEW_Y0 && dy < VIEW_Y1 {
+			DrawBoxClip(
+				buf, WIN_W, b.x, dy, b.w, b.h,
+				b.bgRgb, b.bgAlpha,
+				b.borderT, b.borderR, b.borderB, b.borderL,
+				b.colT, b.colR, b.colB, b.colL,
+				b.radius,
+				0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+			)
+		}
+		bi += 1
+	}
+
+	// 3. Decoded PNG/JPEG/Data-URI images (bilinear scaled, alpha-blended, rounded corners)
+	var ii: I64 = 0
+	for ii < st.layout.images.Len() {
+		let im = st.layout.images[ii]
+		let dy = VIEW_Y0 + im.y - sy
+		if im.imgIdx >= 0 && im.imgIdx < st.layout.pageImages.Len() && dy + im.h >= VIEW_Y0 && dy < VIEW_Y1 {
+			let imgData = st.layout.pageImages[im.imgIdx]
+			BlitImageClip(
+				buf, WIN_W, im.x, dy, im.w, im.h,
+				imgData.width, imgData.height, imgData.rgba,
+				im.radius,
+				0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+			)
+		}
+		ii += 1
+	}
+
+	// 4. All-TrueType text spans (ASCII + Unicode CJK at arbitrary px sizes)
 	var si: I64 = 0
 	for si < st.layout.spans.Len() {
 		let sp = st.layout.spans[si]
 		let dy = VIEW_Y0 + sp.y - sy
-		if dy + sp.h + 4i32 >= VIEW_Y0 && dy < VIEW_Y1 {
-			if sp.hasBg {
-				FillRectClip(buf, WIN_W, sp.x - 2i32, dy, sp.w + 4i32, sp.h, sp.bg, VIEW_Y0, VIEW_Y1)
-			}
+		if dy + sp.h + 8i32 >= VIEW_Y0 && dy < VIEW_Y1 {
 			let isHoveredLink = sp.linkIdx >= 0 && sp.linkIdx < st.layout.links.Len() &&
 				st.hoverHref.Len() > 0 && st.layout.links[sp.linkIdx].href == st.hoverHref
 			let fg = if isHoveredLink { COL_LINK_HOVER } else { sp.fg }
-			DrawTextClip(
+			DrawTextPxClip(
 				var st.fr,
 				buf, WIN_W, sp.x, dy, sp.text, fg,
-				sp.scale, sp.bold, sp.italic, sp.underline,
-				WIN_W - 14i32, VIEW_Y0, VIEW_Y1,
+				sp.fontSizePx, sp.bold, sp.italic, sp.underline,
+				PAGE_VIEW_W - 2i32, VIEW_Y0, VIEW_Y1,
 			)
 		}
 		si += 1
 	}
 
-	// 4. Vertical scrollbar indicator (right edge)
+	// 5. Vertical scrollbar indicator (right edge)
 	if st.maxScroll > 0i32 {
 		let trackX = WIN_W - 10i32
 		FillRectClip(buf, WIN_W, trackX, VIEW_Y0, 10i32, VIEW_H, COL_SCROLL_TRACK, VIEW_Y0, VIEW_Y1)
@@ -258,20 +438,17 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 		DrawRoundedCardClip(buf, WIN_W, trackX + 1i32, thumbY, 8i32, thumbH, COL_SCROLL_THUMB, COL_SCROLL_THUMB, VIEW_Y0, VIEW_Y1)
 	}
 
-	// 5. Top 46px dark-slate toolbar
+	// 6. Top 46px dark-slate toolbar (crisp 8x16 ASCII chrome)
 	FillRectClip(buf, WIN_W, 0i32, 0i32, WIN_W, TOOLBAR_H, COL_CHROME_BG, 0i32, WIN_H)
 	FillRectClip(buf, WIN_W, 0i32, TOOLBAR_H - 1i32, WIN_W, 1i32, COL_CHROME_BORDER, 0i32, WIN_H)
 
-	// [<] Back button
 	let canBack = st.history.Len() > 0
 	DrawRoundedCardClip(buf, WIN_W, BACK_X, BTN_Y, BACK_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
 	DrawTextClip(var st.fr, buf, WIN_W, BACK_X + 13i32, BTN_Y + 7i32, "<", if canBack { COL_BTN_TEXT } else { COL_BTN_DIM }, 1i32, true, false, false, BACK_X + BACK_W, 0i32, TOOLBAR_H)
 
-	// [R] Reload button
 	DrawRoundedCardClip(buf, WIN_W, RELOAD_X, BTN_Y, RELOAD_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
 	DrawTextClip(var st.fr, buf, WIN_W, RELOAD_X + 13i32, BTN_Y + 7i32, "R", COL_BTN_TEXT, 1i32, true, false, false, RELOAD_X + RELOAD_W, 0i32, TOOLBAR_H)
 
-	// Scheme badge (TLS / HTTP / FILE / HOME)
 	var bBg = COL_BADGE_HTTP_BG
 	var bFg = COL_BADGE_HTTP_FG
 	var bTxt = "HTTP"
@@ -292,7 +469,6 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 	let bOff = if bTxt.Bytes().Len() == 3 { 13i32 } else { 9i32 }
 	DrawTextClip(var st.fr, buf, WIN_W, BADGE_X + bOff, BTN_Y + 7i32, bTxt, bFg, 1i32, true, false, false, BADGE_X + BADGE_W, 0i32, TOOLBAR_H)
 
-	// Editable URL bar
 	let urlBorder = if st.urlFocused { COL_URL_FOCUS } else { COL_BTN_BORDER }
 	DrawRoundedCardClip(buf, WIN_W, URL_X, BTN_Y, URL_W, BTN_H, COL_URL_BG, urlBorder, 0i32, TOOLBAR_H)
 	let urlText = String.FromBytes(st.urlEdit.AsSlice())
@@ -311,15 +487,13 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 		}
 	}
 
-	// [GO] button
 	DrawRoundedCardClip(buf, WIN_W, GO_X, BTN_Y, GO_W, BTN_H, COL_GO_BG, COL_GO_BORDER, 0i32, TOOLBAR_H)
 	DrawTextClip(var st.fr, buf, WIN_W, GO_X + 15i32, BTN_Y + 7i32, "GO", 0x00FFFFFFu32, 1i32, true, false, false, GO_X + GO_W, 0i32, TOOLBAR_H)
 
-	// Right compact HTTP status indicator
 	let codeFg = if st.httpCode == "200" { 0x0034D399u32 } else if st.httpCode == "ERR" { 0x00F87171u32 } else { 0x00FBBF24u32 }
 	DrawTextClip(var st.fr, buf, WIN_W, CODE_X, BTN_Y + 7i32, st.httpCode, codeFg, 1i32, true, false, false, WIN_W - 6i32, 0i32, TOOLBAR_H)
 
-	// 6. Bottom 24px status bar
+	// 7. Bottom 24px status bar
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, STATUS_H, COL_STATUS_BG, VIEW_Y1, WIN_H)
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, 1i32, COL_CHROME_BORDER, VIEW_Y1, WIN_H)
 	let leftStatus = if st.hoverHref.Len() > 0 { "-> " + st.hoverHref } else { st.statusMsg }
@@ -335,11 +509,34 @@ fun PresentFrame(var st: BrowserState, fb: List[U32]) {
 	st.dirty = false
 }
 
+fun JumpToFragment(var st: BrowserState, frag: String) -> Bool {
+	match FindAnchorY(st.layout, frag) {
+		.Some(targetY) => {
+			st.scrollY = targetY
+			UpdateMaxScroll(var st)
+			true
+		}
+		.None => false
+	}
+}
+
 fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHistory: Bool) {
 	let raw = StrTrim(targetUrl)
 	if raw.Len() == 0 {
 		return
 	}
+
+	// Same-page #fragment jump (without refetching)
+	let frag = ExtractUrlFragment(raw)
+	let baseTarget = StripUrlFragment(raw)
+	if StrStartsWith(raw, "#") || (frag.Len() > 0 && baseTarget == StripUrlFragment(st.currentUrl) && st.currentUrl.Len() > 0) {
+		if JumpToFragment(var st, frag) {
+			st.statusMsg = "Anchor #" + frag
+			PresentFrame(var st, fb)
+		}
+		return
+	}
+
 	if pushHistory && st.currentUrl.Len() > 0 && st.currentUrl != raw {
 		st.history.Push(st.currentUrl)
 	}
@@ -349,17 +546,18 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 	SetUrlEdit(var st, raw)
 	PresentFrame(var st, fb)
 
-	if StrStartsWithCI(raw, "about:") {
+	if StrStartsWithCI(baseTarget, "about:") {
 		let html = BuiltinHomeHtml()
-		st.currentUrl = "about:home"
+		st.currentUrl = if frag.Len() > 0 { "about:home#" + frag } else { "about:home" }
 		st.scheme = "about"
 		st.isTls = false
 		st.httpCode = "200"
 		st.statusMsg = "Ready | Built-in Home Page"
 		st.hoverHref = ""
-		st.layout = LayoutHtml(html.Bytes(), "about:home", st.fr)
+		st.layout = BuildHtmlLayout(html.Bytes(), "about:home", st.fr, false)
 		st.scrollY = 0i32
 		UpdateMaxScroll(var st)
+		if frag.Len() > 0 { _ = JumpToFragment(var st, frag) }
 		SetUrlEdit(var st, st.currentUrl)
 		SetWindowTitle(st.winId, "LinOS Browser")
 		PresentFrame(var st, fb)
@@ -367,9 +565,9 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 		return
 	}
 
-	match HttpGet(raw, true) {
+	match HttpGet(baseTarget, true) {
 		.Ok(resp) => {
-			st.currentUrl = resp.finalUrl
+			st.currentUrl = if frag.Len() > 0 { resp.finalUrl + "#" + frag } else { resp.finalUrl }
 			st.scheme = resp.scheme
 			st.isTls = resp.isTls
 			st.httpCode = resp.status.ToString()
@@ -378,12 +576,13 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			st.statusMsg = resp.status.ToString() + " " + resp.statusText + " | " + resp.body.Len().ToString() + " B" + tlsTag
 
 			if LooksLikeHtml(resp.contentType, resp.body.AsSlice()) {
-				st.layout = LayoutHtml(resp.body.AsSlice(), resp.finalUrl, st.fr)
+				st.layout = BuildHtmlLayout(resp.body.AsSlice(), resp.finalUrl, st.fr, true)
 			} else {
-				st.layout = LayoutPlainText(resp.body.AsSlice(), resp.finalUrl, st.fr)
+				st.layout = LayoutPlainText(resp.body.AsSlice(), resp.finalUrl, st.fr, PAGE_VIEW_W)
 			}
 			st.scrollY = 0i32
 			UpdateMaxScroll(var st)
+			if frag.Len() > 0 { _ = JumpToFragment(var st, frag) }
 			SetUrlEdit(var st, st.currentUrl)
 			let winTitle = if st.layout.title.Len() > 0 {
 				st.layout.title + " - LinOS Browser"
@@ -406,7 +605,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			st.statusMsg = "Error: " + e
 			st.hoverHref = ""
 			let errHtml = RenderErrorHtml(raw, e)
-			st.layout = LayoutHtml(errHtml.Bytes(), raw, st.fr)
+			st.layout = BuildHtmlLayout(errHtml.Bytes(), raw, st.fr, false)
 			st.scrollY = 0i32
 			UpdateMaxScroll(var st)
 			SetUrlEdit(var st, st.currentUrl)
@@ -486,8 +685,20 @@ pub fun Main() {
 	var fb = List[U32].WithCapacity(totalPx)
 	var p: I64 = 0
 	for p < totalPx {
-		fb.Push(COL_PAGE_BG)
+		fb.Push(0x000B1120u32)
 		p += 1
+	}
+
+	let emptyLayout = PageLayout{
+		title: "LinOS Browser"
+		pageBg: 0x000B1120u32
+		boxes: []
+		images: []
+		pageImages: []
+		spans: []
+		links: []
+		anchors: []
+		contentHeight: VIEW_H
 	}
 
 	var st = BrowserState{
@@ -502,7 +713,7 @@ pub fun Main() {
 		statusMsg: "Ready"
 		hoverHref: ""
 		history: []
-		layout: LayoutHtml(BuiltinHomeHtml().Bytes(), "about:home", fr)
+		layout: emptyLayout
 		scrollY: 0i32
 		maxScroll: 0i32
 		dirty: true

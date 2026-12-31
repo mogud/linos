@@ -1,382 +1,4 @@
-// Pure-Lin HTML parser, full Unicode entity decoder, UTF-8 CJK + Latin flow layout renderer.
-// Supports: <title>, <h1>-<h3>, <p>, <br>, <hr>, <div>, <pre>, <code>, <ul>, <ol>, <li>,
-//           <b>/<strong>, <i>/<em>, <a href="...">, <blockquote>, HTML entities, plain text.
-
-pub const PAGE_MARGIN_X: I32 = 30i32
-pub const PAGE_TOP_PAD: I32 = 20i32
-pub const PAGE_CONTENT_W: I32 = 950i32 // leaves room for 10px scrollbar in 1024px window
-
-pub const COL_PAGE_BG: U32 = 0x00F8FAFCu32
-pub const COL_TEXT: U32 = 0x000F172Au32
-pub const COL_MUTED: U32 = 0x00475569u32
-pub const COL_H1: U32 = 0x000F172Au32
-pub const COL_H2: U32 = 0x001E3A8Au32
-pub const COL_H3: U32 = 0x00334155u32
-pub const COL_LINK: U32 = 0x002563EBu32
-pub const COL_LINK_HOVER: U32 = 0x001D4ED8u32
-pub const COL_CODE_BG: U32 = 0x000F172Au32
-pub const COL_CODE_BORDER: U32 = 0x00334155u32
-pub const COL_CODE_FG: U32 = 0x00E2E8F0u32
-pub const COL_INLINE_CODE_BG: U32 = 0x00E2E8F0u32
-pub const COL_INLINE_CODE_FG: U32 = 0x000F172Au32
-pub const COL_HR: U32 = 0x00CBD5E1u32
-pub const COL_ACCENT: U32 = 0x000284C7u32
-
-pub struct DrawRect {
-	pub x: I32
-	pub y: I32
-	pub w: I32
-	pub h: I32
-	pub fill: U32
-	pub border: U32
-	pub rounded: Bool
-}
-
-pub struct DrawSpan {
-	pub x: I32
-	pub y: I32
-	pub w: I32
-	pub h: I32
-	pub text: String
-	pub fg: U32
-	pub bg: U32
-	pub hasBg: Bool
-	pub bold: Bool
-	pub italic: Bool
-	pub underline: Bool
-	pub scale: I32
-	pub linkIdx: I64
-}
-
-pub struct LinkHit {
-	pub x: I32
-	pub y: I32
-	pub w: I32
-	pub h: I32
-	pub href: String
-}
-
-pub struct PageLayout {
-	pub title: String
-	pub rects: List[DrawRect]
-	pub spans: List[DrawSpan]
-	pub links: List[LinkHit]
-	pub contentHeight: I32
-}
-
-struct LayoutBuilder {
-	fr: FontRenderer
-	title: String
-	baseUrl: String
-	rects: List[DrawRect]
-	spans: List[DrawSpan]
-	links: List[LinkHit]
-	x: I32
-	y: I32
-	lineH: I32
-	lineHasContent: Bool
-	indentX: I32
-	boldDepth: I64
-	italicDepth: I64
-	inlineCodeDepth: I64
-	headingLevel: I32
-	quoteDepth: I64
-	inPre: Bool
-	inTitle: Bool
-	skipDepth: I64
-	activeHref: String
-	inLink: Bool
-	listTypes: List[I32]   // 0 = ul, 1 = ol
-	listCounts: List[I64]
-	preRectIdx: I64
-	preStartY: I32
-	needSpace: Bool
-	titleBuf: List[U8]
-	curLine: List[U8]
-	curLineStartX: I32
-	curLineW: I32
-}
-
-fun NewLayoutBuilder(baseUrl: String, fr: FontRenderer) -> LayoutBuilder {
-	LayoutBuilder{
-		fr: fr
-		title: ""
-		baseUrl: baseUrl
-		rects: []
-		spans: []
-		links: []
-		x: PAGE_MARGIN_X
-		y: PAGE_TOP_PAD
-		lineH: 22i32
-		lineHasContent: false
-		indentX: 0i32
-		boldDepth: 0
-		italicDepth: 0
-		inlineCodeDepth: 0
-		headingLevel: 0i32
-		quoteDepth: 0
-		inPre: false
-		inTitle: false
-		skipDepth: 0
-		activeHref: ""
-		inLink: false
-		listTypes: []
-		listCounts: []
-		preRectIdx: -1
-		preStartY: 0i32
-		needSpace: false
-		titleBuf: []
-		curLine: []
-		curLineStartX: PAGE_MARGIN_X
-		curLineW: 0i32
-	}
-}
-
-fun CurrentLineLeft(lb: LayoutBuilder) -> I32 {
-	PAGE_MARGIN_X + lb.indentX + (if lb.inPre { 14i32 } else { 0i32 })
-}
-
-fun CurrentLineRight(lb: LayoutBuilder) -> I32 {
-	PAGE_MARGIN_X + PAGE_CONTENT_W - (if lb.inPre { 14i32 } else { 0i32 })
-}
-
-fun CurrentScale(lb: LayoutBuilder) -> I32 {
-	if lb.headingLevel == 1i32 { 2i32 } else { 1i32 }
-}
-
-fun CurrentLineHeight(lb: LayoutBuilder) -> I32 {
-	if lb.headingLevel == 1i32 { return 40i32 }
-	if lb.headingLevel == 2i32 { return 26i32 }
-	if lb.headingLevel == 3i32 { return 24i32 }
-	if lb.inPre { return 20i32 }
-	22i32
-}
-
-fun FlushSpan(var lb: LayoutBuilder) {
-	if lb.curLine.Len() == 0 {
-		return
-	}
-	let text = String.FromBytes(lb.curLine.AsSlice())
-	lb.curLine.Clear()
-
-	let scale = CurrentScale(lb)
-	let spanW = lb.curLineW
-	let spanH = 16i32 * scale
-	let sx = lb.curLineStartX
-	lb.curLineW = 0i32
-
-	var fg = COL_TEXT
-	var bg = COL_PAGE_BG
-	var hasBg = false
-	var bold = lb.boldDepth > 0
-	let italic = lb.italicDepth > 0
-	var underline = false
-	var linkIdx: I64 = -1
-
-	if lb.inPre {
-		fg = COL_CODE_FG
-		bg = COL_CODE_BG
-		hasBg = false
-	} else if lb.inLink {
-		fg = COL_LINK
-		underline = true
-		linkIdx = lb.links.Len()
-		lb.links.Push(LinkHit{
-			x: sx
-			y: lb.y
-			w: spanW
-			h: spanH + 2i32
-			href: lb.activeHref
-		})
-	} else if lb.headingLevel == 1i32 {
-		fg = COL_H1
-		bold = true
-	} else if lb.headingLevel == 2i32 {
-		fg = COL_H2
-		bold = true
-	} else if lb.headingLevel == 3i32 {
-		fg = COL_H3
-		bold = true
-	} else if lb.inlineCodeDepth > 0 {
-		fg = COL_INLINE_CODE_FG
-		bg = COL_INLINE_CODE_BG
-		hasBg = true
-	} else if lb.quoteDepth > 0 {
-		fg = COL_MUTED
-	}
-
-	if lb.lineH < CurrentLineHeight(lb) {
-		lb.lineH = CurrentLineHeight(lb)
-	}
-
-	lb.spans.Push(DrawSpan{
-		x: sx
-		y: lb.y
-		w: spanW
-		h: spanH
-		text: text
-		fg: fg
-		bg: bg
-		hasBg: hasBg
-		bold: bold
-		italic: italic
-		underline: underline
-		scale: scale
-		linkIdx: linkIdx
-	})
-}
-
-fun EnsureLineBreak(var lb: LayoutBuilder, extraGap: I32) {
-	FlushSpan(var lb)
-	if lb.lineHasContent {
-		lb.y += lb.lineH
-		lb.lineHasContent = false
-	}
-	lb.y += extraGap
-	lb.x = CurrentLineLeft(lb)
-	lb.curLineStartX = lb.x
-	lb.curLineW = 0i32
-	lb.lineH = CurrentLineHeight(lb)
-	lb.needSpace = false
-}
-
-fun AppendCodepointToSpan(var lb: LayoutBuilder, cp: U32, cw: I32) {
-	if lb.curLine.Len() == 0 {
-		lb.curLineStartX = lb.x
-		lb.curLineW = 0i32
-	}
-	AppendUtf8(var lb.curLine, cp)
-	lb.curLineW += cw
-	lb.x += cw
-	lb.lineHasContent = true
-}
-
-fun AppendBytesToSpan(var lb: LayoutBuilder, bs: Slice[U8], widthPx: I32) {
-	if bs.Len() == 0 {
-		return
-	}
-	if lb.curLine.Len() == 0 {
-		lb.curLineStartX = lb.x
-		lb.curLineW = 0i32
-	}
-	var i: I64 = 0
-	for i < bs.Len() {
-		lb.curLine.Push(bs[i])
-		i += 1
-	}
-	lb.curLineW += widthPx
-	lb.x += widthPx
-	lb.lineHasContent = true
-}
-
-fun EmitPendingSpace(var lb: LayoutBuilder) {
-	if !lb.needSpace || !lb.lineHasContent {
-		lb.needSpace = false
-		return
-	}
-	let scale = CurrentScale(lb)
-	let spaceW = FONT_W * scale
-	if lb.inLink {
-		// Include connecting space inside link span so link underline is continuous
-		AppendCodepointToSpan(var lb, 0x20u32, spaceW)
-	} else {
-		// Include space directly inside the active span to avoid splitting lines into tiny spans
-		if lb.curLine.Len() > 0 {
-			AppendCodepointToSpan(var lb, 0x20u32, spaceW)
-		} else {
-			lb.x += spaceW
-		}
-	}
-	lb.needSpace = false
-}
-
-fun EmitCjkCodepoint(var lb: LayoutBuilder, cp: U32) {
-	let scale = CurrentScale(lb)
-	let cw = MeasureCodepointWidth(lb.fr, cp, scale)
-	let right = CurrentLineRight(lb)
-	let spaceW = if lb.needSpace && lb.lineHasContent { FONT_W * scale } else { 0i32 }
-
-	if lb.lineHasContent && lb.x + spaceW + cw > right {
-		EnsureLineBreak(var lb, 0i32)
-	} else if lb.needSpace && lb.lineHasContent {
-		EmitPendingSpace(var lb)
-	}
-	lb.needSpace = false
-	AppendCodepointToSpan(var lb, cp, cw)
-}
-
-fun EmitWordBytes(var lb: LayoutBuilder, word: Slice[U8]) {
-	if word.Len() == 0 {
-		return
-	}
-	let scale = CurrentScale(lb)
-	let wordW = MeasureBytesWidth(lb.fr, word, scale)
-	let left = CurrentLineLeft(lb)
-	let right = CurrentLineRight(lb)
-	let spaceW = if lb.needSpace && lb.lineHasContent { FONT_W * scale } else { 0i32 }
-
-	if lb.lineHasContent && lb.x + spaceW + wordW > right {
-		EnsureLineBreak(var lb, 0i32)
-	} else if lb.needSpace && lb.lineHasContent {
-		EmitPendingSpace(var lb)
-	}
-	lb.needSpace = false
-
-	// If the word fits on the line, batch it directly into the active span
-	if lb.x + wordW <= right || wordW <= right - left {
-		AppendBytesToSpan(var lb, word, wordW)
-		return
-	}
-
-	// Single token wider than the entire line: hard-wrap cleanly on UTF-8 codepoint boundaries
-	let n = word.Len()
-	var i: I64 = 0
-	for i < n {
-		let .(cp, next) = DecodeUtf8(word, i)
-		let cw = MeasureCodepointWidth(lb.fr, cp, scale)
-		if lb.lineHasContent && lb.x + cw > right {
-			EnsureLineBreak(var lb, 0i32)
-		}
-		AppendCodepointToSpan(var lb, cp, cw)
-		i = next
-	}
-}
-
-fun EmitPreLine(var lb: LayoutBuilder, line: Slice[U8]) {
-	let left = CurrentLineLeft(lb)
-	let right = CurrentLineRight(lb)
-	let n = line.Len()
-	lb.x = left
-	lb.curLineStartX = left
-	lb.curLineW = 0i32
-	lb.curLine.Clear()
-
-	if n == 0 {
-		lb.y += 20i32
-		lb.lineHasContent = false
-		return
-	}
-
-	var i: I64 = 0
-	for i < n {
-		let .(cp, next) = DecodeUtf8(line, i)
-		let cw = MeasureCodepointWidth(lb.fr, cp, 1i32)
-		if lb.lineHasContent && lb.x + cw > right {
-			FlushSpan(var lb)
-			lb.y += 20i32
-			lb.x = left
-			lb.curLineStartX = left
-			lb.curLineW = 0i32
-			lb.lineHasContent = false
-		}
-		AppendCodepointToSpan(var lb, cp, cw)
-		i = next
-	}
-	FlushSpan(var lb)
-	lb.y += 20i32
-	lb.lineHasContent = false
-	lb.x = left
-}
+// HTML entity decoder, plain-text layout fallback, and modern dark-mode built-in home page.
 
 /// Decodes an HTML named or numeric entity at `raw[start] == '&'`.
 /// Returns `(unicodeCodepoint, nextIdx)`.
@@ -471,527 +93,14 @@ pub fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U32, I64) {
 	.(0x26u32, start + 1)
 }
 
-fun ExtractHrefAttr(tagBody: Slice[U8]) -> String {
-	let n = tagBody.Len()
-	var i: I64 = 0
-	for i + 4 < n {
-		let c0 = AsciiLowerByte(tagBody[i])
-		let c1 = AsciiLowerByte(tagBody[i + 1])
-		let c2 = AsciiLowerByte(tagBody[i + 2])
-		let c3 = AsciiLowerByte(tagBody[i + 3])
-		if c0 == b'h' && c1 == b'r' && c2 == b'e' && c3 == b'f' {
-			let prevOk = i == 0 || tagBody[i - 1] == 0x20u8 || tagBody[i - 1] == 0x09u8 || tagBody[i - 1] == 0x0Au8
-			if prevOk {
-				var p = i + 4
-				for p < n && (tagBody[p] == 0x20u8 || tagBody[p] == 0x09u8) { p += 1 }
-				if p < n && tagBody[p] == b'=' {
-					p += 1
-					for p < n && (tagBody[p] == 0x20u8 || tagBody[p] == 0x09u8) { p += 1 }
-					if p < n {
-						var quote: U8 = 0u8
-						if tagBody[p] == b'"' || tagBody[p] == b'\'' {
-							quote = tagBody[p]
-							p += 1
-						}
-						let vStart = p
-						for p < n {
-							if quote != 0u8 {
-								if tagBody[p] == quote { break }
-							} else {
-								if tagBody[p] == 0x20u8 || tagBody[p] == 0x09u8 || tagBody[p] == b'>' { break }
-							}
-							p += 1
-						}
-						var out: List[U8] = []
-						var k = vStart
-						for k < p {
-							if tagBody[k] == b'&' {
-								let .(cp, nx) = DecodeEntity(tagBody, k)
-								AppendUtf8(var out, cp)
-								k = nx
-							} else {
-								out.Push(tagBody[k])
-								k += 1
-							}
-						}
-						return String.FromBytes(out.AsSlice())
-					}
-				}
-			}
-		}
-		i += 1
-	}
-	""
-}
+pub fun LayoutPlainText(text: Slice[U8], baseUrl: String, fr: FontRenderer, viewportW: I32) -> PageLayout {
+	let marginX: I32 = 28i32
+	let maxW = if viewportW > 80i32 { viewportW - 2i32 * marginX } else { 320i32 }
+	let fontPx: I32 = 15i32
+	let lineH: I32 = 22i32
+	let spans: List[DrawSpan] = []
+	var y: I32 = 20i32
 
-fun ProcessNormalText(var lb: LayoutBuilder, raw: Slice[U8]) {
-	if lb.skipDepth > 0 {
-		return
-	}
-	let n = raw.Len()
-	if lb.inTitle {
-		var i: I64 = 0
-		for i < n {
-			let b = raw[i]
-			if b == b'&' {
-				let .(cp, nx) = DecodeEntity(raw, i)
-				AppendUtf8(var lb.titleBuf, cp)
-				i = nx
-				continue
-			}
-			if b == 0x0Du8 || b == 0x0Au8 || b == 0x09u8 {
-				lb.titleBuf.Push(0x20u8)
-				i += 1
-				continue
-			}
-			let .(cp, nx) = DecodeUtf8(raw, i)
-			if cp >= 0x20u32 {
-				AppendUtf8(var lb.titleBuf, cp)
-			}
-			i = nx
-		}
-		return
-	}
-
-	if lb.inPre {
-		var line: List[U8] = []
-		var i: I64 = 0
-		for i < n {
-			let b = raw[i]
-			if b == b'&' {
-				let .(cp, nx) = DecodeEntity(raw, i)
-				AppendUtf8(var line, cp)
-				i = nx
-				continue
-			}
-			if b == 0x0Du8 {
-				i += 1
-				continue
-			}
-			if b == 0x0Au8 {
-				EmitPreLine(var lb, line.AsSlice())
-				line.Clear()
-				i += 1
-				continue
-			}
-			if b == 0x09u8 {
-				line.Push(0x20u8)
-				line.Push(0x20u8)
-				line.Push(0x20u8)
-				line.Push(0x20u8)
-				i += 1
-				continue
-			}
-			let .(cp, nx) = DecodeUtf8(raw, i)
-			if cp >= 0x20u32 {
-				AppendUtf8(var line, cp)
-			}
-			i = nx
-		}
-		if line.Len() > 0 {
-			EmitPreLine(var lb, line.AsSlice())
-		}
-		return
-	}
-
-	// Normal HTML: preserve UTF-8, collapse whitespace, keep Latin words unbroken, wrap CJK by codepoint
-	var word: List[U8] = []
-	var i: I64 = 0
-	for i < n {
-		let b = raw[i]
-		var cp: U32 = 0u32
-		var nx: I64 = i + 1
-		if b == b'&' {
-			let res = DecodeEntity(raw, i)
-			cp = res.0
-			nx = res.1
-		} else {
-			let res = DecodeUtf8(raw, i)
-			cp = res.0
-			nx = res.1
-		}
-
-		if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Du32 || cp == 0x0Au32 {
-			if word.Len() > 0 {
-				EmitWordBytes(var lb, word.AsSlice())
-				word.Clear()
-			}
-			lb.needSpace = true
-		} else if cp < 0x20u32 {
-			// Ignore other ASCII control characters
-		} else if IsBreakableCjk(cp) {
-			if word.Len() > 0 {
-				EmitWordBytes(var lb, word.AsSlice())
-				word.Clear()
-			}
-			EmitCjkCodepoint(var lb, cp)
-		} else {
-			AppendUtf8(var word, cp)
-		}
-		i = nx
-	}
-	if word.Len() > 0 {
-		EmitWordBytes(var lb, word.AsSlice())
-	}
-}
-
-fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
-	let n = tagRaw.Len()
-	if n == 0 {
-		return
-	}
-	if tagRaw[0] == b'!' || tagRaw[0] == b'?' {
-		return
-	}
-	var isClose = false
-	var p: I64 = 0
-	if tagRaw[0] == b'/' {
-		isClose = true
-		p = 1
-	}
-	for p < n && (tagRaw[p] == 0x20u8 || tagRaw[p] == 0x09u8) { p += 1 }
-	let nameStart = p
-	for p < n && tagRaw[p] != 0x20u8 && tagRaw[p] != 0x09u8 && tagRaw[p] != 0x0Au8 &&
-			tagRaw[p] != 0x0Du8 && tagRaw[p] != b'/' && tagRaw[p] != b'>' {
-		p += 1
-	}
-	let nameBuf = StringBuilder.WithCapacity(p - nameStart)
-	var k = nameStart
-	for k < p {
-		nameBuf.AppendByte(AsciiLowerByte(tagRaw[k]))
-		k += 1
-	}
-	let name = nameBuf.Build()
-
-	if name == "script" || name == "style" || name == "svg" {
-		if isClose {
-			if lb.skipDepth > 0 { lb.skipDepth -= 1 }
-		} else {
-			lb.skipDepth += 1
-		}
-		return
-	}
-	if name == "title" {
-		if isClose {
-			lb.inTitle = false
-			lb.title = StrTrim(String.FromBytes(lb.titleBuf.AsSlice()))
-		} else {
-			lb.inTitle = true
-			lb.titleBuf.Clear()
-		}
-		return
-	}
-	if lb.skipDepth > 0 {
-		return
-	}
-
-	if name == "h1" {
-		if isClose {
-			EnsureLineBreak(var lb, 6i32)
-			lb.rects.Push(DrawRect{
-				x: CurrentLineLeft(lb)
-				y: lb.y - 2i32
-				w: PAGE_CONTENT_W - lb.indentX
-				h: 2i32
-				fill: COL_HR
-				border: COL_HR
-				rounded: false
-			})
-			lb.y += 10i32
-			lb.headingLevel = 0i32
-			lb.lineH = CurrentLineHeight(lb)
-		} else {
-			EnsureLineBreak(var lb, 10i32)
-			lb.headingLevel = 1i32
-			lb.lineH = CurrentLineHeight(lb)
-		}
-		return
-	}
-	if name == "h2" {
-		if isClose {
-			EnsureLineBreak(var lb, 8i32)
-			lb.headingLevel = 0i32
-			lb.lineH = CurrentLineHeight(lb)
-		} else {
-			EnsureLineBreak(var lb, 12i32)
-			lb.headingLevel = 2i32
-			lb.lineH = CurrentLineHeight(lb)
-		}
-		return
-	}
-	if name == "h3" || name == "h4" || name == "h5" || name == "h6" {
-		if isClose {
-			EnsureLineBreak(var lb, 6i32)
-			lb.headingLevel = 0i32
-			lb.lineH = CurrentLineHeight(lb)
-		} else {
-			EnsureLineBreak(var lb, 8i32)
-			lb.headingLevel = 3i32
-			lb.lineH = CurrentLineHeight(lb)
-		}
-		return
-	}
-	if name == "p" {
-		if isClose {
-			EnsureLineBreak(var lb, 10i32)
-		} else {
-			EnsureLineBreak(var lb, 6i32)
-		}
-		return
-	}
-	if name == "br" {
-		if lb.lineHasContent {
-			EnsureLineBreak(var lb, 0i32)
-		} else {
-			FlushSpan(var lb)
-			lb.y += 16i32
-		}
-		return
-	}
-	if name == "hr" {
-		EnsureLineBreak(var lb, 8i32)
-		lb.rects.Push(DrawRect{
-			x: CurrentLineLeft(lb)
-			y: lb.y
-			w: PAGE_CONTENT_W - lb.indentX
-			h: 2i32
-			fill: COL_HR
-			border: COL_HR
-			rounded: false
-		})
-		lb.y += 12i32
-		return
-	}
-	if name == "div" || name == "section" || name == "article" || name == "header" ||
-			name == "footer" || name == "main" || name == "nav" || name == "tr" {
-		EnsureLineBreak(var lb, 2i32)
-		return
-	}
-	if name == "blockquote" {
-		if isClose {
-			EnsureLineBreak(var lb, 8i32)
-			if lb.quoteDepth > 0 { lb.quoteDepth -= 1 }
-			if lb.indentX >= 18i32 { lb.indentX -= 18i32 }
-			lb.x = CurrentLineLeft(lb)
-		} else {
-			EnsureLineBreak(var lb, 6i32)
-			lb.quoteDepth += 1
-			lb.indentX += 18i32
-			lb.x = CurrentLineLeft(lb)
-		}
-		return
-	}
-	if name == "pre" {
-		if isClose {
-			EnsureLineBreak(var lb, 10i32)
-			if lb.preRectIdx >= 0 && lb.preRectIdx < lb.rects.Len() {
-				var r = lb.rects[lb.preRectIdx]
-				let totalH = lb.y - lb.preStartY
-				r.h = if totalH < 36i32 { 36i32 } else { totalH }
-				lb.rects[lb.preRectIdx] = r
-			}
-			lb.preRectIdx = -1
-			lb.inPre = false
-			lb.y += 10i32
-			lb.x = CurrentLineLeft(lb)
-			lb.lineH = CurrentLineHeight(lb)
-		} else {
-			EnsureLineBreak(var lb, 8i32)
-			lb.preStartY = lb.y
-			lb.preRectIdx = lb.rects.Len()
-			lb.rects.Push(DrawRect{
-				x: CurrentLineLeft(lb)
-				y: lb.y
-				w: PAGE_CONTENT_W - lb.indentX
-				h: 36i32
-				fill: COL_CODE_BG
-				border: COL_CODE_BORDER
-				rounded: true
-			})
-			lb.inPre = true
-			lb.y += 10i32
-			lb.x = CurrentLineLeft(lb)
-			lb.lineH = CurrentLineHeight(lb)
-		}
-		return
-	}
-	if name == "code" {
-		FlushSpan(var lb)
-		if isClose {
-			if lb.inlineCodeDepth > 0 { lb.inlineCodeDepth -= 1 }
-		} else {
-			lb.inlineCodeDepth += 1
-		}
-		return
-	}
-	if name == "ul" || name == "ol" {
-		if isClose {
-			EnsureLineBreak(var lb, 6i32)
-			if lb.listTypes.Len() > 0 {
-				_ = lb.listTypes.Pop()
-				_ = lb.listCounts.Pop()
-			}
-			if lb.indentX >= 24i32 { lb.indentX -= 24i32 }
-			lb.x = CurrentLineLeft(lb)
-		} else {
-			EnsureLineBreak(var lb, 4i32)
-			lb.listTypes.Push(if name == "ol" { 1i32 } else { 0i32 })
-			lb.listCounts.Push(0)
-			lb.indentX += 24i32
-			lb.x = CurrentLineLeft(lb)
-		}
-		return
-	}
-	if name == "li" {
-		if isClose {
-			EnsureLineBreak(var lb, 3i32)
-		} else {
-			EnsureLineBreak(var lb, 3i32)
-			var isOrdered = false
-			var num: I64 = 1
-			if lb.listTypes.Len() > 0 {
-				let top = lb.listTypes.Len() - 1
-				isOrdered = lb.listTypes[top] == 1i32
-				num = lb.listCounts[top] + 1
-				lb.listCounts[top] = num
-			}
-			let bx = CurrentLineLeft(lb) - 16i32
-			if isOrdered {
-				let label = num.ToString() + "."
-				lb.spans.Push(DrawSpan{
-					x: bx - 8i32
-					y: lb.y
-					w: (label.Bytes().Len() as I32) * 8i32
-					h: 16i32
-					text: label
-					fg: COL_ACCENT
-					bg: COL_PAGE_BG
-					hasBg: false
-					bold: true
-					italic: false
-					underline: false
-					scale: 1i32
-					linkIdx: -1
-				})
-			} else {
-				lb.rects.Push(DrawRect{
-					x: bx + 2i32
-					y: lb.y + 6i32
-					w: 5i32
-					h: 5i32
-					fill: COL_ACCENT
-					border: COL_ACCENT
-					rounded: false
-				})
-			}
-			lb.x = CurrentLineLeft(lb)
-			lb.needSpace = false
-		}
-		return
-	}
-	if name == "b" || name == "strong" {
-		FlushSpan(var lb)
-		if isClose {
-			if lb.boldDepth > 0 { lb.boldDepth -= 1 }
-		} else {
-			lb.boldDepth += 1
-		}
-		return
-	}
-	if name == "i" || name == "em" {
-		FlushSpan(var lb)
-		if isClose {
-			if lb.italicDepth > 0 { lb.italicDepth -= 1 }
-		} else {
-			lb.italicDepth += 1
-		}
-		return
-	}
-	if name == "a" {
-		FlushSpan(var lb)
-		if isClose {
-			lb.inLink = false
-			lb.activeHref = ""
-		} else {
-			let href = ExtractHrefAttr(tagRaw)
-			if href.Len() > 0 {
-				lb.inLink = true
-				lb.activeHref = ResolveUrl(lb.baseUrl, href)
-			}
-		}
-		return
-	}
-}
-
-pub fun LayoutHtml(html: Slice[U8], baseUrl: String, fr: FontRenderer) -> PageLayout {
-	var lb = NewLayoutBuilder(baseUrl, fr)
-	let n = html.Len()
-	var i: I64 = 0
-	var textStart: I64 = 0
-
-	for i < n {
-		if html[i] == b'<' {
-			if i > textStart {
-				ProcessNormalText(var lb, html[textStart..i])
-			}
-			if i + 3 < n && html[i + 1] == b'!' && html[i + 2] == b'-' && html[i + 3] == b'-' {
-				var cEnd = i + 4
-				for cEnd + 2 < n {
-					if html[cEnd] == b'-' && html[cEnd + 1] == b'-' && html[cEnd + 2] == b'>' {
-						cEnd += 3
-						break
-					}
-					cEnd += 1
-				}
-				i = if cEnd > i + 4 { cEnd } else { n }
-				textStart = i
-				continue
-			}
-			var gt = i + 1
-			var quote: U8 = 0u8
-			for gt < n {
-				let c = html[gt]
-				if quote != 0u8 {
-					if c == quote { quote = 0u8 }
-				} else {
-					if c == b'"' || c == b'\'' {
-						quote = c
-					} else if c == b'>' {
-						break
-					}
-				}
-				gt += 1
-			}
-			if gt < n {
-				ProcessTag(var lb, html[i + 1..gt])
-				i = gt + 1
-				textStart = i
-				continue
-			} else {
-				break
-			}
-		}
-		i += 1
-	}
-	if n > textStart {
-		ProcessNormalText(var lb, html[textStart..n])
-	}
-	EnsureLineBreak(var lb, 24i32)
-
-	PageLayout{
-		title: lb.title
-		rects: lb.rects
-		spans: lb.spans
-		links: lb.links
-		contentHeight: lb.y
-	}
-}
-
-pub fun LayoutPlainText(text: Slice[U8], baseUrl: String, fr: FontRenderer) -> PageLayout {
-	var lb = NewLayoutBuilder(baseUrl, fr)
-	lb.title = baseUrl
-	let left = PAGE_MARGIN_X
-	let right = PAGE_MARGIN_X + PAGE_CONTENT_W
 	let n = text.Len()
 	var lineStart: I64 = 0
 	var i: I64 = 0
@@ -1021,64 +130,127 @@ pub fun LayoutPlainText(text: Slice[U8], baseUrl: String, fr: FontRenderer) -> P
 				}
 			}
 			if clean.Len() == 0 {
-				lb.y += 18i32
+				y += lineH
 			} else {
-				lb.x = left
-				lb.curLineStartX = left
-				lb.curLineW = 0i32
-				lb.curLine.Clear()
-				lb.lineHasContent = false
+				var cur: List[U8] = []
+				var curW: I32 = 0i32
 				var p: I64 = 0
 				let cn = clean.Len()
 				for p < cn {
 					let .(cp, nx) = DecodeUtf8(clean.AsSlice(), p)
-					let cw = MeasureCodepointWidth(lb.fr, cp, 1i32)
-					if lb.lineHasContent && lb.x + cw > right {
-						FlushSpan(var lb)
-						lb.y += 19i32
-						lb.x = left
-						lb.curLineStartX = left
-						lb.curLineW = 0i32
-						lb.lineHasContent = false
+					let cw = MeasureCodepointPx(fr, cp, fontPx)
+					if cur.Len() > 0 && curW + cw > maxW {
+						spans.Push(DrawSpan{
+							x: marginX
+							y: y
+							w: curW
+							h: fontPx + 4i32
+							text: String.FromBytes(cur.AsSlice())
+							fg: 0x000F172Au32
+							fontSizePx: fontPx
+							bold: false
+							italic: false
+							underline: false
+							linkIdx: -1
+						})
+						cur.Clear()
+						curW = 0i32
+						y += lineH
 					}
-					AppendCodepointToSpan(var lb, cp, cw)
+					AppendUtf8(var cur, cp)
+					curW += cw
 					p = nx
 				}
-				FlushSpan(var lb)
-				lb.y += 19i32
-				lb.lineHasContent = false
+				if cur.Len() > 0 {
+					spans.Push(DrawSpan{
+						x: marginX
+						y: y
+						w: curW
+						h: fontPx + 4i32
+						text: String.FromBytes(cur.AsSlice())
+						fg: 0x000F172Au32
+						fontSizePx: fontPx
+						bold: false
+						italic: false
+						underline: false
+						linkIdx: -1
+					})
+					y += lineH
+				}
 			}
 			lineStart = i + 1
 		}
 		i += 1
 	}
-	lb.y += 24i32
+	y += 28i32
 	PageLayout{
-		title: lb.title
-		rects: lb.rects
-		spans: lb.spans
-		links: lb.links
-		contentHeight: lb.y
+		title: baseUrl
+		pageBg: 0x00F8FAFCu32
+		boxes: []
+		images: []
+		pageImages: []
+		spans: spans
+		links: []
+		anchors: []
+		contentHeight: y
 	}
 }
 
 pub fun BuiltinHomeHtml() -> String {
-	"<html><head><title>LinOS Browser</title></head><body>" +
-	"<h1>LinOS Pure-Lin Browser</h1>" +
-	"<p>Welcome to the <b>LinOS Wave 4</b> graphical web browser &mdash; written in <i>100% pure Lin</i> with zero C, zero assembly, and real <b>RFC 8446 TLS 1.3</b> encryption.</p>" +
-	"<p><b>中文支持测试</b> &mdash; 纯 Lin TrueType (<code>glyf/loca</code>) 抗锯齿字体引擎 &check; &middot; 支持 UTF-8、HTML 实体与中英文混排自动换行。</p>" +
-	"<hr>" +
-	"<h2>Quick Links</h2>" +
-	"<ul>" +
-	"<li><a href=\"file:///readme.txt\">file:///readme.txt</a> &mdash; Local FAT32 disk readme</li>" +
-	"<li><a href=\"http://10.0.2.2:18080/hello\">http://10.0.2.2:18080/hello</a> &mdash; Local QEMU host HTTP test server</li>" +
-	"<li><a href=\"https://10.0.2.2:18443/hello\">https://10.0.2.2:18443/hello</a> &mdash; Local QEMU host HTTPS (TLS 1.3) server</li>" +
-	"</ul>" +
-	"<h2>Capabilities</h2>" +
-	"<pre>Protocol  : HTTP/1.1 (Content-Length, chunked, 301/302 redirects)\n" +
-	"Security  : TLS 1.3 (X25519 + AES-GCM / ChaCha20-Poly1305)\n" +
-	"DNS       : Pure-Lin RFC 1035 UDP A-record (10.0.2.3:53)\n" +
-	"Typography: 8x16 ASCII + TrueType CJK (4x4 AA, 1024-entry cache)</pre>" +
-	"<blockquote>Click the URL bar above to enter an address, or click any blue link on this page. Use <b>Up/Down/PgUp/PgDn</b> to scroll and <b>Ctrl+Q</b> to quit.</blockquote>" +
-	"</body></html>"
+	"<!DOCTYPE html><html><head><title>LinOS Browser</title><style>" +
+	":root { --bg: #0b1120; --surface: #111827; --card: #162032; --border: #25334a; --accent: #38bdf8; --emerald: #34d399; --text: #f1f5f9; --muted: #94a3b8; }" +
+	"body { background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.5; margin: 0; padding: 24px 28px; }" +
+	".wrap { max-width: 920px; margin: 0 auto; }" +
+	".hero { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 26px 28px; margin-bottom: 18px; }" +
+	".brand { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }" +
+	".brand img { width: 32px; height: 32px; border-radius: 8px; }" +
+	".brand-title { font-size: 28px; font-weight: bold; color: var(--text); margin: 0; }" +
+	".subtitle { color: var(--muted); font-size: 15px; margin: 0 0 16px 0; }" +
+	".pills { display: flex; flex-wrap: wrap; gap: 8px; }" +
+	".pill { background: #1e293b; border: 1px solid #334155; color: #7dd3fc; border-radius: 999px; padding: 4px 12px; font-size: 12px; font-weight: bold; }" +
+	".pill-green { background: #064e3b; border: 1px solid #047857; color: #6ee7b7; border-radius: 999px; padding: 4px 12px; font-size: 12px; font-weight: bold; }" +
+	".grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 18px; }" +
+	".card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }" +
+	".card h2 { font-size: 17px; color: var(--accent); margin: 0 0 10px 0; }" +
+	".links { list-style: none; padding: 0; margin: 0; }" +
+	".links li { margin-bottom: 8px; }" +
+	".links a { color: #38bdf8; }" +
+	".desc { color: var(--muted); font-size: 13px; }" +
+	".specs { background: #090e1a; border: 1px solid #1e293b; border-radius: 10px; padding: 12px 14px; color: #cbd5e1; font-size: 13px; margin: 0; }" +
+	".footer { text-align: center; color: #64748b; font-size: 13px; margin-top: 16px; }" +
+	".anchor-box { background: #111c2e; border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; margin-top: 12px; }" +
+	"</style></head><body><div class=\"wrap\">" +
+	"<div class=\"hero\">" +
+	"<div class=\"brand\">" +
+	"<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABW0lEQVR4nK3ToY6lQBQG4Xm0sVhsSywJBgyCYMAgQBEEphVBYFrxaOVqLUMye5PNlj+f+s/X1/8u3FjcWN7Y3NjdON4437jd+NfjPGFIWCQsEzYJu4RjwjnhljCmX5DswvzCcGFxYXlhc2F34XjhfOF2YbzwvF7I94HZgfmB4cBn3YHjgfOB24HxwPPAdDyQ74hZxDxiiC8g4hhxjrhFjBHPiCk+gR2zHfMdw/4Cdhx3nHfcdow7njum/QmsmK2YrxjWF7DiuOK84rZiXPFcMa1PYMFswXzBsLyABccF5wW3BeOC54JpeQITZhPmE4bpJ/AuTnhOmKYnMGA2YD5gGD4AA54DpuEJ9Jj1mPcY+g9Aj2ePqX9tIWsxbzG0WLRYtti02LU4tji3uLUYWzzbX9aY1xhqLGosa2xq7Goca5xr3GqM9Yd/CBUWFZYVNhV2FY4VzhVu1Yfjf+kP7PoqgPONSQkAAAAASUVORK5CYII=\" width=\"32\" height=\"32\" alt=\"L\">" +
+	"<h1 class=\"brand-title\">LinOS Browser v0.2</h1>" +
+	"</div>" +
+	"<p class=\"subtitle\">100% pure-Lin graphical web browser with DOM, CSS Flexbox &amp; Grid, gzip/deflate, PNG/JPEG images, TLS 1.3, and anti-aliased TrueType CJK rendering &mdash; 纯 Lin 浏览器，支持现代排版与中文混排。</p>" +
+	"<div class=\"pills\">" +
+	"<span class=\"pill-green\">TLS 1.3 AES-GCM</span>" +
+	"<span class=\"pill\">DOM + CSS3 Cascade</span>" +
+	"<span class=\"pill\">Flexbox &amp; Grid</span>" +
+	"<span class=\"pill\">gzip &middot; deflate</span>" +
+	"<span class=\"pill\">PNG &middot; JPEG &middot; Data URI</span>" +
+	"<span class=\"pill\">UTF-8 TrueType CJK</span>" +
+	"</div></div>" +
+	"<div class=\"grid\">" +
+	"<div class=\"card\"><h2>Quick Links &middot; 快捷链接</h2><ul class=\"links\">" +
+	"<li><a href=\"file:///readme.txt\">file:///readme.txt</a><br><span class=\"desc\">Local FAT32 disk readme</span></li>" +
+	"<li><a href=\"http://10.0.2.2:18080/hello\">http://10.0.2.2:18080/hello</a><br><span class=\"desc\">Local QEMU host HTTP test server</span></li>" +
+	"<li><a href=\"https://10.0.2.2:18443/hello\">https://10.0.2.2:18443/hello</a><br><span class=\"desc\">Local QEMU host TLS 1.3 HTTPS server</span></li>" +
+	"<li><a href=\"#engine\">#engine &rarr; Engine Details</a><br><span class=\"desc\">Same-page anchor jump test</span></li>" +
+	"</ul></div>" +
+	"<div class=\"card\"><h2>Pipeline &middot; 渲染管线</h2>" +
+	"<pre class=\"specs\">HTTP/1.1 : chunked, gzip, deflate, 30x\n" +
+	"Security : RFC 8446 TLS 1.3 (X25519)\n" +
+	"Layout   : Block, Inline, Flex, CSS Grid\n" +
+	"Media    : PNG, JPEG, Base64 Data URIs\n" +
+	"Fonts    : TrueType (glyf/loca, 2048 cache)</pre>" +
+	"</div></div>" +
+	"<div id=\"engine\" class=\"anchor-box\">" +
+	"<b>Controls &middot; 操作说明:</b> Click URL bar or press <code>L</code> to navigate &middot; Click any link &middot; <code>Up/Down/PgUp/PgDn/Space</code> scroll &middot; <code>R</code> reload &middot; <code>Backspace</code> back &middot; <code>Ctrl+Q</code> quit." +
+	"</div>" +
+	"<p class=\"footer\">LinOS Wave 4 (M4.2) &mdash; Zero C &middot; Zero asm &middot; 47/47 PAL &middot; Built in pure Lin</p>" +
+	"</div></body></html>"
 }

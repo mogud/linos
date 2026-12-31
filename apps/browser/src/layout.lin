@@ -1,0 +1,1760 @@
+// Pure-Lin CSS Box, Inline, Flexbox, Grid, List & Image Layout Engine (M4.2).
+// Produces a flat display list of AA rounded boxes, images, text spans, link hit regions,
+// and #fragment anchor targets for 1024x640 XRGB8888 rendering.
+
+pub struct DrawBox {
+	pub x: I32
+	pub y: I32
+	pub w: I32
+	pub h: I32
+	pub bgRgb: U32
+	pub bgAlpha: U8
+	pub borderT: I32
+	pub borderR: I32
+	pub borderB: I32
+	pub borderL: I32
+	pub colT: U32
+	pub colR: U32
+	pub colB: U32
+	pub colL: U32
+	pub radius: I32
+}
+
+pub struct DrawImage {
+	pub x: I32
+	pub y: I32
+	pub w: I32
+	pub h: I32
+	pub imgIdx: I64
+	pub radius: I32
+}
+
+pub struct DrawSpan {
+	pub x: I32
+	pub y: I32
+	pub w: I32
+	pub h: I32
+	pub text: String
+	pub fg: U32
+	pub fontSizePx: I32
+	pub bold: Bool
+	pub italic: Bool
+	pub underline: Bool
+	pub linkIdx: I64
+}
+
+pub struct LinkHit {
+	pub x: I32
+	pub y: I32
+	pub w: I32
+	pub h: I32
+	pub href: String
+}
+
+pub struct AnchorTarget {
+	pub id: String
+	pub y: I32
+}
+
+pub struct PageLayout {
+	pub title: String
+	pub pageBg: U32
+	pub boxes: List[DrawBox]
+	pub images: List[DrawImage]
+	pub pageImages: List[DecodedImage]
+	pub spans: List[DrawSpan]
+	pub links: List[LinkHit]
+	pub anchors: List[AnchorTarget]
+	pub contentHeight: I32
+}
+
+struct LayoutCtx {
+	doc: DomDocument
+	styles: List[ComputedStyle]
+	fr: FontRenderer
+	baseUrl: String
+	pageImages: List[DecodedImage]
+	imgUrlMap: List[String]
+	viewportW: I32
+	boxes: List[DrawBox]
+	images: List[DrawImage]
+	spans: List[DrawSpan]
+	links: List[LinkHit]
+	anchors: List[AnchorTarget]
+}
+
+struct DisplayMark {
+	b: I64
+	img: I64
+	sp: I64
+	lk: I64
+	an: I64
+}
+
+fun TakeMark(ctx: LayoutCtx) -> DisplayMark {
+	DisplayMark{
+		b: ctx.boxes.Len()
+		img: ctx.images.Len()
+		sp: ctx.spans.Len()
+		lk: ctx.links.Len()
+		an: ctx.anchors.Len()
+	}
+}
+
+fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
+	if dx == 0i32 && dy == 0i32 {
+		return
+	}
+	var i = m.b
+	for i < ctx.boxes.Len() {
+		var bx = ctx.boxes[i]
+		bx.x += dx
+		bx.y += dy
+		ctx.boxes[i] = bx
+		i += 1
+	}
+	i = m.img
+	for i < ctx.images.Len() {
+		var im = ctx.images[i]
+		im.x += dx
+		im.y += dy
+		ctx.images[i] = im
+		i += 1
+	}
+	i = m.sp
+	for i < ctx.spans.Len() {
+		var sp = ctx.spans[i]
+		sp.x += dx
+		sp.y += dy
+		ctx.spans[i] = sp
+		i += 1
+	}
+	i = m.lk
+	for i < ctx.links.Len() {
+		var lk = ctx.links[i]
+		lk.x += dx
+		lk.y += dy
+		ctx.links[i] = lk
+		i += 1
+	}
+	i = m.an
+	for i < ctx.anchors.Len() {
+		var an = ctx.anchors[i]
+		an.y += dy
+		ctx.anchors[i] = an
+		i += 1
+	}
+}
+
+fun MaxI32(a: I32, b: I32) -> I32 {
+	if a > b { a } else { b }
+}
+
+fun MinI32(a: I32, b: I32) -> I32 {
+	if a < b { a } else { b }
+}
+
+fun SafeLineHeight(st: ComputedStyle) -> I32 {
+	let fs = if st.fontSizePx < 10i32 { 10i32 } else if st.fontSizePx > 64i32 { 64i32 } else { st.fontSizePx }
+	let lh = if st.lineHeightPx >= fs { st.lineHeightPx } else { (fs * 14i32) / 10i32 }
+	if lh < fs + 3i32 { fs + 3i32 } else { lh }
+}
+
+fun SafeFontSize(st: ComputedStyle) -> I32 {
+	if st.fontSizePx < 10i32 { 10i32 } else if st.fontSizePx > 64i32 { 64i32 } else { st.fontSizePx }
+}
+
+fun ResolveRadius(st: ComputedStyle, w: I32, h: I32) -> I32 {
+	if w <= 0i32 || h <= 0i32 {
+		return 0i32
+	}
+	let maxR = MinI32(w, h) / 2i32
+	if st.borderRadiusPct > 0.0 {
+		let r = (((MinI32(w, h) as F64) * st.borderRadiusPct) / 100.0) as I32
+		return if r > maxR { maxR } else if r < 0i32 { 0i32 } else { r }
+	}
+	if st.borderRadius > maxR { maxR } else if st.borderRadius < 0i32 { 0i32 } else { st.borderRadius }
+}
+
+fun HasVisibleBg(st: ComputedStyle) -> Bool {
+	st.bg.valid && st.bg.alpha > 0u8
+}
+
+fun HasVisibleBorder(st: ComputedStyle) -> Bool {
+	st.borderT > 0i32 || st.borderR > 0i32 || st.borderB > 0i32 || st.borderL > 0i32
+}
+
+fun BorderColOr(c: CssColor, fallback: U32) -> U32 {
+	if c.valid { c.rgb } else { fallback }
+}
+
+fun MakeDrawBox(x: I32, y: I32, w: I32, h: I32, st: ComputedStyle) -> DrawBox {
+	DrawBox{
+		x: x
+		y: y
+		w: w
+		h: h
+		bgRgb: if st.bg.valid { st.bg.rgb } else { 0u32 }
+		bgAlpha: if st.bg.valid { st.bg.alpha } else { 0u8 }
+		borderT: st.borderT
+		borderR: st.borderR
+		borderB: st.borderB
+		borderL: st.borderL
+		colT: BorderColOr(st.borderColorT, st.color)
+		colR: BorderColOr(st.borderColorR, st.color)
+		colB: BorderColOr(st.borderColorB, st.color)
+		colL: BorderColOr(st.borderColorL, st.color)
+		radius: ResolveRadius(st, w, h)
+	}
+}
+
+fun ParseHtmlDimAttr(node: DomNode, name: String) -> I32 {
+	match DomGetAttr(node, name) {
+		.None => -1i32
+		.Some(raw) => {
+			let bs = StrTrim(raw).Bytes()
+			if bs.Len() == 0 { return -1i32 }
+			var val: I32 = 0i32
+			var got = false
+			var i: I64 = 0
+			for i < bs.Len() {
+				let b = bs[i]
+				if b >= 0x30u8 && b <= 0x39u8 {
+					val = val * 10i32 + ((b - 0x30u8) as I32)
+					got = true
+				} else {
+					break
+				}
+				i += 1
+			}
+			if got && val > 0i32 { val } else { -1i32 }
+		}
+	}
+}
+
+fun LookupImgIdx(ctx: LayoutCtx, rawSrc: String) -> I64 {
+	let s = StrTrim(rawSrc)
+	if s.Len() == 0 {
+		return -1
+	}
+	let resolved = if StrStartsWithCI(s, "data:") { s } else { ResolveUrl(ctx.baseUrl, s) }
+	var i: I64 = 0
+	for i < ctx.imgUrlMap.Len() {
+		if ctx.imgUrlMap[i] == resolved || ctx.imgUrlMap[i] == s {
+			if i < ctx.pageImages.Len() {
+				return i
+			}
+			return -1
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ShouldSkipNode(node: DomNode, st: ComputedStyle) -> Bool {
+	if st.display == DISP_NONE || st.hidden || st.visuallyHidden {
+		return true
+	}
+	if node.kind == NODE_ELEMENT {
+		let t = node.tag
+		if t == "head" || t == "script" || t == "style" || t == "meta" ||
+				t == "link" || t == "title" || t == "noscript" || t == "template" {
+			return true
+		}
+	}
+	false
+}
+
+fun IsBlockLike(node: DomNode, st: ComputedStyle) -> Bool {
+	if node.kind == NODE_TEXT {
+		return false
+	}
+	if node.tag == "hr" || node.tag == "pre" || node.tag == "svg" {
+		return true
+	}
+	if node.tag == "br" {
+		return false
+	}
+	if st.display == DISP_BLOCK || st.display == DISP_FLEX || st.display == DISP_GRID {
+		return true
+	}
+	false
+}
+
+fun ResolveBoxWidth(st: ComputedStyle, availW: I32) -> I32 {
+	var w = availW
+	if st.widthPx >= 0i32 {
+		w = st.widthPx
+	} else if st.widthPct >= 0.0 {
+		w = (((availW as F64) * st.widthPct) / 100.0) as I32
+	}
+	if st.maxWidthPx >= 0i32 && w > st.maxWidthPx {
+		w = st.maxWidthPx
+	}
+	if st.maxWidthPct >= 0.0 {
+		let mp = (((availW as F64) * st.maxWidthPct) / 100.0) as I32
+		if w > mp { w = mp }
+	}
+	if st.minWidthPx > 0i32 && w < st.minWidthPx {
+		w = MinI32(st.minWidthPx, MaxI32(availW, st.minWidthPx))
+	}
+	if w < 0i32 { 0i32 } else { w }
+}
+
+fun ResolveImgSize(ctx: LayoutCtx, node: DomNode, st: ComputedStyle, imgIdx: I64, availW: I32) -> struct(I32, I32) {
+	var natW: I32 = 120i32
+	var natH: I32 = 40i32
+	if imgIdx >= 0 && imgIdx < ctx.pageImages.Len() {
+		natW = ctx.pageImages[imgIdx].width
+		natH = ctx.pageImages[imgIdx].height
+		if natW <= 0i32 { natW = 1i32 }
+		if natH <= 0i32 { natH = 1i32 }
+	}
+	let attrW = ParseHtmlDimAttr(node, "width")
+	let attrH = ParseHtmlDimAttr(node, "height")
+	var dw = if st.widthPx > 0i32 {
+		st.widthPx
+	} else if st.widthPct > 0.0 {
+		(((availW as F64) * st.widthPct) / 100.0) as I32
+	} else if attrW > 0i32 {
+		attrW
+	} else {
+		natW
+	}
+	var dh = if st.heightPx > 0i32 {
+		st.heightPx
+	} else if attrH > 0i32 {
+		attrH
+	} else {
+		-1i32
+	}
+
+	if dh <= 0i32 {
+		dh = MaxI32(1i32, ((dw as I64) * (natH as I64) / (natW as I64)) as I32)
+	} else if st.widthPx <= 0i32 && st.widthPct <= 0.0 && attrW <= 0i32 {
+		dw = MaxI32(1i32, ((dh as I64) * (natW as I64) / (natH as I64)) as I32)
+	}
+
+	var maxW = availW
+	if st.maxWidthPx > 0i32 && st.maxWidthPx < maxW {
+		maxW = st.maxWidthPx
+	}
+	if st.maxWidthPct > 0.0 {
+		let mp = (((availW as F64) * st.maxWidthPct) / 100.0) as I32
+		if mp > 0i32 && mp < maxW { maxW = mp }
+	}
+	if maxW > 0i32 && dw > maxW {
+		dh = MaxI32(1i32, ((dh as I64) * (maxW as I64) / (dw as I64)) as I32)
+		dw = maxW
+	}
+	.(MaxI32(1i32, dw), MaxI32(1i32, dh))
+}
+
+// --- Inline Token Collection & Line Wrapping ---
+
+const TOK_TEXT: I32 = 0i32
+const TOK_SPACE: I32 = 1i32
+const TOK_BR: I32 = 2i32
+const TOK_IMG: I32 = 3i32
+
+struct InlineToken {
+	kind: I32
+	text: String
+	widthPx: I32
+	heightPx: I32
+	fg: U32
+	fontSizePx: I32
+	bold: Bool
+	italic: Bool
+	underline: Bool
+	linkHref: String
+	inLink: Bool
+	pillId: I64      // >= 0 groups consecutive tokens inside an inline pill box
+	pillStyleIdx: I64 // node id for inline pill styling
+	imgIdx: I64
+	imgNodeId: I64
+	isCjk: Bool
+}
+
+struct InlinePillState {
+	nextPillId: I64
+}
+
+fun CollectInlineTokens(
+	ctx: LayoutCtx,
+	nodeId: I64,
+	linkHref: String,
+	inLink: Bool,
+	pillId: I64,
+	pillStyleIdx: I64,
+	wsMode: I32,
+	parentStyle: ComputedStyle,
+	out: List[InlineToken],
+	var pstate: InlinePillState,
+	depth: I64,
+) {
+	if depth > 64 || nodeId < 0 || nodeId >= ctx.doc.nodes.Len() || nodeId >= ctx.styles.Len() {
+		return
+	}
+	let node = ctx.doc.nodes[nodeId]
+	let st = ctx.styles[nodeId]
+	if ShouldSkipNode(node, st) {
+		return
+	}
+
+	if node.kind == NODE_TEXT {
+		let bs = node.text.Bytes()
+		let n = bs.Len()
+		if n == 0 {
+			return
+		}
+		let effFontPx = SafeFontSize(parentStyle)
+		let effLh = SafeLineHeight(parentStyle)
+		let fg = parentStyle.color
+		let bold = parentStyle.bold
+		let italic = parentStyle.italic
+		let underline = parentStyle.underline || inLink
+		let effWs = if parentStyle.whiteSpace == WS_PRE || wsMode == WS_PRE {
+			WS_PRE
+		} else if parentStyle.whiteSpace == WS_NOWRAP || wsMode == WS_NOWRAP {
+			WS_NOWRAP
+		} else {
+			WS_NORMAL
+		}
+
+		if effWs == WS_PRE {
+			var line: List[U8] = []
+			var lineW: I32 = 0i32
+			var i: I64 = 0
+			for i < n {
+				let b = bs[i]
+				if b == 0x0Du8 {
+					i += 1
+					continue
+				}
+				if b == 0x0Au8 {
+					if line.Len() > 0 {
+						out.Push(InlineToken{
+							kind: TOK_TEXT
+							text: String.FromBytes(line.AsSlice())
+							widthPx: lineW
+							heightPx: effLh
+							fg: fg
+							fontSizePx: effFontPx
+							bold: bold
+							italic: italic
+							underline: underline
+							linkHref: linkHref
+							inLink: inLink
+							pillId: pillId
+							pillStyleIdx: pillStyleIdx
+							imgIdx: -1
+							imgNodeId: -1
+							isCjk: false
+						})
+						line.Clear()
+						lineW = 0i32
+					}
+					out.Push(InlineToken{
+						kind: TOK_BR
+						text: ""
+						widthPx: 0i32
+						heightPx: effLh
+						fg: fg
+						fontSizePx: effFontPx
+						bold: false
+						italic: false
+						underline: false
+						linkHref: ""
+						inLink: false
+						pillId: -1
+						pillStyleIdx: -1
+						imgIdx: -1
+						imgNodeId: -1
+						isCjk: false
+					})
+					i += 1
+					continue
+				}
+				if b == 0x09u8 {
+					let sw = MeasureCodepointPx(ctx.fr, 0x20u32, effFontPx)
+					line.Push(0x20u8)
+					line.Push(0x20u8)
+					line.Push(0x20u8)
+					line.Push(0x20u8)
+					lineW += sw * 4i32
+					i += 1
+					continue
+				}
+				let .(cp, nx) = DecodeUtf8(bs, i)
+				if cp >= 0x20u32 {
+					let cw = MeasureCodepointPx(ctx.fr, cp, effFontPx)
+					AppendUtf8(var line, cp)
+					lineW += cw
+				}
+				i = nx
+			}
+			if line.Len() > 0 {
+				out.Push(InlineToken{
+					kind: TOK_TEXT
+					text: String.FromBytes(line.AsSlice())
+					widthPx: lineW
+					heightPx: effLh
+					fg: fg
+					fontSizePx: effFontPx
+					bold: bold
+					italic: italic
+					underline: underline
+					linkHref: linkHref
+					inLink: inLink
+					pillId: pillId
+					pillStyleIdx: pillStyleIdx
+					imgIdx: -1
+					imgNodeId: -1
+					isCjk: false
+				})
+			}
+			return
+		}
+
+		// Normal / nowrap whitespace collapsing with Latin words & CJK codepoint breaks
+		var word: List[U8] = []
+		var wordW: I32 = 0i32
+		var i: I64 = 0
+		for i < n {
+			let .(cp, nx) = DecodeUtf8(bs, i)
+			if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Du32 || cp == 0x0Au32 || cp == 0x0Cu32 {
+				if word.Len() > 0 {
+					out.Push(InlineToken{
+						kind: TOK_TEXT
+						text: String.FromBytes(word.AsSlice())
+						widthPx: wordW
+						heightPx: effLh
+						fg: fg
+						fontSizePx: effFontPx
+						bold: bold
+						italic: italic
+						underline: underline
+						linkHref: linkHref
+						inLink: inLink
+						pillId: pillId
+						pillStyleIdx: pillStyleIdx
+						imgIdx: -1
+						imgNodeId: -1
+						isCjk: false
+					})
+					word.Clear()
+					wordW = 0i32
+				}
+				let sw = MeasureCodepointPx(ctx.fr, 0x20u32, effFontPx)
+				if out.Len() == 0 || out[out.Len() - 1].kind != TOK_SPACE {
+					out.Push(InlineToken{
+						kind: TOK_SPACE
+						text: " "
+						widthPx: sw
+						heightPx: effLh
+						fg: fg
+						fontSizePx: effFontPx
+						bold: bold
+						italic: italic
+						underline: underline
+						linkHref: linkHref
+						inLink: inLink
+						pillId: pillId
+						pillStyleIdx: pillStyleIdx
+						imgIdx: -1
+						imgNodeId: -1
+						isCjk: false
+					})
+				}
+			} else if cp >= 0x20u32 {
+				let cw = MeasureCodepointPx(ctx.fr, cp, effFontPx)
+				if IsBreakableCjk(cp) {
+					if word.Len() > 0 {
+						out.Push(InlineToken{
+							kind: TOK_TEXT
+							text: String.FromBytes(word.AsSlice())
+							widthPx: wordW
+							heightPx: effLh
+							fg: fg
+							fontSizePx: effFontPx
+							bold: bold
+							italic: italic
+							underline: underline
+							linkHref: linkHref
+							inLink: inLink
+							pillId: pillId
+							pillStyleIdx: pillStyleIdx
+							imgIdx: -1
+							imgNodeId: -1
+							isCjk: false
+						})
+						word.Clear()
+						wordW = 0i32
+					}
+					var cb: List[U8] = []
+					AppendUtf8(var cb, cp)
+					out.Push(InlineToken{
+						kind: TOK_TEXT
+						text: String.FromBytes(cb.AsSlice())
+						widthPx: cw
+						heightPx: effLh
+						fg: fg
+						fontSizePx: effFontPx
+						bold: bold
+						italic: italic
+						underline: underline
+						linkHref: linkHref
+						inLink: inLink
+						pillId: pillId
+						pillStyleIdx: pillStyleIdx
+						imgIdx: -1
+						imgNodeId: -1
+						isCjk: true
+					})
+				} else {
+					AppendUtf8(var word, cp)
+					wordW += cw
+				}
+			}
+			i = nx
+		}
+		if word.Len() > 0 {
+			out.Push(InlineToken{
+				kind: TOK_TEXT
+				text: String.FromBytes(word.AsSlice())
+				widthPx: wordW
+				heightPx: effLh
+				fg: fg
+				fontSizePx: effFontPx
+				bold: bold
+				italic: italic
+				underline: underline
+				linkHref: linkHref
+				inLink: inLink
+				pillId: pillId
+				pillStyleIdx: pillStyleIdx
+				imgIdx: -1
+				imgNodeId: -1
+				isCjk: false
+			})
+		}
+		return
+	}
+
+	// Element node inside inline run
+	if node.tag == "br" {
+		out.Push(InlineToken{
+			kind: TOK_BR
+			text: ""
+			widthPx: 0i32
+			heightPx: SafeLineHeight(st)
+			fg: st.color
+			fontSizePx: SafeFontSize(st)
+			bold: false
+			italic: false
+			underline: false
+			linkHref: ""
+			inLink: false
+			pillId: -1
+			pillStyleIdx: -1
+			imgIdx: -1
+			imgNodeId: -1
+			isCjk: false
+		})
+		return
+	}
+
+	if node.tag == "img" {
+		let src = match DomGetAttr(node, "src") {
+			.Some(s) => s
+			.None => ""
+		}
+		let imgIdx = LookupImgIdx(ctx, src)
+		let .(dw, dh) = ResolveImgSize(ctx, node, st, imgIdx, MaxI32(120i32, ctx.viewportW - 60i32))
+		out.Push(InlineToken{
+			kind: TOK_IMG
+			text: ""
+			widthPx: dw + st.padL + st.padR + st.borderL + st.borderR
+			heightPx: dh + st.padT + st.padB + st.borderT + st.borderB
+			fg: st.color
+			fontSizePx: SafeFontSize(st)
+			bold: false
+			italic: false
+			underline: false
+			linkHref: linkHref
+			inLink: inLink
+			pillId: pillId
+			pillStyleIdx: pillStyleIdx
+			imgIdx: imgIdx
+			imgNodeId: nodeId
+			isCjk: false
+		})
+		return
+	}
+
+	if node.tag == "svg" {
+		return
+	}
+
+	var curHref = linkHref
+	var curInLink = inLink
+	if node.tag == "a" {
+		match DomGetAttr(node, "href") {
+			.Some(h) => {
+				if StrTrim(h).Len() > 0 {
+					curHref = ResolveUrl(ctx.baseUrl, h)
+					curInLink = true
+				}
+			}
+			.None => {}
+		}
+	}
+
+	var curPillId = pillId
+	var curPillNode = pillStyleIdx
+	let isPill = (HasVisibleBg(st) || HasVisibleBorder(st) || st.padL > 0i32 || st.padR > 0i32) &&
+		(node.tag == "a" || node.tag == "code" || node.tag == "span" || node.tag == "button" ||
+			node.tag == "em" || node.tag == "strong" || node.tag == "b" || node.tag == "i" || node.tag == "label")
+	if isPill && curPillId < 0 {
+		curPillId = pstate.nextPillId
+		pstate.nextPillId += 1
+		curPillNode = nodeId
+	}
+
+	let effWs = if st.whiteSpace != WS_NORMAL { st.whiteSpace } else { wsMode }
+	var ci: I64 = 0
+	for ci < node.children.Len() {
+		CollectInlineTokens(
+			ctx,
+			node.children[ci],
+			curHref,
+			curInLink,
+			curPillId,
+			curPillNode,
+			effWs,
+			st,
+			out,
+			var pstate,
+			depth + 1,
+		)
+		ci += 1
+	}
+}
+
+struct PlacedInline {
+	tok: InlineToken
+	xRel: I32
+}
+
+fun FlushInlineLine(
+	var ctx: LayoutCtx,
+	line: List[PlacedInline],
+	lineW: I32,
+	lineH: I32,
+	baseX: I32,
+	y: I32,
+	availW: I32,
+	textAlign: I32,
+) {
+	if line.Len() == 0 {
+		return
+	}
+	let alignDx = if textAlign == TEXT_CENTER && availW > lineW {
+		(availW - lineW) / 2i32
+	} else if textAlign == TEXT_RIGHT && availW > lineW {
+		availW - lineW
+	} else {
+		0i32
+	}
+
+	// 1. Emit pill background DrawBoxes for grouped inline pill tokens
+	var pi: I64 = 0
+	for pi < line.Len() {
+		let item = line[pi]
+		if item.tok.pillId >= 0 && item.tok.pillStyleIdx >= 0 && item.tok.pillStyleIdx < ctx.styles.Len() {
+			let pid = item.tok.pillId
+			let pst = ctx.styles[item.tok.pillStyleIdx]
+			let startX = baseX + alignDx + item.xRel
+			var endX = startX + item.tok.widthPx
+			var maxFs = item.tok.fontSizePx
+			var pj = pi + 1
+			for pj < line.Len() && line[pj].tok.pillId == pid {
+				endX = baseX + alignDx + line[pj].xRel + line[pj].tok.widthPx
+				if line[pj].tok.fontSizePx > maxFs { maxFs = line[pj].tok.fontSizePx }
+				pj += 1
+			}
+			let pl = MaxI32(2i32, pst.padL)
+			let pr = MaxI32(2i32, pst.padR)
+			let pt = MinI32(6i32, pst.padT)
+			let pb = MinI32(6i32, pst.padB)
+			let boxY = y + MaxI32(0i32, (lineH - (maxFs + 6i32)) / 2i32) - pt
+			let boxH = maxFs + 6i32 + pt + pb
+			let boxX = startX - pl
+			let boxW = (endX - startX) + pl + pr
+			ctx.boxes.Push(MakeDrawBox(boxX, boxY, boxW, boxH, pst))
+			pi = pj
+		} else {
+			pi += 1
+		}
+	}
+
+	// 2. Emit merged text spans, link hit boxes, and inline images
+	var i: I64 = 0
+	for i < line.Len() {
+		let it = line[i]
+		let tk = it.tok
+		if tk.kind == TOK_IMG {
+			if tk.imgNodeId >= 0 && tk.imgNodeId < ctx.doc.nodes.Len() {
+				let inode = ctx.doc.nodes[tk.imgNodeId]
+				let ist = ctx.styles[tk.imgNodeId]
+				let ix = baseX + alignDx + it.xRel
+				let iy = y + MaxI32(0i32, (lineH - tk.heightPx) / 2i32)
+				let dw = tk.widthPx - ist.padL - ist.padR - ist.borderL - ist.borderR
+				let dh = tk.heightPx - ist.padT - ist.padB - ist.borderT - ist.borderB
+				if tk.imgIdx >= 0 {
+					ctx.images.Push(DrawImage{
+						x: ix + ist.padL + ist.borderL
+						y: iy + ist.padT + ist.borderT
+						w: MaxI32(1i32, dw)
+						h: MaxI32(1i32, dh)
+						imgIdx: tk.imgIdx
+						radius: ResolveRadius(ist, dw, dh)
+					})
+				} else {
+					let alt = match DomGetAttr(inode, "alt") {
+						.Some(a) => "[" + a + "]"
+						.None => "[img]"
+					}
+					ctx.boxes.Push(DrawBox{
+						x: ix
+						y: iy
+						w: MaxI32(24i32, dw)
+						h: MaxI32(20i32, dh)
+						bgRgb: 0x001E293Bu32
+						bgAlpha: 255u8
+						borderT: 1i32
+						borderR: 1i32
+						borderB: 1i32
+						borderL: 1i32
+						colT: 0x00475569u32
+						colR: 0x00475569u32
+						colB: 0x00475569u32
+						colL: 0x00475569u32
+						radius: 4i32
+					})
+					ctx.spans.Push(DrawSpan{
+						x: ix + 4i32
+						y: iy + 3i32
+						w: MaxI32(16i32, dw - 8i32)
+						h: 14i32
+						text: alt
+						fg: 0x0094A3B8u32
+						fontSizePx: 12i32
+						bold: false
+						italic: false
+						underline: false
+						linkIdx: -1
+					})
+				}
+				if tk.inLink && tk.linkHref.Len() > 0 {
+					ctx.links.Push(LinkHit{
+						x: ix
+						y: iy
+						w: tk.widthPx
+						h: tk.heightPx
+						href: tk.linkHref
+					})
+				}
+			}
+			i += 1
+			continue
+		}
+
+		if tk.kind == TOK_TEXT || tk.kind == TOK_SPACE {
+			var buf: List[U8] = []
+			let bs = tk.text.Bytes()
+			var k: I64 = 0
+			for k < bs.Len() { buf.Push(bs[k]); k += 1 }
+			let startX = baseX + alignDx + it.xRel
+			var spanW = tk.widthPx
+			var j = i + 1
+			for j < line.Len() {
+				let nxt = line[j].tok
+				if (nxt.kind != TOK_TEXT && nxt.kind != TOK_SPACE) ||
+						nxt.fg != tk.fg || nxt.fontSizePx != tk.fontSizePx ||
+						nxt.bold != tk.bold || nxt.italic != tk.italic ||
+						nxt.underline != tk.underline || nxt.inLink != tk.inLink ||
+						nxt.linkHref != tk.linkHref || nxt.pillId != tk.pillId {
+					break
+				}
+				let nbs = nxt.text.Bytes()
+				var nk: I64 = 0
+				for nk < nbs.Len() { buf.Push(nbs[nk]); nk += 1 }
+				spanW += nxt.widthPx
+				j += 1
+			}
+			let textStr = String.FromBytes(buf.AsSlice())
+			// Trim lone leading/trailing whitespace spans from emitting useless empty draw calls
+			if StrTrim(textStr).Len() > 0 || tk.inLink {
+				var linkIdx: I64 = -1
+				let sy = y + MaxI32(0i32, (lineH - tk.fontSizePx - 4i32) / 2i32)
+				if tk.inLink && tk.linkHref.Len() > 0 {
+					linkIdx = ctx.links.Len()
+					ctx.links.Push(LinkHit{
+						x: startX
+						y: sy
+						w: spanW
+						h: tk.fontSizePx + 6i32
+						href: tk.linkHref
+					})
+				}
+				ctx.spans.Push(DrawSpan{
+					x: startX
+					y: sy
+					w: spanW
+					h: tk.fontSizePx + 4i32
+					text: textStr
+					fg: tk.fg
+					fontSizePx: tk.fontSizePx
+					bold: tk.bold
+					italic: tk.italic
+					underline: tk.underline
+					linkIdx: linkIdx
+				})
+			}
+			i = j
+			continue
+		}
+		i += 1
+	}
+}
+
+fun LayoutInlineRun(
+	var ctx: LayoutCtx,
+	tokens: List[InlineToken],
+	baseX: I32,
+	startY: I32,
+	availW: I32,
+	textAlign: I32,
+	wsMode: I32,
+	defaultLineH: I32,
+) -> I32 {
+	if tokens.Len() == 0 {
+		return 0i32
+	}
+	var y = startY
+	var curX: I32 = 0i32
+	var curLineH = defaultLineH
+	let line: List[PlacedInline] = []
+	let allowWrap = wsMode != WS_NOWRAP
+	let safeW = MaxI32(40i32, availW)
+
+	var i: I64 = 0
+	for i < tokens.Len() {
+		let tk = tokens[i]
+		if tk.kind == TOK_BR {
+			FlushInlineLine(var ctx, line, curX, curLineH, baseX, y, safeW, textAlign)
+			line.Clear()
+			y += MaxI32(curLineH, tk.heightPx)
+			curX = 0i32
+			curLineH = defaultLineH
+			i += 1
+			continue
+		}
+		if tk.kind == TOK_SPACE && line.Len() == 0 && wsMode != WS_PRE {
+			i += 1
+			continue
+		}
+
+		// Pill padding allowance when transitioning into a new pill
+		let extraPad = if tk.pillId >= 0 && (line.Len() == 0 || line[line.Len() - 1].tok.pillId != tk.pillId) {
+			if tk.pillStyleIdx >= 0 && tk.pillStyleIdx < ctx.styles.Len() {
+				let pst = ctx.styles[tk.pillStyleIdx]
+				MaxI32(2i32, pst.padL) + MaxI32(2i32, pst.padR)
+			} else { 0i32 }
+		} else { 0i32 }
+
+		if allowWrap && line.Len() > 0 && curX + tk.widthPx + extraPad > safeW {
+			// Strip trailing space before wrapping
+			for line.Len() > 0 && line[line.Len() - 1].tok.kind == TOK_SPACE {
+				let rem = line.Pop()
+				match rem {
+					.Some(p) => { curX -= p.tok.widthPx }
+					.None => {}
+				}
+			}
+			FlushInlineLine(var ctx, line, curX, curLineH, baseX, y, safeW, textAlign)
+			line.Clear()
+			y += curLineH
+			curX = 0i32
+			curLineH = defaultLineH
+			if tk.kind == TOK_SPACE && wsMode != WS_PRE {
+				i += 1
+				continue
+			}
+		}
+
+		// Hard-wrap an overlong single non-CJK word on codepoint boundaries
+		if allowWrap && tk.kind == TOK_TEXT && !tk.isCjk && tk.widthPx > safeW {
+			let bs = tk.text.Bytes()
+			var pos: I64 = 0
+			for pos < bs.Len() {
+				var chunk: List[U8] = []
+				var chunkW: I32 = 0i32
+				for pos < bs.Len() {
+					let .(cp, nx) = DecodeUtf8(bs, pos)
+					let cw = MeasureCodepointPx(ctx.fr, cp, tk.fontSizePx)
+					if chunk.Len() > 0 && curX + chunkW + cw > safeW {
+						break
+					}
+					AppendUtf8(var chunk, cp)
+					chunkW += cw
+					pos = nx
+				}
+				var sub = tk
+				sub.text = String.FromBytes(chunk.AsSlice())
+				sub.widthPx = chunkW
+				line.Push(PlacedInline{ tok: sub; xRel: curX })
+				curX += chunkW
+				if tk.heightPx > curLineH { curLineH = tk.heightPx }
+				if pos < bs.Len() {
+					FlushInlineLine(var ctx, line, curX, curLineH, baseX, y, safeW, textAlign)
+					line.Clear()
+					y += curLineH
+					curX = 0i32
+					curLineH = defaultLineH
+				}
+			}
+			i += 1
+			continue
+		}
+
+		var placedX = curX
+		if tk.pillId >= 0 && tk.pillStyleIdx >= 0 && tk.pillStyleIdx < ctx.styles.Len() {
+			let pst = ctx.styles[tk.pillStyleIdx]
+			if line.Len() == 0 || line[line.Len() - 1].tok.pillId != tk.pillId {
+				placedX += MaxI32(2i32, pst.padL)
+			}
+		}
+		line.Push(PlacedInline{ tok: tk; xRel: placedX })
+		curX = placedX + tk.widthPx
+		if tk.pillId >= 0 && tk.pillStyleIdx >= 0 && tk.pillStyleIdx < ctx.styles.Len() {
+			let pst = ctx.styles[tk.pillStyleIdx]
+			// Add right pill pad if next token leaves this pill
+			let nextSame = i + 1 < tokens.Len() && tokens[i + 1].pillId == tk.pillId
+			if !nextSame {
+				curX += MaxI32(2i32, pst.padR)
+			}
+		}
+		if tk.heightPx > curLineH { curLineH = tk.heightPx }
+		i += 1
+	}
+
+	if line.Len() > 0 {
+		for line.Len() > 0 && line[line.Len() - 1].tok.kind == TOK_SPACE && wsMode != WS_PRE {
+			let rem = line.Pop()
+			match rem {
+				.Some(p) => { curX -= p.tok.widthPx }
+				.None => {}
+			}
+		}
+		FlushInlineLine(var ctx, line, curX, curLineH, baseX, y, safeW, textAlign)
+		y += curLineH
+	}
+	y - startY
+}
+
+// --- Intrinsic Width Estimator for Flex Row Items ---
+
+fun EstimateInlineTextW(ctx: LayoutCtx, nodeId: I64, depth: I64) -> I32 {
+	if depth > 16 || nodeId < 0 || nodeId >= ctx.doc.nodes.Len() || nodeId >= ctx.styles.Len() {
+		return 0i32
+	}
+	let node = ctx.doc.nodes[nodeId]
+	let st = ctx.styles[nodeId]
+	if ShouldSkipNode(node, st) {
+		return 0i32
+	}
+	if node.kind == NODE_TEXT {
+		return MeasureTextPx(ctx.fr, node.text, SafeFontSize(st))
+	}
+	if node.tag == "img" {
+		let src = match DomGetAttr(node, "src") { .Some(s) => s; .None => "" }
+		let idx = LookupImgIdx(ctx, src)
+		let .(dw, _) = ResolveImgSize(ctx, node, st, idx, ctx.viewportW)
+		return dw + st.padL + st.padR + st.borderL + st.borderR
+	}
+	if node.tag == "svg" {
+		return if st.widthPx > 0i32 { st.widthPx } else { 24i32 }
+	}
+	var sum: I32 = st.padL + st.padR + st.borderL + st.borderR
+	var ci: I64 = 0
+	for ci < node.children.Len() {
+		sum += EstimateInlineTextW(ctx, node.children[ci], depth + 1)
+		ci += 1
+	}
+	sum
+}
+
+fun EstimateFlexItemW(ctx: LayoutCtx, nodeId: I64, availW: I32) -> I32 {
+	if nodeId < 0 || nodeId >= ctx.doc.nodes.Len() || nodeId >= ctx.styles.Len() {
+		return 0i32
+	}
+	let node = ctx.doc.nodes[nodeId]
+	let st = ctx.styles[nodeId]
+	if st.widthPx >= 0i32 {
+		return st.widthPx
+	}
+	if st.widthPct >= 0.0 {
+		return (((availW as F64) * st.widthPct) / 100.0) as I32
+	}
+	if node.tag == "img" {
+		let src = match DomGetAttr(node, "src") { .Some(s) => s; .None => "" }
+		let idx = LookupImgIdx(ctx, src)
+		let .(dw, _) = ResolveImgSize(ctx, node, st, idx, availW)
+		return dw + st.padL + st.padR + st.borderL + st.borderR
+	}
+	var est = EstimateInlineTextW(ctx, nodeId, 0)
+	if est < 16i32 { est = 24i32 }
+	if st.maxWidthPx > 0i32 && est > st.maxWidthPx {
+		est = st.maxWidthPx
+	}
+	if est > availW { availW } else { est }
+}
+
+// --- Grid Track Resolution ---
+
+fun ResolveGridColWidths(tracks: List[GridTrack], availW: I32, gapX: I32) -> List[I32] {
+	let cols = tracks.Len()
+	let out: List[I32] = []
+	if cols <= 0 {
+		out.Push(MaxI32(1i32, availW))
+		return out
+	}
+	let totalGap = if cols > 1 { ((cols - 1) as I32) * gapX } else { 0i32 }
+	var remW = MaxI32(0i32, availW - totalGap)
+	var totalFr: F64 = 0.0
+	var i: I64 = 0
+	for i < cols {
+		let tr = tracks[i]
+		if tr.kind == 1i32 { // px
+			let w = tr.val as I32
+			out.Push(MaxI32(1i32, w))
+			remW -= w
+		} else if tr.kind == 2i32 { // pct
+			let w = (((availW as F64) * tr.val) / 100.0) as I32
+			out.Push(MaxI32(1i32, w))
+			remW -= w
+		} else if tr.kind == 0i32 { // fr
+			out.Push(0i32)
+			totalFr += (if tr.val > 0.0 { tr.val } else { 1.0 })
+		} else { // auto -> treat as 1fr
+			out.Push(0i32)
+			totalFr += 1.0
+		}
+		i += 1
+	}
+	if remW < 0i32 { remW = 0i32 }
+	if totalFr > 0.0 {
+		i = 0
+		for i < cols {
+			let tr = tracks[i]
+			if tr.kind == 0i32 || tr.kind == 3i32 {
+				let fr = if tr.kind == 0i32 && tr.val > 0.0 { tr.val } else { 1.0 }
+				let w = (((remW as F64) * fr) / totalFr) as I32
+				out[i] = MaxI32(1i32, w)
+			}
+			i += 1
+		}
+	}
+	out
+}
+
+// --- Block / Flex / Grid Recursive Layout ---
+
+fun LayoutNode(
+	var ctx: LayoutCtx,
+	nodeId: I64,
+	x: I32,
+	y: I32,
+	availW: I32,
+	listIndex: I64,
+	depth: I64,
+) -> I32 {
+	if depth > 64 || nodeId < 0 || nodeId >= ctx.doc.nodes.Len() || nodeId >= ctx.styles.Len() {
+		return 0i32
+	}
+	let node = ctx.doc.nodes[nodeId]
+	let st = ctx.styles[nodeId]
+	if ShouldSkipNode(node, st) {
+		return 0i32
+	}
+
+	if node.htmlId.Len() > 0 {
+		ctx.anchors.Push(AnchorTarget{ id: node.htmlId; y: y })
+	}
+
+	let mT = MaxI32(0i32, st.marginT)
+	let mB = MaxI32(0i32, st.marginB)
+	let mL = MaxI32(0i32, st.marginL)
+	let mR = MaxI32(0i32, st.marginR)
+	let innerAvailW = MaxI32(1i32, availW - mL - mR)
+
+	// Text node reached directly as a flex/grid item
+	if node.kind == NODE_TEXT {
+		let trimmed = StrTrim(node.text)
+		if trimmed.Len() == 0 {
+			return 0i32
+		}
+		var pstate = InlinePillState{ nextPillId: 1 }
+		let tokens: List[InlineToken] = []
+		CollectInlineTokens(ctx, nodeId, "", false, -1, -1, st.whiteSpace, st, tokens, var pstate, depth + 1)
+		return LayoutInlineRun(var ctx, tokens, x, y, availW, st.textAlign, st.whiteSpace, SafeLineHeight(st))
+	}
+
+	// <svg>: skip children; draw styled rounded badge box if visible
+	if node.tag == "svg" {
+		if HasVisibleBg(st) || HasVisibleBorder(st) {
+			let sw = if st.widthPx > 0i32 { st.widthPx } else { 28i32 }
+			let sh = if st.heightPx > 0i32 { st.heightPx } else { 28i32 }
+			ctx.boxes.Push(MakeDrawBox(x + mL, y + mT, sw, sh, st))
+			return mT + sh + mB
+		}
+		return 0i32
+	}
+
+	// <hr>
+	if node.tag == "hr" {
+		let hrW = ResolveBoxWidth(st, innerAvailW)
+		let hrH = if st.borderT > 0i32 { st.borderT } else { 1i32 }
+		let hrCol = BorderColOr(st.borderColorT, 0x00CBD5E1u32)
+		ctx.boxes.Push(DrawBox{
+			x: x + mL
+			y: y + mT
+			w: hrW
+			h: hrH
+			bgRgb: hrCol
+			bgAlpha: 255u8
+			borderT: 0i32
+			borderR: 0i32
+			borderB: 0i32
+			borderL: 0i32
+			colT: hrCol
+			colR: hrCol
+			colB: hrCol
+			colL: hrCol
+			radius: 0i32
+		})
+		return mT + hrH + mB
+	}
+
+	// <img> replaced element
+	if node.tag == "img" {
+		let src = match DomGetAttr(node, "src") { .Some(s) => s; .None => "" }
+		let imgIdx = LookupImgIdx(ctx, src)
+		let .(dw, dh) = ResolveImgSize(ctx, node, st, imgIdx, innerAvailW)
+		let outerW = dw + st.padL + st.padR + st.borderL + st.borderR
+		let outerH = dh + st.padT + st.padB + st.borderT + st.borderB
+		let bx = if st.marginAutoL && st.marginAutoR && innerAvailW > outerW {
+			x + mL + (innerAvailW - outerW) / 2i32
+		} else {
+			x + mL
+		}
+		let by = y + mT
+		if HasVisibleBg(st) || HasVisibleBorder(st) {
+			ctx.boxes.Push(MakeDrawBox(bx, by, outerW, outerH, st))
+		}
+		if imgIdx >= 0 {
+			ctx.images.Push(DrawImage{
+				x: bx + st.borderL + st.padL
+				y: by + st.borderT + st.padT
+				w: dw
+				h: dh
+				imgIdx: imgIdx
+				radius: ResolveRadius(st, dw, dh)
+			})
+		} else {
+			let alt = match DomGetAttr(node, "alt") { .Some(a) => "[" + a + "]"; .None => "[img]" }
+			ctx.boxes.Push(DrawBox{
+				x: bx
+				y: by
+				w: MaxI32(36i32, dw)
+				h: MaxI32(24i32, dh)
+				bgRgb: 0x001E293Bu32
+				bgAlpha: 255u8
+				borderT: 1i32
+				borderR: 1i32
+				borderB: 1i32
+				borderL: 1i32
+				colT: 0x00475569u32
+				colR: 0x00475569u32
+				colB: 0x00475569u32
+				colL: 0x00475569u32
+				radius: 4i32
+			})
+			ctx.spans.Push(DrawSpan{
+				x: bx + 6i32
+				y: by + 4i32
+				w: MaxI32(24i32, dw - 12i32)
+				h: 16i32
+				text: alt
+				fg: 0x0094A3B8u32
+				fontSizePx: 12i32
+				bold: false
+				italic: false
+				underline: false
+				linkIdx: -1
+			})
+		}
+		return mT + outerH + mB
+	}
+
+	// Container box dimensions & position
+	var boxW = ResolveBoxWidth(st, innerAvailW)
+	var boxX = x + mL
+	if st.marginAutoL && st.marginAutoR && innerAvailW > boxW {
+		boxX = x + mL + (innerAvailW - boxW) / 2i32
+	} else if st.marginAutoL && innerAvailW > boxW {
+		boxX = x + mL + (innerAvailW - boxW)
+	}
+	let boxY = y + mT
+
+	let bT = MaxI32(0i32, st.borderT)
+	let bR = MaxI32(0i32, st.borderR)
+	let bB = MaxI32(0i32, st.borderB)
+	let bL = MaxI32(0i32, st.borderL)
+	let pT = MaxI32(0i32, st.padT)
+	let pR = MaxI32(0i32, st.padR)
+	let pB = MaxI32(0i32, st.padB)
+	let pL = MaxI32(0i32, st.padL)
+
+	let hasBox = HasVisibleBg(st) || HasVisibleBorder(st)
+	var boxIdx: I64 = -1
+	if hasBox {
+		boxIdx = ctx.boxes.Len()
+		ctx.boxes.Push(MakeDrawBox(boxX, boxY, boxW, MaxI32(1i32, pT + pB + bT + bB), st))
+	}
+
+	let innerX = boxX + bL + pL
+	let innerY = boxY + bT + pT
+	let innerW = MaxI32(1i32, boxW - bL - bR - pL - pR)
+
+	// Optional <li> bullet / number when !listStyleNone
+	if node.tag == "li" && !st.listStyleNone {
+		var isOrdered = false
+		if node.parent >= 0 && node.parent < ctx.doc.nodes.Len() {
+			isOrdered = ctx.doc.nodes[node.parent].tag == "ol"
+		}
+		if isOrdered {
+			let label = listIndex.ToString() + "."
+			ctx.spans.Push(DrawSpan{
+				x: innerX - 20i32
+				y: innerY + 1i32
+				w: 18i32
+				h: SafeFontSize(st) + 4i32
+				text: label
+				fg: st.color
+				fontSizePx: SafeFontSize(st)
+				bold: true
+				italic: false
+				underline: false
+				linkIdx: -1
+			})
+		} else {
+			ctx.boxes.Push(DrawBox{
+				x: innerX - 13i32
+				y: innerY + MaxI32(4i32, SafeFontSize(st) / 2i32 - 2i32)
+				w: 5i32
+				h: 5i32
+				bgRgb: st.color
+				bgAlpha: 255u8
+				borderT: 0i32
+				borderR: 0i32
+				borderB: 0i32
+				borderL: 0i32
+				colT: st.color
+				colR: st.color
+				colB: st.color
+				colL: st.color
+				radius: 2i32
+			})
+		}
+	}
+
+	// Track active <a> href for clickable wrapping boxes
+	let linkMark = TakeMark(ctx)
+	var selfLinkHref = ""
+	if node.tag == "a" {
+		match DomGetAttr(node, "href") {
+			.Some(h) => {
+				if StrTrim(h).Len() > 0 {
+					selfLinkHref = ResolveUrl(ctx.baseUrl, h)
+				}
+			}
+			.None => {}
+		}
+	}
+
+	var curY = innerY
+	if st.display == DISP_GRID {
+		let gapX = MaxI32(0i32, st.gapX)
+		let gapY = MaxI32(0i32, st.gapY)
+		let colWidths = if st.gridCols.Len() > 0 {
+			ResolveGridColWidths(st.gridCols, innerW, gapX)
+		} else {
+			let single: List[I32] = []
+			single.Push(innerW)
+			single
+		}
+		let ncols = colWidths.Len()
+		var colIdx: I64 = 0
+		var rowY = innerY
+		var rowMaxH: I32 = 0i32
+		var rowMarks: List[DisplayMark] = []
+		var rowBoxIdxs: List[I64] = []
+		var rowHeights: List[I32] = []
+		var childNum: I64 = 0
+		var ci: I64 = 0
+		for ci < node.children.Len() {
+			let cid = node.children[ci]
+			if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
+				let cn = ctx.doc.nodes[cid]
+				let cs = ctx.styles[cid]
+				if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+					var cellX = innerX
+					var k: I64 = 0
+					for k < colIdx {
+						cellX += colWidths[k] + gapX
+						k += 1
+					}
+					let cellW = colWidths[colIdx]
+					childNum += 1
+					let cm = TakeMark(ctx)
+					let ch = LayoutNode(var ctx, cid, cellX, rowY, cellW, childNum, depth + 1)
+					rowMarks.Push(cm)
+					rowBoxIdxs.Push(if cm.b < ctx.boxes.Len() { cm.b } else { -1 })
+					rowHeights.Push(ch)
+					if ch > rowMaxH { rowMaxH = ch }
+					colIdx += 1
+					if colIdx >= ncols {
+						if st.alignItems == ALIGN_STRETCH {
+							var ri: I64 = 0
+							for ri < rowBoxIdxs.Len() {
+								let bi = rowBoxIdxs[ri]
+								if bi >= 0 && bi < ctx.boxes.Len() {
+									var rbx = ctx.boxes[bi]
+									let mh = MaxI32(0i32, rowHeights[ri])
+									if rbx.h < rowMaxH && mh <= rowMaxH {
+										rbx.h = rowMaxH
+										rbx.radius = ResolveRadius(cs, rbx.w, rbx.h)
+										ctx.boxes[bi] = rbx
+									}
+								}
+								ri += 1
+							}
+						}
+						rowY += rowMaxH + gapY
+						rowMaxH = 0i32
+						colIdx = 0
+						rowMarks.Clear()
+						rowBoxIdxs.Clear()
+						rowHeights.Clear()
+					}
+				}
+			}
+			ci += 1
+		}
+		if colIdx > 0 {
+			if st.alignItems == ALIGN_STRETCH {
+				var ri: I64 = 0
+				for ri < rowBoxIdxs.Len() {
+					let bi = rowBoxIdxs[ri]
+					if bi >= 0 && bi < ctx.boxes.Len() {
+						var rbx = ctx.boxes[bi]
+						if rbx.h < rowMaxH {
+							rbx.h = rowMaxH
+							ctx.boxes[bi] = rbx
+						}
+					}
+					ri += 1
+				}
+			}
+			rowY += rowMaxH
+		} else if rowY > innerY && gapY > 0i32 {
+			rowY -= gapY
+		}
+		curY = rowY
+	} else if st.display == DISP_FLEX || st.display == DISP_INLINE_FLEX {
+		let gapX = MaxI32(0i32, st.gapX)
+		let gapY = MaxI32(0i32, st.gapY)
+		if st.flexDir == FLEX_COL {
+			var childNum: I64 = 0
+			var first = true
+			var ci: I64 = 0
+			for ci < node.children.Len() {
+				let cid = node.children[ci]
+				if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
+					let cn = ctx.doc.nodes[cid]
+					let cs = ctx.styles[cid]
+					if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+						if !first { curY += gapY }
+						first = false
+						childNum += 1
+						let cm = TakeMark(ctx)
+						let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, childNum, depth + 1)
+						if (st.alignItems == ALIGN_CENTER || st.alignItems == ALIGN_END) && cm.b < ctx.boxes.Len() {
+							let itemW = ctx.boxes[cm.b].w
+							if innerW > itemW {
+								let dx = if st.alignItems == ALIGN_CENTER { (innerW - itemW) / 2i32 } else { innerW - itemW }
+								ShiftSince(var ctx, cm, dx, 0i32)
+							}
+						}
+						curY += ch
+					}
+				}
+				ci += 1
+			}
+		} else {
+			// FLEX_ROW with optional wrapping, flexGrow, justifyContent, alignItems
+			let flexItems: List[I64] = []
+			var ci: I64 = 0
+			for ci < node.children.Len() {
+				let cid = node.children[ci]
+				if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
+					let cn = ctx.doc.nodes[cid]
+					let cs = ctx.styles[cid]
+					if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+						flexItems.Push(cid)
+					}
+				}
+				ci += 1
+			}
+
+			var rowStart: I64 = 0
+			var rowY = innerY
+			let totalItems = flexItems.Len()
+			for rowStart < totalItems {
+				var rowEnd = rowStart
+				var rowEstW: I32 = 0i32
+				var totalGrow: F64 = 0.0
+				for rowEnd < totalItems {
+					let fid = flexItems[rowEnd]
+					let fs = ctx.styles[fid]
+					let iw = EstimateFlexItemW(ctx, fid, innerW)
+					let addW = iw + (if rowEnd > rowStart { gapX } else { 0i32 })
+					if st.flexWrap && rowEnd > rowStart && rowEstW + addW > innerW {
+						break
+					}
+					rowEstW += addW
+					if !fs.flexNone && fs.flexGrow > 0.0 {
+						totalGrow += fs.flexGrow
+					}
+					rowEnd += 1
+				}
+				if rowEnd == rowStart {
+					rowEnd = rowStart + 1
+				}
+
+				let rowCount = rowEnd - rowStart
+				let rowGaps = if rowCount > 1 { ((rowCount - 1) as I32) * gapX } else { 0i32 }
+				let availForItems = MaxI32(1i32, innerW - rowGaps)
+				let sumItemEstW = MaxI32(1i32, rowEstW - rowGaps)
+				let needShrink = !st.flexWrap && rowCount > 1 && sumItemEstW > availForItems
+				var extraW = MaxI32(0i32, innerW - rowEstW)
+
+				// Lay out row items sequentially first, measuring actual widths & heights
+				let marks: List[DisplayMark] = []
+				let actualW: List[I32] = []
+				let actualH: List[I32] = []
+				let boxIdxs: List[I64] = []
+				var rx = innerX
+				var rowMaxH: I32 = 0i32
+				var ri = rowStart
+				for ri < rowEnd {
+					let fid = flexItems[ri]
+					let fs = ctx.styles[fid]
+					var iw = EstimateFlexItemW(ctx, fid, innerW)
+					if needShrink && !fs.flexNone {
+						iw = MaxI32(24i32, (((iw as I64) * (availForItems as I64)) / (sumItemEstW as I64)) as I32)
+					} else if totalGrow > 0.0 && !fs.flexNone && fs.flexGrow > 0.0 {
+						iw += (((extraW as F64) * fs.flexGrow) / totalGrow) as I32
+					}
+					if !st.flexWrap && rowCount == 1 && fs.widthPx < 0i32 && fs.widthPct < 0.0 {
+						iw = innerW
+					}
+					let cm = TakeMark(ctx)
+					let ih = LayoutNode(var ctx, fid, rx, rowY, MaxI32(1i32, iw), ri + 1, depth + 1)
+					marks.Push(cm)
+					actualW.Push(iw)
+					actualH.Push(ih)
+					boxIdxs.Push(if cm.b < ctx.boxes.Len() { cm.b } else { -1 })
+					if ih > rowMaxH { rowMaxH = ih }
+					rx += iw + gapX
+					ri += 1
+				}
+
+				let usedW = (rx - innerX) - gapX
+				let freeW = MaxI32(0i32, innerW - usedW)
+
+				// Apply justifyContent horizontal shift + alignItems vertical shift
+				var k: I64 = 0
+				for k < rowCount {
+					var dx: I32 = 0i32
+					if st.justifyContent == JUSTIFY_CENTER {
+						dx = freeW / 2i32
+					} else if st.justifyContent == JUSTIFY_END {
+						dx = freeW
+					} else if st.justifyContent == JUSTIFY_BETWEEN && rowCount > 1 {
+						dx = ((freeW as I64) * k / ((rowCount - 1) as I64)) as I32
+					}
+					var dy: I32 = 0i32
+					if st.alignItems == ALIGN_CENTER && rowMaxH > actualH[k] {
+						dy = (rowMaxH - actualH[k]) / 2i32
+					} else if st.alignItems == ALIGN_END && rowMaxH > actualH[k] {
+						dy = rowMaxH - actualH[k]
+					} else if st.alignItems == ALIGN_STRETCH && boxIdxs[k] >= 0 && boxIdxs[k] < ctx.boxes.Len() {
+						var b = ctx.boxes[boxIdxs[k]]
+						if b.h < rowMaxH {
+							b.h = rowMaxH
+							ctx.boxes[boxIdxs[k]] = b
+						}
+					}
+					ShiftSince(var ctx, marks[k], dx, dy)
+					k += 1
+				}
+
+				rowY += rowMaxH + (if rowEnd < totalItems { gapY } else { 0i32 })
+				rowStart = rowEnd
+			}
+			curY = rowY
+		}
+	} else {
+		// Normal block flow: batch consecutive inline children into wrapped inline runs
+		var pstate = InlinePillState{ nextPillId: 1 }
+		var inlineBuf: List[InlineToken] = []
+		var listNum: I64 = 0
+		var ci: I64 = 0
+		for ci < node.children.Len() {
+			let cid = node.children[ci]
+			if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
+				let cn = ctx.doc.nodes[cid]
+				let cs = ctx.styles[cid]
+				if !ShouldSkipNode(cn, cs) {
+					if IsBlockLike(cn, cs) {
+						if inlineBuf.Len() > 0 {
+							let usedH = LayoutInlineRun(
+								var ctx, inlineBuf, innerX, curY, innerW,
+								st.textAlign, st.whiteSpace, SafeLineHeight(st),
+							)
+							curY += usedH
+							inlineBuf.Clear()
+						}
+						if cn.tag == "li" { listNum += 1 }
+						let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, listNum, depth + 1)
+						curY += ch
+					} else {
+						CollectInlineTokens(
+							ctx, cid, selfLinkHref, selfLinkHref.Len() > 0, -1, -1,
+							st.whiteSpace, st, inlineBuf, var pstate, depth + 1,
+						)
+					}
+				}
+			}
+			ci += 1
+		}
+		if inlineBuf.Len() > 0 {
+			let usedH = LayoutInlineRun(
+				var ctx, inlineBuf, innerX, curY, innerW,
+				st.textAlign, st.whiteSpace, SafeLineHeight(st),
+			)
+			curY += usedH
+		}
+	}
+
+	var boxH = (curY - boxY) + pB + bB
+	if st.minHeightPx > 0i32 && boxH < st.minHeightPx {
+		boxH = st.minHeightPx
+	}
+	if st.heightPx > 0i32 && st.heightPx > boxH {
+		boxH = st.heightPx
+	}
+	if boxIdx >= 0 && boxIdx < ctx.boxes.Len() {
+		var bx = ctx.boxes[boxIdx]
+		bx.h = MaxI32(1i32, boxH)
+		bx.radius = ResolveRadius(st, bx.w, bx.h)
+		ctx.boxes[boxIdx] = bx
+	}
+
+	// If this block element itself is an <a> wrapping block content, make the entire box clickable
+	if selfLinkHref.Len() > 0 && linkMark.lk == ctx.links.Len() {
+		ctx.links.Push(LinkHit{
+			x: boxX
+			y: boxY
+			w: boxW
+			h: MaxI32(1i32, boxH)
+			href: selfLinkHref
+		})
+	}
+
+	mT + boxH + mB
+}
+
+pub fun LayoutDom(
+	doc: DomDocument,
+	styles: List[ComputedStyle],
+	fr: FontRenderer,
+	baseUrl: String,
+	pageImages: List[DecodedImage],
+	imgUrlMap: List[String],
+	viewportW: I32,
+) -> PageLayout {
+	var pageBg: U32 = 0x00F8FAFCu32
+	// Prefer body background, fall back to html root background
+	if doc.bodyId >= 0 && doc.bodyId < styles.Len() && styles[doc.bodyId].bg.valid && styles[doc.bodyId].bg.alpha > 0u8 {
+		pageBg = styles[doc.bodyId].bg.rgb
+	} else {
+		var i: I64 = 0
+		for i < doc.nodes.Len() && i < styles.Len() {
+			if doc.nodes[i].tag == "html" && styles[i].bg.valid && styles[i].bg.alpha > 0u8 {
+				pageBg = styles[i].bg.rgb
+				break
+			}
+			i += 1
+		}
+	}
+
+	var ctx = LayoutCtx{
+		doc: doc
+		styles: styles
+		fr: fr
+		baseUrl: baseUrl
+		pageImages: pageImages
+		imgUrlMap: imgUrlMap
+		viewportW: viewportW
+		boxes: []
+		images: []
+		spans: []
+		links: []
+		anchors: []
+	}
+
+	let startId = if doc.bodyId >= 0 && doc.bodyId < doc.nodes.Len() {
+		doc.bodyId
+	} else {
+		doc.rootId
+	}
+	let totalH = LayoutNode(var ctx, startId, 0i32, 0i32, viewportW, 0, 0)
+
+	PageLayout{
+		title: doc.title
+		pageBg: pageBg
+		boxes: ctx.boxes
+		images: ctx.images
+		pageImages: pageImages
+		spans: ctx.spans
+		links: ctx.links
+		anchors: ctx.anchors
+		contentHeight: MaxI32(100i32, totalH + 24i32)
+	}
+}
