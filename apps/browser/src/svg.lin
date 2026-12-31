@@ -1,0 +1,1690 @@
+// Pure-Lin SVG sprite/path parser and anti-aliased stroke/fill rasterizer.
+// Zero FFI, zero external deps, zero pal_threads.
+
+pub struct SvgSymbol {
+	pub id: String
+	pub viewBoxW: F64
+	pub viewBoxH: F64
+	pub markup: String
+}
+
+pub struct SvgSpriteSheet {
+	pub url: String
+	pub symbols: List[SvgSymbol]
+}
+
+struct SvgPt {
+	x: F64
+	y: F64
+}
+
+struct SvgSubpath {
+	pts: List[SvgPt]
+	closed: Bool
+}
+
+struct SvgPaint {
+	specified: Bool
+	isNone: Bool
+	rgb: U32
+}
+
+struct SvgStyleState {
+	fillSpecified: Bool
+	fillNone: Bool
+	fillRgb: U32
+	strokeSpecified: Bool
+	strokeNone: Bool
+	strokeRgb: U32
+	strokeWidth: F64
+}
+
+struct SvgCrossing {
+	x: F64
+	dir: I32
+}
+
+// --- Self-contained F64 math helpers (no core.math dependency) ---
+
+const SVG_PI: F64 = 3.14159265358979323846
+const SVG_TWO_PI: F64 = 6.28318530717958647692
+const SVG_HALF_PI: F64 = 1.57079632679489661923
+
+fun SvgAbs(x: F64) -> F64 {
+	if x < 0.0 { -x } else { x }
+}
+
+fun SvgMin(a: F64, b: F64) -> F64 {
+	if a < b { a } else { b }
+}
+
+fun SvgMax(a: F64, b: F64) -> F64 {
+	if a > b { a } else { b }
+}
+
+fun SvgClampF(v: F64, lo: F64, hi: F64) -> F64 {
+	if v < lo { return lo }
+	if v > hi { return hi }
+	v
+}
+
+fun SvgFloor(x: F64) -> I32 {
+	let i = x as I32
+	if (i as F64) > x { i - 1i32 } else { i }
+}
+
+fun SvgCeil(x: F64) -> I32 {
+	let i = x as I32
+	if (i as F64) < x { i + 1i32 } else { i }
+}
+
+fun SvgSqrt(x: F64) -> F64 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	var g = x
+	if g > 1.0 {
+		g = g * 0.5
+	} else {
+		g = 1.0
+	}
+	var i = 0
+	for i < 20 {
+		let next = 0.5 * (g + x / g)
+		if SvgAbs(next - g) <= 1e-12 * SvgMax(1.0, next) {
+			return next
+		}
+		g = next
+		i += 1
+	}
+	g
+}
+
+fun SvgWrapPi(angle: F64) -> F64 {
+	var a = angle
+	if a > SVG_PI || a < -SVG_PI {
+		let k = ((a + SVG_PI) / SVG_TWO_PI) as I64
+		a = a - (k as F64) * SVG_TWO_PI
+	}
+	for a > SVG_PI {
+		a = a - SVG_TWO_PI
+	}
+	for a < -SVG_PI {
+		a = a + SVG_TWO_PI
+	}
+	a
+}
+
+fun SvgSin(x: F64) -> F64 {
+	var a = SvgWrapPi(x)
+	var sign = 1.0
+	if a > SVG_HALF_PI {
+		a = SVG_PI - a
+	} else if a < -SVG_HALF_PI {
+		a = -SVG_PI - a
+	}
+	let x2 = a * a
+	var term = a
+	var sum = a
+	var n = 1
+	for n <= 7 {
+		let d1 = (2 * n) as F64
+		let d2 = (2 * n + 1) as F64
+		term = -term * x2 / (d1 * d2)
+		sum = sum + term
+		n += 1
+	}
+	sum * sign
+}
+
+fun SvgCos(x: F64) -> F64 {
+	SvgSin(x + SVG_HALF_PI)
+}
+
+fun SvgAtanUnit(z: F64) -> F64 {
+	// Accurate minimax/series for |z| <= 1 using range split at tan(pi/12)
+	var a = SvgAbs(z)
+	var offset = 0.0
+	var scale = 1.0
+	if a > 0.41421356237309505 { // tan(pi/8)
+		a = (a - 1.0) / (a + 1.0)
+		offset = SVG_HALF_PI * 0.5
+		scale = 1.0
+	}
+	let a2 = a * a
+	var term = a
+	var sum = a
+	var i = 1
+	for i <= 9 {
+		term = -term * a2
+		sum = sum + term / ((2 * i + 1) as F64)
+		i += 1
+	}
+	let res = offset + sum * scale
+	if z < 0.0 { -res } else { res }
+}
+
+fun SvgAtan2(y: F64, x: F64) -> F64 {
+	if x > 0.0 {
+		if SvgAbs(y) <= x {
+			return SvgAtanUnit(y / x)
+		}
+		if y > 0.0 {
+			return SVG_HALF_PI - SvgAtanUnit(x / y)
+		}
+		return -SVG_HALF_PI - SvgAtanUnit(x / y)
+	}
+	if x < 0.0 {
+		if SvgAbs(y) <= -x {
+			let a = SvgAtanUnit(y / x)
+			return if y >= 0.0 { a + SVG_PI } else { a - SVG_PI }
+		}
+		if y > 0.0 {
+			return SVG_HALF_PI - SvgAtanUnit(x / y)
+		}
+		return -SVG_HALF_PI - SvgAtanUnit(x / y)
+	}
+	if y > 0.0 { return SVG_HALF_PI }
+	if y < 0.0 { return -SVG_HALF_PI }
+	0.0
+}
+
+fun SvgAcos(x: F64) -> F64 {
+	let c = SvgClampF(x, -1.0, 1.0)
+	SvgAtan2(SvgSqrt(SvgMax(0.0, 1.0 - c * c)), c)
+}
+
+// --- Pixel blending helper ---
+
+fun SvgBlendPx(buf: *U32, stride: I32, px: I32, py: I32, rgb: U32, alpha: U8, clipX0: I32, clipX1: I32, clipY0: I32, clipY1: I32) {
+	if alpha == 0u8 || px < clipX0 || px >= clipX1 || py < clipY0 || py >= clipY1 {
+		return
+	}
+	unsafe {
+		let ptr = buf + ((py * stride + px) as I64)
+		if alpha == 255u8 {
+			*ptr = rgb & 0x00FFFFFFu32
+			return
+		}
+		let bg = *ptr
+		let a = alpha as U32
+		let inv = 255u32 - a
+		let fr = (rgb >> 16u32) & 0xFFu32
+		let fg = (rgb >> 8u32) & 0xFFu32
+		let fb = rgb & 0xFFu32
+		let br = (bg >> 16u32) & 0xFFu32
+		let bgg = (bg >> 8u32) & 0xFFu32
+		let bb = bg & 0xFFu32
+		let r = (fr * a + br * inv) / 255u32
+		let g = (fg * a + bgg * inv) / 255u32
+		let b = (fb * a + bb * inv) / 255u32
+		*ptr = (r << 16u32) | (g << 8u32) | b
+	}
+}
+
+// --- Byte/number/color parsing helpers ---
+
+fun SvgIsSpace(b: U8) -> Bool {
+	b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fun SvgIsSep(b: U8) -> Bool {
+	SvgIsSpace(b) || b == 44u8 // ','
+}
+
+fun SvgIsAlpha(b: U8) -> Bool {
+	(b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fun SvgIsDigit(b: U8) -> Bool {
+	b >= 48u8 && b <= 57u8
+}
+
+fun SvgHexVal(b: U8) -> I32 {
+	if b >= 48u8 && b <= 57u8 { return (b - 48u8) as I32 }
+	if b >= 65u8 && b <= 70u8 { return (b - 55u8) as I32 }
+	if b >= 97u8 && b <= 102u8 { return (b - 87u8) as I32 }
+	-1i32
+}
+
+fun SvgSliceStr(bs: Slice[U8], start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	let out: List[U8] = []
+	var i = start
+	for i < end {
+		out.Push(bs[i])
+		i += 1
+	}
+	String.FromBytes(out[0..out.Len()])
+}
+
+struct SvgNumResult {
+	ok: Bool
+	val: F64
+	next: I64
+}
+
+fun SvgReadNum(bs: Slice[U8], start: I64) -> SvgNumResult {
+	let n = bs.Len()
+	var i = start
+	for i < n && SvgIsSep(bs[i]) {
+		i += 1
+	}
+	if i >= n {
+		return SvgNumResult{ ok: false; val: 0.0; next: i }
+	}
+	var sign = 1.0
+	if bs[i] == 45u8 { // '-'
+		sign = -1.0
+		i += 1
+	} else if bs[i] == 43u8 { // '+'
+		i += 1
+	}
+	var hasDigit = false
+	var acc = 0.0
+	for i < n && SvgIsDigit(bs[i]) {
+		hasDigit = true
+		acc = acc * 10.0 + ((bs[i] - 48u8) as F64)
+		i += 1
+	}
+	if i < n && bs[i] == 46u8 { // '.'
+		i += 1
+		var frac = 0.1
+		for i < n && SvgIsDigit(bs[i]) {
+			hasDigit = true
+			acc = acc + ((bs[i] - 48u8) as F64) * frac
+			frac = frac * 0.1
+			i += 1
+		}
+	}
+	if !hasDigit {
+		return SvgNumResult{ ok: false; val: 0.0; next: start }
+	}
+	if i < n && (bs[i] == 101u8 || bs[i] == 69u8) { // 'e' / 'E'
+		let saveE = i
+		i += 1
+		var expSign = 1
+		if i < n && bs[i] == 45u8 {
+			expSign = -1
+			i += 1
+		} else if i < n && bs[i] == 43u8 {
+			i += 1
+		}
+		var hasExp = false
+		var expVal = 0
+		for i < n && SvgIsDigit(bs[i]) {
+			hasExp = true
+			if expVal < 100 {
+				expVal = expVal * 10 + ((bs[i] - 48u8) as I64)
+			}
+			i += 1
+		}
+		if hasExp {
+			var pow10 = 1.0
+			var k = 0
+			for k < expVal {
+				pow10 = pow10 * 10.0
+				k += 1
+			}
+			if expSign > 0 {
+				acc = acc * pow10
+			} else {
+				acc = acc / pow10
+			}
+		} else {
+			i = saveE
+		}
+	}
+	SvgNumResult{ ok: true; val: sign * acc; next: i }
+}
+
+fun SvgReadFlag(bs: Slice[U8], start: I64) -> SvgNumResult {
+	let n = bs.Len()
+	var i = start
+	for i < n && SvgIsSep(bs[i]) {
+		i += 1
+	}
+	if i >= n {
+		return SvgNumResult{ ok: false; val: 0.0; next: i }
+	}
+	if bs[i] == 48u8 {
+		return SvgNumResult{ ok: true; val: 0.0; next: i + 1 }
+	}
+	if bs[i] == 49u8 {
+		return SvgNumResult{ ok: true; val: 1.0; next: i + 1 }
+	}
+	SvgNumResult{ ok: false; val: 0.0; next: start }
+}
+
+fun SvgParseSimpleF64(s: String, fallback: F64) -> F64 {
+	let bs = s.Bytes()
+	let r = SvgReadNum(bs, 0)
+	if r.ok { r.val } else { fallback }
+}
+
+fun SvgParseColor(raw: String, currentColor: U32) -> SvgPaint {
+	let s = StrTrim(raw)
+	if s.Len() == 0 {
+		return SvgPaint{ specified: false; isNone: true; rgb: 0u32 }
+	}
+	if StrEqCI(s, "none") || StrEqCI(s, "transparent") {
+		return SvgPaint{ specified: true; isNone: true; rgb: 0u32 }
+	}
+	if StrEqCI(s, "currentColor") || StrEqCI(s, "inherit") {
+		return SvgPaint{ specified: true; isNone: false; rgb: currentColor & 0x00FFFFFFu32 }
+	}
+	if StrEqCI(s, "white") {
+		return SvgPaint{ specified: true; isNone: false; rgb: 0x00FFFFFFu32 }
+	}
+	if StrEqCI(s, "black") {
+		return SvgPaint{ specified: true; isNone: false; rgb: 0x00000000u32 }
+	}
+	if StrEqCI(s, "red") {
+		return SvgPaint{ specified: true; isNone: false; rgb: 0x00FF0000u32 }
+	}
+	if StrEqCI(s, "green") {
+		return SvgPaint{ specified: true; isNone: false; rgb: 0x00008000u32 }
+	}
+	if StrEqCI(s, "blue") {
+		return SvgPaint{ specified: true; isNone: false; rgb: 0x000000FFu32 }
+	}
+	let bs = s.Bytes()
+	if bs.Len() >= 4 && bs[0] == 35u8 { // '#'
+		if bs.Len() == 4 || bs.Len() == 5 {
+			let r = SvgHexVal(bs[1])
+			let g = SvgHexVal(bs[2])
+			let b = SvgHexVal(bs[3])
+			if r >= 0i32 && g >= 0i32 && b >= 0i32 {
+				let rgb = (((r * 17i32) as U32) << 16u32) | (((g * 17i32) as U32) << 8u32) | ((b * 17i32) as U32)
+				return SvgPaint{ specified: true; isNone: false; rgb: rgb }
+			}
+		} else if bs.Len() == 7 || bs.Len() == 9 {
+			let r0 = SvgHexVal(bs[1])
+			let r1 = SvgHexVal(bs[2])
+			let g0 = SvgHexVal(bs[3])
+			let g1 = SvgHexVal(bs[4])
+			let b0 = SvgHexVal(bs[5])
+			let b1 = SvgHexVal(bs[6])
+			if r0 >= 0i32 && r1 >= 0i32 && g0 >= 0i32 && g1 >= 0i32 && b0 >= 0i32 && b1 >= 0i32 {
+				let r = ((r0 << 4) | r1) as U32
+				let g = ((g0 << 4) | g1) as U32
+				let b = ((b0 << 4) | b1) as U32
+				return SvgPaint{ specified: true; isNone: false; rgb: (r << 16u32) | (g << 8u32) | b }
+			}
+		}
+	}
+	if bs.Len() > 5 && AsciiLowerByte(bs[0]) == 114u8 && AsciiLowerByte(bs[1]) == 103u8 && AsciiLowerByte(bs[2]) == 98u8 {
+		var idx: I64 = 3
+		for idx < bs.Len() && bs[idx] != 40u8 { // '('
+			idx += 1
+		}
+		if idx < bs.Len() {
+			let r1 = SvgReadNum(bs, idx + 1)
+			let r2 = SvgReadNum(bs, r1.next)
+			let r3 = SvgReadNum(bs, r2.next)
+			if r1.ok && r2.ok && r3.ok {
+				let rv = SvgClampF(r1.val, 0.0, 255.0) as U32
+				let gv = SvgClampF(r2.val, 0.0, 255.0) as U32
+				let bv = SvgClampF(r3.val, 0.0, 255.0) as U32
+				return SvgPaint{ specified: true; isNone: false; rgb: (rv << 16u32) | (gv << 8u32) | bv }
+			}
+		}
+	}
+	SvgPaint{ specified: false; isNone: true; rgb: 0u32 }
+}
+
+// --- Attribute parsing inside an SVG tag ---
+
+struct SvgAttr {
+	name: String
+	value: String
+}
+
+fun SvgParseTagAttrs(bs: Slice[U8], start: I64, end: I64) -> List[SvgAttr] {
+	let attrs: List[SvgAttr] = []
+	var i = start
+	for i < end {
+		for i < end && (SvgIsSpace(bs[i]) || bs[i] == 47u8) { // '/'
+			i += 1
+		}
+		if i >= end {
+			break
+		}
+		let nameStart = i
+		for i < end && !SvgIsSpace(bs[i]) && bs[i] != 61u8 && bs[i] != 47u8 { // '=' '/'
+			i += 1
+		}
+		let nameEnd = i
+		if nameEnd == nameStart {
+			i += 1
+			continue
+		}
+		for i < end && SvgIsSpace(bs[i]) {
+			i += 1
+		}
+		var val = ""
+		if i < end && bs[i] == 61u8 { // '='
+			i += 1
+			for i < end && SvgIsSpace(bs[i]) {
+				i += 1
+			}
+			if i < end && (bs[i] == 34u8 || bs[i] == 39u8) { // '"' or '\''
+				let q = bs[i]
+				i += 1
+				let valStart = i
+				for i < end && bs[i] != q {
+					i += 1
+				}
+				val = SvgSliceStr(bs, valStart, i)
+				if i < end {
+					i += 1
+				}
+			} else {
+				let valStart = i
+				for i < end && !SvgIsSpace(bs[i]) && bs[i] != 47u8 {
+					i += 1
+				}
+				val = SvgSliceStr(bs, valStart, i)
+			}
+		}
+		attrs.Push(SvgAttr{ name: SvgSliceStr(bs, nameStart, nameEnd); value: val })
+	}
+	attrs
+}
+
+fun SvgFindAttr(attrs: List[SvgAttr], name: String) -> String {
+	var i: I64 = 0
+	for i < attrs.Len() {
+		if StrEqCI(attrs[i].name, name) {
+			return attrs[i].value
+		}
+		i += 1
+	}
+	""
+}
+
+struct SvgViewBox {
+	ok: Bool
+	w: F64
+	h: F64
+}
+
+fun SvgParseViewBox(vb: String) -> SvgViewBox {
+	if vb.Len() == 0 {
+		return SvgViewBox{ ok: false; w: 24.0; h: 24.0 }
+	}
+	let bs = vb.Bytes()
+	let r0 = SvgReadNum(bs, 0)
+	let r1 = SvgReadNum(bs, r0.next)
+	let r2 = SvgReadNum(bs, r1.next)
+	let r3 = SvgReadNum(bs, r2.next)
+	if r0.ok && r1.ok && r2.ok && r3.ok && r2.val > 0.0 && r3.val > 0.0 {
+		return SvgViewBox{ ok: true; w: r2.val; h: r3.val }
+	}
+	SvgViewBox{ ok: false; w: 24.0; h: 24.0 }
+}
+
+fun SvgMatchTagName(bs: Slice[U8], pos: I64, name: String) -> Bool {
+	let nbs = name.Bytes()
+	let nlen = nbs.Len()
+	if pos + nlen > bs.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < nlen {
+		if AsciiLowerByte(bs[pos + i]) != AsciiLowerByte(nbs[i]) {
+			return false
+		}
+		i += 1
+	}
+	if pos + nlen < bs.Len() {
+		let after = bs[pos + nlen]
+		if !SvgIsSpace(after) && after != 62u8 && after != 47u8 { // '>' '/'
+			return false
+		}
+	}
+	true
+}
+
+// --- Public SVG sprite sheet parser & lookup ---
+
+pub fun ParseSvgSprites(url: String, rawSvg: Slice[U8]) -> SvgSpriteSheet {
+	let symbols: List[SvgSymbol] = []
+	let n = rawSvg.Len()
+	var i: I64 = 0
+	for i < n {
+		if rawSvg[i] != 60u8 { // '<'
+			i += 1
+			continue
+		}
+		if SvgMatchTagName(rawSvg, i + 1, "symbol") {
+			let attrStart = i + 7
+			var gt = attrStart
+			var inQ: U8 = 0u8
+			for gt < n {
+				let c = rawSvg[gt]
+				if inQ != 0u8 {
+					if c == inQ { inQ = 0u8 }
+				} else if c == 34u8 || c == 39u8 {
+					inQ = c
+				} else if c == 62u8 { // '>'
+					break
+				}
+				gt += 1
+			}
+			if gt >= n {
+				break
+			}
+			let selfClose = gt > attrStart && rawSvg[gt - 1] == 47u8
+			let attrs = SvgParseTagAttrs(rawSvg, attrStart, gt)
+			let id = SvgFindAttr(attrs, "id")
+			let vbStr = SvgFindAttr(attrs, "viewBox")
+			let vb = SvgParseViewBox(vbStr)
+			let vbW = vb.w
+			let vbH = vb.h
+
+			if selfClose {
+				if id.Len() > 0 {
+					symbols.Push(SvgSymbol{ id: id; viewBoxW: vbW; viewBoxH: vbH; markup: "" })
+				}
+				i = gt + 1
+				continue
+			}
+
+			let bodyStart = gt + 1
+			var scan = bodyStart
+			var depth = 1
+			var bodyEnd = n
+			for scan < n && depth > 0 {
+				if rawSvg[scan] == 60u8 {
+					if scan + 1 < n && rawSvg[scan + 1] == 47u8 && SvgMatchTagName(rawSvg, scan + 2, "symbol") {
+						depth -= 1
+						if depth == 0 {
+							bodyEnd = scan
+							var closeGt = scan + 8
+							for closeGt < n && rawSvg[closeGt] != 62u8 {
+								closeGt += 1
+							}
+							scan = if closeGt < n { closeGt + 1 } else { n }
+							break
+						}
+					} else if SvgMatchTagName(rawSvg, scan + 1, "symbol") {
+						// Check if nested symbol is self-closing
+						var subGt = scan + 7
+						var sq: U8 = 0u8
+						for subGt < n {
+							let sc = rawSvg[subGt]
+							if sq != 0u8 {
+								if sc == sq { sq = 0u8 }
+							} else if sc == 34u8 || sc == 39u8 {
+								sq = sc
+							} else if sc == 62u8 {
+								break
+							}
+							subGt += 1
+						}
+						if subGt > scan + 7 && subGt < n && rawSvg[subGt - 1] != 47u8 {
+							depth += 1
+						}
+						scan = if subGt < n { subGt + 1 } else { n }
+						continue
+					}
+				}
+				scan += 1
+			}
+			if id.Len() > 0 {
+				symbols.Push(SvgSymbol{
+					id: id
+					viewBoxW: vbW
+					viewBoxH: vbH
+					markup: SvgSliceStr(rawSvg, bodyStart, bodyEnd)
+				})
+			}
+			i = scan
+			continue
+		}
+		i += 1
+	}
+	SvgSpriteSheet{ url: url; symbols: symbols }
+}
+
+fun SvgStrEndsWith(s: String, suffix: String) -> Bool {
+	let sb = s.Bytes()
+	let xb = suffix.Bytes()
+	if xb.Len() == 0 || xb.Len() > sb.Len() {
+		return false
+	}
+	let off = sb.Len() - xb.Len()
+	var i: I64 = 0
+	for i < xb.Len() {
+		if sb[off + i] != xb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+pub fun LookupSvgSymbol(sheets: List[SvgSpriteSheet], spriteUrl: String, symId: String) -> ?SvgSymbol {
+	if symId.Len() == 0 {
+		return .None
+	}
+	if spriteUrl.Len() > 0 {
+		var i: I64 = 0
+		for i < sheets.Len() {
+			let sh = sheets[i]
+			if sh.url == spriteUrl || SvgStrEndsWith(sh.url, spriteUrl) || SvgStrEndsWith(spriteUrl, sh.url) {
+				var j: I64 = 0
+				for j < sh.symbols.Len() {
+					if sh.symbols[j].id == symId {
+						return .Some(sh.symbols[j])
+					}
+					j += 1
+				}
+			}
+			i += 1
+		}
+	}
+	var i: I64 = 0
+	for i < sheets.Len() {
+		let sh = sheets[i]
+		var j: I64 = 0
+		for j < sh.symbols.Len() {
+			if sh.symbols[j].id == symId {
+				return .Some(sh.symbols[j])
+			}
+			j += 1
+		}
+		i += 1
+	}
+	.None
+}
+
+// --- Bezier / Elliptical arc flattening ---
+
+fun SvgFlattenCubic(pts: List[SvgPt], x0: F64, y0: F64, x1: F64, y1: F64, x2: F64, y2: F64, x3: F64, y3: F64, segs: I32) {
+	var i: I32 = 1i32
+	for i <= segs {
+		let t = (i as F64) / (segs as F64)
+		let u = 1.0 - t
+		let u2 = u * u
+		let t2 = t * t
+		let px = u2 * u * x0 + 3.0 * u2 * t * x1 + 3.0 * u * t2 * x2 + t2 * t * x3
+		let py = u2 * u * y0 + 3.0 * u2 * t * y1 + 3.0 * u * t2 * y2 + t2 * t * y3
+		pts.Push(SvgPt{ x: px; y: py })
+		i += 1i32
+	}
+}
+
+fun SvgFlattenQuad(pts: List[SvgPt], x0: F64, y0: F64, x1: F64, y1: F64, x2: F64, y2: F64, segs: I32) {
+	var i: I32 = 1i32
+	for i <= segs {
+		let t = (i as F64) / (segs as F64)
+		let u = 1.0 - t
+		let px = u * u * x0 + 2.0 * u * t * x1 + t * t * x2
+		let py = u * u * y0 + 2.0 * u * t * y1 + t * t * y2
+		pts.Push(SvgPt{ x: px; y: py })
+		i += 1i32
+	}
+}
+
+fun SvgFlattenArc(pts: List[SvgPt], x1: F64, y1: F64, rxIn: F64, ryIn: F64, xAxisRotDeg: F64, largeArc: Bool, sweep: Bool, x2: F64, y2: F64) {
+	// SVG 1.1 Appendix F.6.5 endpoint-to-center parameterization
+	if SvgAbs(x2 - x1) < 1e-9 && SvgAbs(y2 - y1) < 1e-9 {
+		return
+	}
+	var rx = SvgAbs(rxIn)
+	var ry = SvgAbs(ryIn)
+	if rx < 1e-9 || ry < 1e-9 {
+		pts.Push(SvgPt{ x: x2; y: y2 })
+		return
+	}
+	let phi = xAxisRotDeg * SVG_PI / 180.0
+	let cosPhi = SvgCos(phi)
+	let sinPhi = SvgSin(phi)
+
+	let dx = (x1 - x2) * 0.5
+	let dy = (y1 - y2) * 0.5
+	let x1p = cosPhi * dx + sinPhi * dy
+	let y1p = -sinPhi * dx + cosPhi * dy
+
+	// Scale up radii if too small
+	let rxSq0 = rx * rx
+	let rySq0 = ry * ry
+	let x1pSq = x1p * x1p
+	let y1pSq = y1p * y1p
+	let lam = x1pSq / rxSq0 + y1pSq / rySq0
+	if lam > 1.0 {
+		let s = SvgSqrt(lam)
+		rx = rx * s
+		ry = ry * s
+	}
+
+	let rxSq = rx * rx
+	let rySq = ry * ry
+	let num = SvgMax(0.0, rxSq * rySq - rxSq * y1pSq - rySq * x1pSq)
+	let den = rxSq * y1pSq + rySq * x1pSq
+	var coef = 0.0
+	if den > 1e-12 {
+		coef = SvgSqrt(num / den)
+	}
+	if largeArc == sweep {
+		coef = -coef
+	}
+	let cxp = coef * (rx * y1p) / ry
+	let cyp = coef * (-ry * x1p) / rx
+
+	let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5
+	let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5
+
+	let ux = (x1p - cxp) / rx
+	let uy = (y1p - cyp) / ry
+	let vx = (-x1p - cxp) / rx
+	let vy = (-y1p - cyp) / ry
+
+	let uLen = SvgSqrt(ux * ux + uy * uy)
+	let theta1 = SvgAtan2(uy, ux)
+
+	let vLen = SvgSqrt(vx * vx + vy * vy)
+	let dot = ux * vx + uy * vy
+	var dTheta = 0.0
+	if uLen > 1e-12 && vLen > 1e-12 {
+		dTheta = SvgAcos(SvgClampF(dot / (uLen * vLen), -1.0, 1.0))
+		if ux * vy - uy * vx < 0.0 {
+			dTheta = -dTheta
+		}
+	}
+	if !sweep && dTheta > 0.0 {
+		dTheta = dTheta - SVG_TWO_PI
+	} else if sweep && dTheta < 0.0 {
+		dTheta = dTheta + SVG_TWO_PI
+	}
+
+	var segs = SvgCeil(SvgAbs(dTheta) / (SVG_PI / 12.0))
+	if segs < 4i32 { segs = 4i32 }
+	if segs > 48i32 { segs = 48i32 }
+	var i: I32 = 1i32
+	for i <= segs {
+		let a = theta1 + dTheta * ((i as F64) / (segs as F64))
+		let ca = SvgCos(a) * rx
+		let sa = SvgSin(a) * ry
+		let px = cosPhi * ca - sinPhi * sa + cx
+		let py = sinPhi * ca + cosPhi * sa + cy
+		pts.Push(SvgPt{ x: px; y: py })
+		i += 1i32
+	}
+}
+
+// --- Full SVG path `d` parser ---
+
+fun SvgParsePathD(d: String) -> List[SvgSubpath] {
+	let subpaths: List[SvgSubpath] = []
+	let bs = d.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	var cmd: U8 = 0u8
+	var curX = 0.0
+	var curY = 0.0
+	var startX = 0.0
+	var startY = 0.0
+	var lastCpx = 0.0
+	var lastCpy = 0.0
+	var prevCmd: U8 = 0u8
+	var hasCur = false
+	var curPts: List[SvgPt] = []
+
+	for i < n {
+		for i < n && SvgIsSep(bs[i]) {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		if SvgIsAlpha(bs[i]) {
+			cmd = bs[i]
+			i += 1
+		} else if cmd == 0u8 {
+			i += 1
+			continue
+		}
+
+		if cmd == 90u8 || cmd == 122u8 { // 'Z' / 'z'
+			if hasCur && curPts.Len() > 0 {
+				subpaths.Push(SvgSubpath{ pts: curPts; closed: true })
+				curPts = []
+				hasCur = false
+			}
+			curX = startX
+			curY = startY
+			prevCmd = cmd
+			cmd = 0u8
+			continue
+		}
+
+		if cmd == 77u8 || cmd == 109u8 { // 'M' / 'm'
+			let rx = SvgReadNum(bs, i)
+			let ry = SvgReadNum(bs, rx.next)
+			if !rx.ok || !ry.ok {
+				break
+			}
+			i = ry.next
+			if hasCur && curPts.Len() > 0 {
+				subpaths.Push(SvgSubpath{ pts: curPts; closed: false })
+				curPts = []
+			}
+			let nx = if cmd == 109u8 { curX + rx.val } else { rx.val }
+			let ny = if cmd == 109u8 { curY + ry.val } else { ry.val }
+			curX = nx
+			curY = ny
+			startX = nx
+			startY = ny
+			curPts.Push(SvgPt{ x: nx; y: ny })
+			hasCur = true
+			prevCmd = cmd
+			// Implicit subsequent coordinates after M/m are L/l
+			cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+			continue
+		}
+
+		if cmd == 76u8 || cmd == 108u8 { // 'L' / 'l'
+			let rx = SvgReadNum(bs, i)
+			let ry = SvgReadNum(bs, rx.next)
+			if !rx.ok || !ry.ok {
+				break
+			}
+			i = ry.next
+			let nx = if cmd == 108u8 { curX + rx.val } else { rx.val }
+			let ny = if cmd == 108u8 { curY + ry.val } else { ry.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			curPts.Push(SvgPt{ x: nx; y: ny })
+			curX = nx
+			curY = ny
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 72u8 || cmd == 104u8 { // 'H' / 'h'
+			let rx = SvgReadNum(bs, i)
+			if !rx.ok {
+				break
+			}
+			i = rx.next
+			let nx = if cmd == 104u8 { curX + rx.val } else { rx.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			curPts.Push(SvgPt{ x: nx; y: curY })
+			curX = nx
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 86u8 || cmd == 118u8 { // 'V' / 'v'
+			let ry = SvgReadNum(bs, i)
+			if !ry.ok {
+				break
+			}
+			i = ry.next
+			let ny = if cmd == 118u8 { curY + ry.val } else { ry.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			curPts.Push(SvgPt{ x: curX; y: ny })
+			curY = ny
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 67u8 || cmd == 99u8 { // 'C' / 'c'
+			let r1 = SvgReadNum(bs, i)
+			let r2 = SvgReadNum(bs, r1.next)
+			let r3 = SvgReadNum(bs, r2.next)
+			let r4 = SvgReadNum(bs, r3.next)
+			let r5 = SvgReadNum(bs, r4.next)
+			let r6 = SvgReadNum(bs, r5.next)
+			if !r1.ok || !r2.ok || !r3.ok || !r4.ok || !r5.ok || !r6.ok {
+				break
+			}
+			i = r6.next
+			let rel = cmd == 99u8
+			let x1 = if rel { curX + r1.val } else { r1.val }
+			let y1 = if rel { curY + r2.val } else { r2.val }
+			let x2 = if rel { curX + r3.val } else { r3.val }
+			let y2 = if rel { curY + r4.val } else { r4.val }
+			let x3 = if rel { curX + r5.val } else { r5.val }
+			let y3 = if rel { curY + r6.val } else { r6.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			SvgFlattenCubic(curPts, curX, curY, x1, y1, x2, y2, x3, y3, 10i32)
+			lastCpx = x2
+			lastCpy = y2
+			curX = x3
+			curY = y3
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 83u8 || cmd == 115u8 { // 'S' / 's'
+			let r1 = SvgReadNum(bs, i)
+			let r2 = SvgReadNum(bs, r1.next)
+			let r3 = SvgReadNum(bs, r2.next)
+			let r4 = SvgReadNum(bs, r3.next)
+			if !r1.ok || !r2.ok || !r3.ok || !r4.ok {
+				break
+			}
+			i = r4.next
+			let rel = cmd == 115u8
+			var x1 = curX
+			var y1 = curY
+			if prevCmd == 67u8 || prevCmd == 99u8 || prevCmd == 83u8 || prevCmd == 115u8 {
+				x1 = 2.0 * curX - lastCpx
+				y1 = 2.0 * curY - lastCpy
+			}
+			let x2 = if rel { curX + r1.val } else { r1.val }
+			let y2 = if rel { curY + r2.val } else { r2.val }
+			let x3 = if rel { curX + r3.val } else { r3.val }
+			let y3 = if rel { curY + r4.val } else { r4.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			SvgFlattenCubic(curPts, curX, curY, x1, y1, x2, y2, x3, y3, 10i32)
+			lastCpx = x2
+			lastCpy = y2
+			curX = x3
+			curY = y3
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 81u8 || cmd == 113u8 { // 'Q' / 'q'
+			let r1 = SvgReadNum(bs, i)
+			let r2 = SvgReadNum(bs, r1.next)
+			let r3 = SvgReadNum(bs, r2.next)
+			let r4 = SvgReadNum(bs, r3.next)
+			if !r1.ok || !r2.ok || !r3.ok || !r4.ok {
+				break
+			}
+			i = r4.next
+			let rel = cmd == 113u8
+			let x1 = if rel { curX + r1.val } else { r1.val }
+			let y1 = if rel { curY + r2.val } else { r2.val }
+			let x2 = if rel { curX + r3.val } else { r3.val }
+			let y2 = if rel { curY + r4.val } else { r4.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			SvgFlattenQuad(curPts, curX, curY, x1, y1, x2, y2, 8i32)
+			lastCpx = x1
+			lastCpy = y1
+			curX = x2
+			curY = y2
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 84u8 || cmd == 116u8 { // 'T' / 't'
+			let r1 = SvgReadNum(bs, i)
+			let r2 = SvgReadNum(bs, r1.next)
+			if !r1.ok || !r2.ok {
+				break
+			}
+			i = r2.next
+			let rel = cmd == 116u8
+			var x1 = curX
+			var y1 = curY
+			if prevCmd == 81u8 || prevCmd == 113u8 || prevCmd == 84u8 || prevCmd == 116u8 {
+				x1 = 2.0 * curX - lastCpx
+				y1 = 2.0 * curY - lastCpy
+			}
+			let x2 = if rel { curX + r1.val } else { r1.val }
+			let y2 = if rel { curY + r2.val } else { r2.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			SvgFlattenQuad(curPts, curX, curY, x1, y1, x2, y2, 8i32)
+			lastCpx = x1
+			lastCpy = y1
+			curX = x2
+			curY = y2
+			prevCmd = cmd
+			continue
+		}
+
+		if cmd == 65u8 || cmd == 97u8 { // 'A' / 'a'
+			let rRx = SvgReadNum(bs, i)
+			let rRy = SvgReadNum(bs, rRx.next)
+			let rRot = SvgReadNum(bs, rRy.next)
+			let rLa = SvgReadFlag(bs, rRot.next)
+			let rSw = SvgReadFlag(bs, rLa.next)
+			let rX = SvgReadNum(bs, rSw.next)
+			let rY = SvgReadNum(bs, rX.next)
+			if !rRx.ok || !rRy.ok || !rRot.ok || !rLa.ok || !rSw.ok || !rX.ok || !rY.ok {
+				break
+			}
+			i = rY.next
+			let nx = if cmd == 97u8 { curX + rX.val } else { rX.val }
+			let ny = if cmd == 97u8 { curY + rY.val } else { rY.val }
+			if !hasCur {
+				curPts.Push(SvgPt{ x: curX; y: curY })
+				hasCur = true
+			}
+			SvgFlattenArc(curPts, curX, curY, rRx.val, rRy.val, rRot.val, rLa.val != 0.0, rSw.val != 0.0, nx, ny)
+			curX = nx
+			curY = ny
+			prevCmd = cmd
+			continue
+		}
+
+		// Unknown command: stop advancing on this token
+		cmd = 0u8
+	}
+
+	if hasCur && curPts.Len() > 0 {
+		subpaths.Push(SvgSubpath{ pts: curPts; closed: false })
+	}
+	subpaths
+}
+
+fun SvgParsePointsAttr(raw: String, closed: Bool) -> List[SvgSubpath] {
+	let subpaths: List[SvgSubpath] = []
+	let pts: List[SvgPt] = []
+	let bs = raw.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let rx = SvgReadNum(bs, i)
+		if !rx.ok { break }
+		let ry = SvgReadNum(bs, rx.next)
+		if !ry.ok { break }
+		pts.Push(SvgPt{ x: rx.val; y: ry.val })
+		i = ry.next
+	}
+	if pts.Len() > 0 {
+		subpaths.Push(SvgSubpath{ pts: pts; closed: closed })
+	}
+	subpaths
+}
+
+fun SvgBuildEllipse(cx: F64, cy: F64, rx: F64, ry: F64) -> List[SvgSubpath] {
+	let subpaths: List[SvgSubpath] = []
+	if rx <= 0.0 || ry <= 0.0 {
+		return subpaths
+	}
+	let pts: List[SvgPt] = []
+	let segs: I32 = 32i32
+	var i: I32 = 0i32
+	for i < segs {
+		let a = SVG_TWO_PI * ((i as F64) / (segs as F64))
+		pts.Push(SvgPt{ x: cx + SvgCos(a) * rx; y: cy + SvgSin(a) * ry })
+		i += 1i32
+	}
+	subpaths.Push(SvgSubpath{ pts: pts; closed: true })
+	subpaths
+}
+
+fun SvgBuildRect(x: F64, y: F64, w: F64, h: F64, rxIn: F64, ryIn: F64) -> List[SvgSubpath] {
+	let subpaths: List[SvgSubpath] = []
+	if w <= 0.0 || h <= 0.0 {
+		return subpaths
+	}
+	var rx = SvgAbs(rxIn)
+	var ry = SvgAbs(ryIn)
+	if rx <= 0.0 && ry > 0.0 { rx = ry }
+	if ry <= 0.0 && rx > 0.0 { ry = rx }
+	rx = SvgMin(rx, w * 0.5)
+	ry = SvgMin(ry, h * 0.5)
+	let pts: List[SvgPt] = []
+	if rx < 1e-4 || ry < 1e-4 {
+		pts.Push(SvgPt{ x: x; y: y })
+		pts.Push(SvgPt{ x: x + w; y: y })
+		pts.Push(SvgPt{ x: x + w; y: y + h })
+		pts.Push(SvgPt{ x: x; y: y + h })
+		subpaths.Push(SvgSubpath{ pts: pts; closed: true })
+		return subpaths
+	}
+	let cornerSegs: I32 = 6i32
+	// Top-right corner (-90..0 deg)
+	var k: I32 = 0i32
+	for k <= cornerSegs {
+		let a = -SVG_HALF_PI + SVG_HALF_PI * ((k as F64) / (cornerSegs as F64))
+		pts.Push(SvgPt{ x: x + w - rx + SvgCos(a) * rx; y: y + ry + SvgSin(a) * ry })
+		k += 1i32
+	}
+	// Bottom-right corner (0..90 deg)
+	k = 0i32
+	for k <= cornerSegs {
+		let a = SVG_HALF_PI * ((k as F64) / (cornerSegs as F64))
+		pts.Push(SvgPt{ x: x + w - rx + SvgCos(a) * rx; y: y + h - ry + SvgSin(a) * ry })
+		k += 1i32
+	}
+	// Bottom-left corner (90..180 deg)
+	k = 0i32
+	for k <= cornerSegs {
+		let a = SVG_HALF_PI + SVG_HALF_PI * ((k as F64) / (cornerSegs as F64))
+		pts.Push(SvgPt{ x: x + rx + SvgCos(a) * rx; y: y + h - ry + SvgSin(a) * ry })
+		k += 1i32
+	}
+	// Top-left corner (180..270 deg)
+	k = 0i32
+	for k <= cornerSegs {
+		let a = SVG_PI + SVG_HALF_PI * ((k as F64) / (cornerSegs as F64))
+		pts.Push(SvgPt{ x: x + rx + SvgCos(a) * rx; y: y + ry + SvgSin(a) * ry })
+		k += 1i32
+	}
+	subpaths.Push(SvgSubpath{ pts: pts; closed: true })
+	subpaths
+}
+
+// --- Anti-aliased fill & capsule stroke rasterizers ---
+
+fun SvgTransformSubpaths(src: List[SvgSubpath], offX: F64, offY: F64, scale: F64) -> List[SvgSubpath] {
+	let out: List[SvgSubpath] = []
+	var i: I64 = 0
+	for i < src.Len() {
+		let sp = src[i]
+		let npts: List[SvgPt] = []
+		var j: I64 = 0
+		for j < sp.pts.Len() {
+			npts.Push(SvgPt{
+				x: offX + sp.pts[j].x * scale
+				y: offY + sp.pts[j].y * scale
+			})
+			j += 1
+		}
+		out.Push(SvgSubpath{ pts: npts; closed: sp.closed })
+		i += 1
+	}
+	out
+}
+
+fun SvgRasterFill(buf: *U32, stride: I32, subpaths: List[SvgSubpath], rgb: U32, clipX0: I32, clipX1: I32, clipY0: I32, clipY1: I32) {
+	if subpaths.Len() == 0 {
+		return
+	}
+	var minY = 1e12
+	var maxY = -1e12
+	var minX = 1e12
+	var maxX = -1e12
+	var si: I64 = 0
+	for si < subpaths.Len() {
+		let pts = subpaths[si].pts
+		var pi: I64 = 0
+		for pi < pts.Len() {
+			let p = pts[pi]
+			if p.x < minX { minX = p.x }
+			if p.x > maxX { maxX = p.x }
+			if p.y < minY { minY = p.y }
+			if p.y > maxY { maxY = p.y }
+			pi += 1
+		}
+		si += 1
+	}
+	var x0 = SvgFloor(minX) - 1i32
+	var x1 = SvgCeil(maxX) + 1i32
+	var y0 = SvgFloor(minY)
+	var y1 = SvgCeil(maxY)
+	if x0 < clipX0 { x0 = clipX0 }
+	if x1 > clipX1 { x1 = clipX1 }
+	if y0 < clipY0 { y0 = clipY0 }
+	if y1 > clipY1 { y1 = clipY1 }
+	let bw = x1 - x0
+	if bw <= 0i32 || y1 <= y0 {
+		return
+	}
+
+	let rowCov: List[I32] = []
+	var ri: I32 = 0i32
+	for ri < bw {
+		rowCov.Push(0i32)
+		ri += 1i32
+	}
+
+	var py = y0
+	for py < y1 {
+		var zi: I32 = 0i32
+		for zi < bw {
+			rowCov[zi as I64] = 0i32
+			zi += 1i32
+		}
+
+		// 4 vertical sub-scanlines for smooth nonzero-winding AA fill
+		var sub: I32 = 0i32
+		for sub < 4i32 {
+			let sy = (py as F64) + ((sub as F64) + 0.5) * 0.25
+			let xs: List[SvgCrossing] = []
+			var s2: I64 = 0
+			for s2 < subpaths.Len() {
+				let pts = subpaths[s2].pts
+				let cnt = pts.Len()
+				if cnt >= 2 {
+					var k: I64 = 0
+					for k < cnt {
+						let p0 = pts[k]
+						let p1 = pts[(k + 1) % cnt]
+						let yA = p0.y
+						let yB = p1.y
+						if (yA <= sy && yB > sy) || (yB <= sy && yA > sy) {
+							let t = (sy - yA) / (yB - yA)
+							let ix = p0.x + t * (p1.x - p0.x)
+							let dir: I32 = if yB > yA { 1i32 } else { -1i32 }
+							xs.Push(SvgCrossing{ x: ix; dir: dir })
+						}
+						k += 1
+					}
+				}
+				s2 += 1
+			}
+
+			// Insertion sort crossings by x (tiny per-row count)
+			var a: I64 = 1
+			for a < xs.Len() {
+				let key = xs[a]
+				var b = a - 1
+				for b >= 0 && xs[b].x > key.x {
+					xs[b + 1] = xs[b]
+					b -= 1
+				}
+				xs[b + 1] = key
+				a += 1
+			}
+
+			var winding: I32 = 0i32
+			var ci: I64 = 0
+			for ci + 1 < xs.Len() {
+				winding += xs[ci].dir
+				if winding != 0i32 {
+					let spanL = xs[ci].x
+					let spanR = xs[ci + 1].x
+					if spanR > spanL {
+						var px0 = SvgFloor(spanL)
+						var px1 = SvgFloor(spanR)
+						if px0 < x0 { px0 = x0 }
+						if px1 >= x1 { px1 = x1 - 1i32 }
+						var px = px0
+						for px <= px1 {
+							let pl = SvgMax(spanL, px as F64)
+							let pr = SvgMin(spanR, (px + 1i32) as F64)
+							if pr > pl {
+								let add = ((pr - pl) * 63.75 + 0.5) as I32
+								let idx = (px - x0) as I64
+								rowCov[idx] = rowCov[idx] + add
+							}
+							px += 1i32
+						}
+					}
+				}
+				ci += 1
+			}
+			sub += 1i32
+		}
+
+		var px = x0
+		for px < x1 {
+			var cv = rowCov[(px - x0) as I64]
+			if cv > 0i32 {
+				if cv > 255i32 { cv = 255i32 }
+				SvgBlendPx(buf, stride, px, py, rgb, cv as U8, clipX0, clipX1, clipY0, clipY1)
+			}
+			px += 1i32
+		}
+		py += 1i32
+	}
+}
+
+fun SvgRasterStroke(buf: *U32, stride: I32, subpaths: List[SvgSubpath], rgb: U32, strokePx: F64, clipX0: I32, clipX1: I32, clipY0: I32, clipY1: I32) {
+	if subpaths.Len() == 0 {
+		return
+	}
+	let rad = SvgMax(0.45, strokePx * 0.5)
+	let pad = rad + 1.25
+
+	var minX = 1e12
+	var maxX = -1e12
+	var minY = 1e12
+	var maxY = -1e12
+	var si: I64 = 0
+	for si < subpaths.Len() {
+		let pts = subpaths[si].pts
+		var pi: I64 = 0
+		for pi < pts.Len() {
+			let p = pts[pi]
+			if p.x < minX { minX = p.x }
+			if p.x > maxX { maxX = p.x }
+			if p.y < minY { minY = p.y }
+			if p.y > maxY { maxY = p.y }
+			pi += 1
+		}
+		si += 1
+	}
+
+	var bx0 = SvgFloor(minX - pad)
+	var bx1 = SvgCeil(maxX + pad)
+	var by0 = SvgFloor(minY - pad)
+	var by1 = SvgCeil(maxY + pad)
+	if bx0 < clipX0 { bx0 = clipX0 }
+	if bx1 > clipX1 { bx1 = clipX1 }
+	if by0 < clipY0 { by0 = clipY0 }
+	if by1 > clipY1 { by1 = clipY1 }
+	let bw = bx1 - bx0
+	let bh = by1 - by0
+	if bw <= 0i32 || bh <= 0i32 {
+		return
+	}
+
+	// Use max-coverage buffer up to 160x160 so rounded joins/caps never double-darken
+	let useCovBuf = bw <= 160i32 && bh <= 160i32
+	let covBuf: List[U8] = []
+	if useCovBuf {
+		let total = (bw as I64) * (bh as I64)
+		var ci: I64 = 0
+		for ci < total {
+			covBuf.Push(0u8)
+			ci += 1
+		}
+	}
+
+	si = 0
+	for si < subpaths.Len() {
+		let sp = subpaths[si]
+		let cnt = sp.pts.Len()
+		if cnt == 1 {
+			// Single dot (circle cap)
+			let p = sp.pts[0]
+			var sy0 = SvgFloor(p.y - pad)
+			var sy1 = SvgCeil(p.y + pad)
+			var sx0 = SvgFloor(p.x - pad)
+			var sx1 = SvgCeil(p.x + pad)
+			if sx0 < bx0 { sx0 = bx0 }
+			if sx1 > bx1 { sx1 = bx1 }
+			if sy0 < by0 { sy0 = by0 }
+			if sy1 > by1 { sy1 = by1 }
+			var py = sy0
+			for py < sy1 {
+				let cy = (py as F64) + 0.5
+				var px = sx0
+				for px < sx1 {
+					let cx = (px as F64) + 0.5
+					let dist = SvgSqrt((cx - p.x) * (cx - p.x) + (cy - p.y) * (cy - p.y)) - rad
+					let cov = SvgClampF(0.5 - dist, 0.0, 1.0)
+					if cov > 0.002 {
+						let a = (cov * 255.0 + 0.5) as U8
+						if useCovBuf {
+							let idx = ((py - by0) * bw + (px - bx0)) as I64
+							if a > covBuf[idx] { covBuf[idx] = a }
+						} else {
+							SvgBlendPx(buf, stride, px, py, rgb, a, clipX0, clipX1, clipY0, clipY1)
+						}
+					}
+					px += 1i32
+				}
+				py += 1i32
+			}
+		} else if cnt >= 2 {
+			let segCount = if sp.closed { cnt } else { cnt - 1 }
+			var k: I64 = 0
+			for k < segCount {
+				let p0 = sp.pts[k]
+				let p1 = sp.pts[(k + 1) % cnt]
+				let dx = p1.x - p0.x
+				let dy = p1.y - p0.y
+				let lenSq = dx * dx + dy * dy
+
+				var sx0 = SvgFloor(SvgMin(p0.x, p1.x) - pad)
+				var sx1 = SvgCeil(SvgMax(p0.x, p1.x) + pad)
+				var sy0 = SvgFloor(SvgMin(p0.y, p1.y) - pad)
+				var sy1 = SvgCeil(SvgMax(p0.y, p1.y) + pad)
+				if sx0 < bx0 { sx0 = bx0 }
+				if sx1 > bx1 { sx1 = bx1 }
+				if sy0 < by0 { sy0 = by0 }
+				if sy1 > by1 { sy1 = by1 }
+
+				var py = sy0
+				for py < sy1 {
+					let cy = (py as F64) + 0.5
+					var px = sx0
+					for px < sx1 {
+						let cx = (px as F64) + 0.5
+						var qx = p0.x
+						var qy = p0.y
+						if lenSq > 1e-12 {
+							let t = SvgClampF(((cx - p0.x) * dx + (cy - p0.y) * dy) / lenSq, 0.0, 1.0)
+							qx = p0.x + t * dx
+							qy = p0.y + t * dy
+						}
+						let dist = SvgSqrt((cx - qx) * (cx - qx) + (cy - qy) * (cy - qy)) - rad
+						let cov = SvgClampF(0.5 - dist, 0.0, 1.0)
+						if cov > 0.002 {
+							let a = (cov * 255.0 + 0.5) as U8
+							if useCovBuf {
+								let idx = ((py - by0) * bw + (px - bx0)) as I64
+								if a > covBuf[idx] { covBuf[idx] = a }
+							} else {
+								SvgBlendPx(buf, stride, px, py, rgb, a, clipX0, clipX1, clipY0, clipY1)
+							}
+						}
+						px += 1i32
+					}
+					py += 1i32
+				}
+				k += 1
+			}
+		}
+		si += 1
+	}
+
+	if useCovBuf {
+		var py = by0
+		for py < by1 {
+			let rowOff = ((py - by0) * bw) as I64
+			var px = bx0
+			for px < bx1 {
+				let a = covBuf[rowOff + ((px - bx0) as I64)]
+				if a > 0u8 {
+					SvgBlendPx(buf, stride, px, py, rgb, a, clipX0, clipX1, clipY0, clipY1)
+				}
+				px += 1i32
+			}
+			py += 1i32
+		}
+	}
+}
+
+fun SvgMergeStyle(parent: SvgStyleState, attrs: List[SvgAttr], currentColor: U32) -> SvgStyleState {
+	var st = parent
+	let fillRaw = SvgFindAttr(attrs, "fill")
+	if fillRaw.Len() > 0 {
+		let p = SvgParseColor(fillRaw, currentColor)
+		if p.specified {
+			st.fillSpecified = true
+			st.fillNone = p.isNone
+			st.fillRgb = p.rgb
+		}
+	}
+	let strokeRaw = SvgFindAttr(attrs, "stroke")
+	if strokeRaw.Len() > 0 {
+		let p = SvgParseColor(strokeRaw, currentColor)
+		if p.specified {
+			st.strokeSpecified = true
+			st.strokeNone = p.isNone
+			st.strokeRgb = p.rgb
+		}
+	}
+	let swRaw = SvgFindAttr(attrs, "stroke-width")
+	if swRaw.Len() > 0 {
+		let v = SvgParseSimpleF64(swRaw, st.strokeWidth)
+		if v >= 0.0 {
+			st.strokeWidth = v
+		}
+	}
+	st
+}
+
+// --- Public SVG markup renderer ---
+
+pub fun RenderSvgMarkupClip(
+	buf: *U32,
+	stride: I32,
+	dx: I32,
+	dy: I32,
+	dw: I32,
+	dh: I32,
+	viewW: F64,
+	viewH: F64,
+	markup: String,
+	currentColor: U32,
+	defaultStrokeW: F64,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if dw <= 0i32 || dh <= 0i32 || viewW <= 0.0 || viewH <= 0.0 || markup.Len() == 0 {
+		return
+	}
+	let sx = (dw as F64) / viewW
+	let sy = (dh as F64) / viewH
+	let scale = SvgMin(sx, sy)
+	let offX = (dx as F64) + ((dw as F64) - viewW * scale) * 0.5
+	let offY = (dy as F64) + ((dh as F64) - viewH * scale) * 0.5
+
+	let baseStyle = SvgStyleState{
+		fillSpecified: true
+		fillNone: true
+		fillRgb: 0u32
+		strokeSpecified: true
+		strokeNone: false
+		strokeRgb: currentColor & 0x00FFFFFFu32
+		strokeWidth: if defaultStrokeW > 0.0 { defaultStrokeW } else { 2.0 }
+	}
+	let styleStack: List[SvgStyleState] = [baseStyle]
+
+	let bs = markup.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if bs[i] != 60u8 { // '<'
+			i += 1
+			continue
+		}
+		// Skip comments
+		if i + 3 < n && bs[i + 1] == 33u8 && bs[i + 2] == 45u8 && bs[i + 3] == 45u8 {
+			i += 4
+			for i + 2 < n {
+				if bs[i] == 45u8 && bs[i + 1] == 45u8 && bs[i + 2] == 62u8 {
+					i += 3
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		// Closing tag (handle </g>)
+		if i + 1 < n && bs[i + 1] == 47u8 {
+			if SvgMatchTagName(bs, i + 2, "g") && styleStack.Len() > 1 {
+				_ = styleStack.Pop()
+			}
+			for i < n && bs[i] != 62u8 {
+				i += 1
+			}
+			i += 1
+			continue
+		}
+
+		let nameStart = i + 1
+		var nameEnd = nameStart
+		for nameEnd < n && !SvgIsSpace(bs[nameEnd]) && bs[nameEnd] != 62u8 && bs[nameEnd] != 47u8 {
+			nameEnd += 1
+		}
+		let tagName = SvgSliceStr(bs, nameStart, nameEnd)
+		var gt = nameEnd
+		var inQ: U8 = 0u8
+		for gt < n {
+			let c = bs[gt]
+			if inQ != 0u8 {
+				if c == inQ { inQ = 0u8 }
+			} else if c == 34u8 || c == 39u8 {
+				inQ = c
+			} else if c == 62u8 {
+				break
+			}
+			gt += 1
+		}
+		if gt >= n {
+			break
+		}
+		let selfClose = gt > nameEnd && bs[gt - 1] == 47u8
+		let attrs = SvgParseTagAttrs(bs, nameEnd, gt)
+		let curStyle = styleStack[styleStack.Len() - 1]
+		let elemStyle = SvgMergeStyle(curStyle, attrs, currentColor)
+
+		if StrEqCI(tagName, "g") {
+			if !selfClose {
+				styleStack.Push(elemStyle)
+			}
+			i = gt + 1
+			continue
+		}
+
+		var rawSubpaths: List[SvgSubpath] = []
+		if StrEqCI(tagName, "path") {
+			let d = SvgFindAttr(attrs, "d")
+			if d.Len() > 0 {
+				rawSubpaths = SvgParsePathD(d)
+			}
+		} else if StrEqCI(tagName, "circle") {
+			let cx = SvgParseSimpleF64(SvgFindAttr(attrs, "cx"), 0.0)
+			let cy = SvgParseSimpleF64(SvgFindAttr(attrs, "cy"), 0.0)
+			let r = SvgParseSimpleF64(SvgFindAttr(attrs, "r"), 0.0)
+			rawSubpaths = SvgBuildEllipse(cx, cy, r, r)
+		} else if StrEqCI(tagName, "ellipse") {
+			let cx = SvgParseSimpleF64(SvgFindAttr(attrs, "cx"), 0.0)
+			let cy = SvgParseSimpleF64(SvgFindAttr(attrs, "cy"), 0.0)
+			let rx = SvgParseSimpleF64(SvgFindAttr(attrs, "rx"), 0.0)
+			let ry = SvgParseSimpleF64(SvgFindAttr(attrs, "ry"), 0.0)
+			rawSubpaths = SvgBuildEllipse(cx, cy, rx, ry)
+		} else if StrEqCI(tagName, "rect") {
+			let x = SvgParseSimpleF64(SvgFindAttr(attrs, "x"), 0.0)
+			let y = SvgParseSimpleF64(SvgFindAttr(attrs, "y"), 0.0)
+			let w = SvgParseSimpleF64(SvgFindAttr(attrs, "width"), 0.0)
+			let h = SvgParseSimpleF64(SvgFindAttr(attrs, "height"), 0.0)
+			let rx = SvgParseSimpleF64(SvgFindAttr(attrs, "rx"), 0.0)
+			let ry = SvgParseSimpleF64(SvgFindAttr(attrs, "ry"), 0.0)
+			rawSubpaths = SvgBuildRect(x, y, w, h, rx, ry)
+		} else if StrEqCI(tagName, "line") {
+			let x1 = SvgParseSimpleF64(SvgFindAttr(attrs, "x1"), 0.0)
+			let y1 = SvgParseSimpleF64(SvgFindAttr(attrs, "y1"), 0.0)
+			let x2 = SvgParseSimpleF64(SvgFindAttr(attrs, "x2"), 0.0)
+			let y2 = SvgParseSimpleF64(SvgFindAttr(attrs, "y2"), 0.0)
+			let pts: List[SvgPt] = [SvgPt{ x: x1; y: y1 }, SvgPt{ x: x2; y: y2 }]
+			rawSubpaths.Push(SvgSubpath{ pts: pts; closed: false })
+		} else if StrEqCI(tagName, "polyline") {
+			rawSubpaths = SvgParsePointsAttr(SvgFindAttr(attrs, "points"), false)
+		} else if StrEqCI(tagName, "polygon") {
+			rawSubpaths = SvgParsePointsAttr(SvgFindAttr(attrs, "points"), true)
+		}
+
+		if rawSubpaths.Len() > 0 {
+			let screenPaths = SvgTransformSubpaths(rawSubpaths, offX, offY, scale)
+			if !elemStyle.fillNone {
+				SvgRasterFill(buf, stride, screenPaths, elemStyle.fillRgb, clipX0, clipX1, clipY0, clipY1)
+			}
+			if !elemStyle.strokeNone && elemStyle.strokeWidth > 0.0 {
+				let strokePx = SvgMax(0.75, elemStyle.strokeWidth * scale)
+				SvgRasterStroke(buf, stride, screenPaths, elemStyle.strokeRgb, strokePx, clipX0, clipX1, clipY0, clipY1)
+			}
+		}
+
+		i = gt + 1
+	}
+}
