@@ -1,8 +1,12 @@
-// Self-contained 8x16 printable ASCII bitmap font (0x20..0x7E, 95 glyphs x 16 bytes)
-// and clipped XRGB8888 drawing primitives for LinOS Browser (zero kernel dependency).
+// Self-contained 8x16 printable ASCII bitmap font (0x20..0x7E, 95 glyphs x 16 bytes),
+// UTF-8 codec, bounded direct-mapped TrueType glyph cache, and hybrid anti-aliased
+// XRGB8888 drawing primitives for LinOS Browser (zero kernel dependency).
 
 pub const FONT_W: I32 = 8i32
 pub const FONT_H: I32 = 16i32
+
+const GLYPH_CACHE_SIZE: I64 = 1024
+const GLYPH_CACHE_MASK: U64 = 1023u64
 
 const FONT_DATA: Array[U8, 1520] = [
 	// 0x20 ' '
@@ -292,6 +296,269 @@ const FONT_DATA: Array[U8, 1520] = [
 	0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
 ]
 
+// --- UTF-8 Codec ---
+
+/// Decodes one UTF-8 sequence starting at `idx`.
+/// Returns `(codepoint, nextIdx)`. Invalid or truncated sequences yield `(0xFFFD, idx + 1)`.
+pub fun DecodeUtf8(bs: Slice[U8], idx: I64) -> struct(U32, I64) {
+	let n = bs.Len()
+	if idx < 0 || idx >= n {
+		return .(0xFFFDu32, idx + 1)
+	}
+	let b0 = bs[idx] as U32
+	if b0 < 0x80u32 {
+		return .(b0, idx + 1)
+	}
+	// 2-byte sequence: 0xC2..0xDF
+	if b0 >= 0xC2u32 && b0 <= 0xDFu32 {
+		if idx + 1 < n {
+			let b1 = bs[idx + 1] as U32
+			if (b1 & 0xC0u32) == 0x80u32 {
+				let cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+				return .(cp, idx + 2)
+			}
+		}
+		return .(0xFFFDu32, idx + 1)
+	}
+	// 3-byte sequence: 0xE0..0xEF
+	if b0 >= 0xE0u32 && b0 <= 0xEFu32 {
+		if idx + 2 < n {
+			let b1 = bs[idx + 1] as U32
+			let b2 = bs[idx + 2] as U32
+			if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 {
+				let cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+				if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+					return .(cp, idx + 3)
+				}
+			}
+		}
+		return .(0xFFFDu32, idx + 1)
+	}
+	// 4-byte sequence: 0xF0..0xF4
+	if b0 >= 0xF0u32 && b0 <= 0xF4u32 {
+		if idx + 3 < n {
+			let b1 = bs[idx + 1] as U32
+			let b2 = bs[idx + 2] as U32
+			let b3 = bs[idx + 3] as U32
+			if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 && (b3 & 0xC0u32) == 0x80u32 {
+				let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) |
+					((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
+				if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+					return .(cp, idx + 4)
+				}
+			}
+		}
+		return .(0xFFFDu32, idx + 1)
+	}
+	.(0xFFFDu32, idx + 1)
+}
+
+/// Encodes Unicode codepoint `cp` as UTF-8 bytes appended to `out`.
+pub fun AppendUtf8(var out: List[U8], cp: U32) {
+	var code = cp
+	if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+		code = 0xFFFDu32
+	}
+	if code <= 0x7Fu32 {
+		out.Push(code as U8)
+	} else if code <= 0x7FFu32 {
+		out.Push((0xC0u32 | (code >> 6u32)) as U8)
+		out.Push((0x80u32 | (code & 0x3Fu32)) as U8)
+	} else if code <= 0xFFFFu32 {
+		out.Push((0xE0u32 | (code >> 12u32)) as U8)
+		out.Push((0x80u32 | ((code >> 6u32) & 0x3Fu32)) as U8)
+		out.Push((0x80u32 | (code & 0x3Fu32)) as U8)
+	} else {
+		out.Push((0xF0u32 | (code >> 18u32)) as U8)
+		out.Push((0x80u32 | ((code >> 12u32) & 0x3Fu32)) as U8)
+		out.Push((0x80u32 | ((code >> 6u32) & 0x3Fu32)) as U8)
+		out.Push((0x80u32 | (code & 0x3Fu32)) as U8)
+	}
+}
+
+/// Returns true for CJK/fullwidth codepoints where line breaks are permitted between characters.
+pub fun IsBreakableCjk(cp: U32) -> Bool {
+	(cp >= 0x2E80u32 && cp != 0xFFFDu32) || cp >= 0xFF00u32
+}
+
+// --- Direct-Mapped TrueType Glyph Cache ---
+
+pub struct CachedGlyph {
+	pub valid: Bool
+	pub missing: Bool
+	pub cp: U32
+	pub emPx: I32
+	pub width: I32
+	pub height: I32
+	pub left: I32
+	pub top: I32
+	pub advancePx: I32
+	pub coverage: List[U8]
+}
+
+pub struct FontRenderer {
+	pub ttf: ?Font
+	pub cache: List[CachedGlyph]
+}
+
+fun EmptyCachedGlyph() -> CachedGlyph {
+	CachedGlyph{
+		valid: false
+		missing: false
+		cp: 0u32
+		emPx: 0i32
+		width: 0i32
+		height: 0i32
+		left: 0i32
+		top: 0i32
+		advancePx: 0i32
+		coverage: []
+	}
+}
+
+pub fun NewFontRenderer(ttf: ?Font) -> FontRenderer {
+	let cache = List[CachedGlyph].WithCapacity(GLYPH_CACHE_SIZE)
+	var i: I64 = 0
+	for i < GLYPH_CACHE_SIZE {
+		cache.Push(EmptyCachedGlyph())
+		i += 1
+	}
+	FontRenderer{
+		ttf: ttf
+		cache: cache
+	}
+}
+
+fun CacheSlot(cp: U32, emPx: I32) -> I64 {
+	let h = ((cp as U64) * 2654435761u64) ^ ((emPx as U64) * 40503u64)
+	(h & GLYPH_CACHE_MASK) as I64
+}
+
+fun LookupOrRasterGlyph(var fr: FontRenderer, cp: U32, scale: I32) -> I64 {
+	let emPx = 16i32 * scale
+	let slot = CacheSlot(cp, emPx)
+	let cur = fr.cache[slot]
+	if cur.valid && cur.cp == cp && cur.emPx == emPx {
+		return slot
+	}
+	match fr.ttf {
+		.None => {
+			fr.cache[slot] = CachedGlyph{
+				valid: true
+				missing: true
+				cp: cp
+				emPx: emPx
+				width: 0i32
+				height: 0i32
+				left: 0i32
+				top: 0i32
+				advancePx: 8i32 * scale
+				coverage: []
+			}
+			slot
+		}
+		.Some(f) => {
+			let gid = f.GlyphId(cp)
+			if gid == 0u32 {
+				fr.cache[slot] = CachedGlyph{
+					valid: true
+					missing: true
+					cp: cp
+					emPx: emPx
+					width: 0i32
+					height: 0i32
+					left: 0i32
+					top: 0i32
+					advancePx: 8i32 * scale
+					coverage: []
+				}
+				return slot
+			}
+			match f.Rasterize(gid, emPx as F64) {
+				.Ok(bm) => {
+					fr.cache[slot] = CachedGlyph{
+						valid: true
+						missing: false
+						cp: cp
+						emPx: emPx
+						width: bm.width as I32
+						height: bm.height as I32
+						left: bm.left as I32
+						top: bm.top as I32
+						advancePx: bm.advancePx as I32
+						coverage: bm.coverage
+					}
+					slot
+				}
+				.Err(_) => {
+					fr.cache[slot] = CachedGlyph{
+						valid: true
+						missing: true
+						cp: cp
+						emPx: emPx
+						width: 0i32
+						height: 0i32
+						left: 0i32
+						top: 0i32
+						advancePx: 8i32 * scale
+						coverage: []
+					}
+					slot
+				}
+			}
+		}
+	}
+}
+
+/// Computes pixel advance width for a single Unicode codepoint without rasterizing when uncached.
+pub fun MeasureCodepointWidth(fr: FontRenderer, cp: U32, scale: I32) -> I32 {
+	if cp >= 0x20u32 && cp <= 0x7Eu32 {
+		return FONT_W * scale
+	}
+	let emPx = 16i32 * scale
+	let slot = CacheSlot(cp, emPx)
+	let cur = fr.cache[slot]
+	if cur.valid && cur.cp == cp && cur.emPx == emPx {
+		return cur.advancePx
+	}
+	match fr.ttf {
+		.None => FONT_W * scale
+		.Some(f) => {
+			let gid = f.GlyphId(cp)
+			if gid == 0u32 {
+				return FONT_W * scale
+			}
+			match f.GlyphMetricsOf(gid) {
+				.Ok(m) => {
+					let adv = RoundToI64(m.advanceWidth as F64 * (emPx as F64 / f.UnitsPerEm() as F64))
+					adv as I32
+				}
+				.Err(_) => FONT_W * scale
+			}
+		}
+	}
+}
+
+/// Computes exact pixel width of a UTF-8 byte slice matching `DrawTextClip` advance logic 1:1.
+pub fun MeasureBytesWidth(fr: FontRenderer, bs: Slice[U8], scale: I32) -> I32 {
+	var total: I32 = 0i32
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		let .(cp, next) = DecodeUtf8(bs, i)
+		total += MeasureCodepointWidth(fr, cp, scale)
+		i = next
+	}
+	total
+}
+
+/// Computes exact pixel width of a UTF-8 string matching `DrawTextClip` advance logic 1:1.
+pub fun MeasureTextWidth(fr: FontRenderer, text: String, scale: I32) -> I32 {
+	MeasureBytesWidth(fr, text.Bytes(), scale)
+}
+
+// --- 8x16 ASCII & Clipped Hybrid XRGB8888 Primitives ---
+
 pub fun GlyphRow(ch: U8, row: I32) -> U8 {
 	if row < 0i32 || row >= FONT_H {
 		return 0u8
@@ -353,14 +620,12 @@ pub fun DrawRoundedCardClip(
 		FillRectClip(buf, stride, x, y, w, h, bg, clipY0, clipY1)
 		return
 	}
-	// Outer border with subtle 2px rounded corners
 	FillRectClip(buf, stride, x + 2i32, y, w - 4i32, 1i32, border, clipY0, clipY1)
 	FillRectClip(buf, stride, x + 1i32, y + 1i32, w - 2i32, 1i32, border, clipY0, clipY1)
 	FillRectClip(buf, stride, x, y + 2i32, w, h - 4i32, border, clipY0, clipY1)
 	FillRectClip(buf, stride, x + 1i32, y + h - 2i32, w - 2i32, 1i32, border, clipY0, clipY1)
 	FillRectClip(buf, stride, x + 2i32, y + h - 1i32, w - 4i32, 1i32, border, clipY0, clipY1)
 
-	// Inner fill
 	FillRectClip(buf, stride, x + 2i32, y + 1i32, w - 4i32, 1i32, bg, clipY0, clipY1)
 	FillRectClip(buf, stride, x + 1i32, y + 2i32, w - 2i32, h - 4i32, bg, clipY0, clipY1)
 	FillRectClip(buf, stride, x + 2i32, y + h - 2i32, w - 4i32, 1i32, bg, clipY0, clipY1)
@@ -403,7 +668,93 @@ pub fun DrawCharClip(
 	}
 }
 
+fun BlendPixelClip(buf: *U32, stride: I32, x: I32, y: I32, fg: U32, alpha: U8, maxX: I32, clipY0: I32, clipY1: I32) {
+	if alpha == 0u8 || x < 0i32 || x >= maxX || x >= stride || y < clipY0 || y >= clipY1 {
+		return
+	}
+	let off = (y * stride + x) as I64
+	unsafe {
+		let p = buf + off
+		if alpha == 255u8 {
+			*p = fg
+		} else {
+			let bg = *p
+			let a = alpha as U32
+			let inv = 255u32 - a
+			let r = (((fg >> 16u32) & 0xFFu32) * a + ((bg >> 16u32) & 0xFFu32) * inv) / 255u32
+			let g = (((fg >> 8u32) & 0xFFu32) * a + ((bg >> 8u32) & 0xFFu32) * inv) / 255u32
+			let b = ((fg & 0xFFu32) * a + (bg & 0xFFu32) * inv) / 255u32
+			*p = (r << 16u32) | (g << 8u32) | b
+		}
+	}
+}
+
+fun DrawMissingGlyphClip(buf: *U32, stride: I32, x: I32, y: I32, fg: U32, scale: I32, maxX: I32, clipY0: I32, clipY1: I32) {
+	let bw = 6i32 * scale
+	let bh = 11i32 * scale
+	let bx = x + scale
+	let by = y + 2i32 * scale
+	let rx1 = if bx + bw > maxX { maxX } else { bx + bw }
+	if rx1 <= bx {
+		return
+	}
+	let rw = rx1 - bx
+	FillRectClip(buf, stride, bx, by, rw, scale, fg, clipY0, clipY1)
+	FillRectClip(buf, stride, bx, by + bh - scale, rw, scale, fg, clipY0, clipY1)
+	FillRectClip(buf, stride, bx, by, scale, bh, fg, clipY0, clipY1)
+	if bx + bw <= maxX {
+		FillRectClip(buf, stride, bx + bw - scale, by, scale, bh, fg, clipY0, clipY1)
+	}
+}
+
+fun BlitCachedGlyphClip(
+	buf: *U32,
+	stride: I32,
+	cx: I32,
+	y: I32,
+	entry: CachedGlyph,
+	fg: U32,
+	scale: I32,
+	bold: Bool,
+	maxX: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if entry.width <= 0i32 || entry.height <= 0i32 {
+		return
+	}
+	let baseY = y + 13i32 * scale
+	let gy0 = baseY - entry.top
+	if gy0 + entry.height <= clipY0 || gy0 >= clipY1 {
+		return
+	}
+	let gx0 = cx + entry.left
+	let w = entry.width
+	let h = entry.height
+	var row: I32 = 0i32
+	for row < h {
+		let py = gy0 + row
+		if py >= clipY0 && py < clipY1 {
+			let rowBase = (row * w) as I64
+			var col: I32 = 0i32
+			for col < w {
+				let cov = entry.coverage[rowBase + (col as I64)]
+				if cov != 0u8 {
+					let px = gx0 + col
+					BlendPixelClip(buf, stride, px, py, fg, cov, maxX, clipY0, clipY1)
+					if bold {
+						BlendPixelClip(buf, stride, px + 1i32, py, fg, cov, maxX, clipY0, clipY1)
+					}
+				}
+				col += 1i32
+			}
+		}
+		row += 1i32
+	}
+}
+
 pub fun DrawTextClip(
+	var fr: FontRenderer,
 	buf: *U32,
 	stride: I32,
 	x: I32,
@@ -419,16 +770,32 @@ pub fun DrawTextClip(
 	clipY1: I32,
 ) {
 	let bs = text.Bytes()
-	let adv = FONT_W * scale
+	let n = bs.Len()
+	let asciiAdv = FONT_W * scale
 	var cx = x
 	var i: I64 = 0
-	for i < bs.Len() {
-		if cx + adv > maxX {
-			break
+	for i < n {
+		let .(cp, next) = DecodeUtf8(bs, i)
+		if cp >= 0x20u32 && cp <= 0x7Eu32 {
+			if cx + asciiAdv > maxX {
+				break
+			}
+			DrawCharClip(buf, stride, cx, y, cp as U8, fg, scale, bold, italic, clipY0, clipY1)
+			cx += asciiAdv
+		} else if cp > 0x7Eu32 {
+			let slot = LookupOrRasterGlyph(var fr, cp, scale)
+			let entry = fr.cache[slot]
+			if cx + entry.advancePx > maxX && cx > x {
+				break
+			}
+			if entry.missing {
+				DrawMissingGlyphClip(buf, stride, cx, y, fg, scale, maxX, clipY0, clipY1)
+			} else {
+				BlitCachedGlyphClip(buf, stride, cx, y, entry, fg, scale, bold, maxX, clipY0, clipY1)
+			}
+			cx += entry.advancePx
 		}
-		DrawCharClip(buf, stride, cx, y, bs[i], fg, scale, bold, italic, clipY0, clipY1)
-		cx += adv
-		i += 1
+		i = next
 	}
 	if underline && cx > x {
 		let uy = y + (FONT_H - 2i32) * scale

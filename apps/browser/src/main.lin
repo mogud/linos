@@ -1,6 +1,7 @@
-// LinOS Wave 4 (M4) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
+// LinOS Wave 4 (M4.1) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
 // Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/browser -o build/esp/APPS/BROWSER.A
 
+import std.fs
 import std.os
 
 const WIN_W: I32 = 1024i32
@@ -97,6 +98,7 @@ unsafe fun LinPalSleepNs(ns: I64)
 
 struct BrowserState {
 	winId: I64
+	fr: FontRenderer
 	currentUrl: String
 	urlEdit: List[U8]
 	urlFocused: Bool
@@ -112,12 +114,50 @@ struct BrowserState {
 	dirty: Bool
 }
 
+/// Sanitizes UTF-8 titles to printable ASCII for the kernel WM 8x16 titlebar.
+fun SanitizeAsciiTitle(raw: String) -> String {
+	let bs = raw.Bytes()
+	var out: List[U8] = []
+	var prevSpace = true
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		let .(cp, next) = DecodeUtf8(bs, i)
+		if cp >= 0x20u32 && cp <= 0x7Eu32 {
+			if cp == 0x20u32 {
+				if !prevSpace {
+					out.Push(0x20u8)
+					prevSpace = true
+				}
+			} else {
+				out.Push(cp as U8)
+				prevSpace = false
+			}
+		}
+		i = next
+	}
+	// Trim trailing spaces and stray leading separators
+	var lo: I64 = 0
+	var hi = out.Len()
+	for lo < hi && (out[lo] == 0x20u8 || out[lo] == b'-') {
+		lo += 1
+	}
+	for hi > lo && out[hi - 1] == 0x20u8 {
+		hi -= 1
+	}
+	if hi <= lo {
+		return "LinOS Browser"
+	}
+	String.FromBytes(out[lo..hi])
+}
+
 fun SetWindowTitle(winId: I64, title: String) {
 	if winId < 1 {
 		return
 	}
-	fixed (title) {
-		_ = unsafe OsWinSetTitle(winId, title.AsPtr(), title.Len() as USize)
+	let safeTitle = SanitizeAsciiTitle(title)
+	fixed (safeTitle) {
+		_ = unsafe OsWinSetTitle(winId, safeTitle.AsPtr(), safeTitle.Len() as USize)
 	}
 }
 
@@ -145,7 +185,6 @@ fun LooksLikeHtml(contentType: String, body: Slice[U8]) -> Bool {
 	if StrContainsCI(contentType, "text/plain") {
 		return false
 	}
-	// Sniff leading bytes
 	var i: I64 = 0
 	for i < body.Len() && i < 64 && (body[i] == 0x20u8 || body[i] == 0x09u8 || body[i] == 0x0Du8 || body[i] == 0x0Au8) {
 		i += 1
@@ -165,7 +204,7 @@ fun RenderErrorHtml(url: String, err: String) -> String {
 	"</body></html>"
 }
 
-fun RenderFrame(st: BrowserState, buf: *U32) {
+fun RenderFrame(var st: BrowserState, buf: *U32) {
 	// 1. Content viewport background
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y0, WIN_W, VIEW_H, COL_PAGE_BG, VIEW_Y0, VIEW_Y1)
 
@@ -185,7 +224,7 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 		ri += 1
 	}
 
-	// 3. Page text spans
+	// 3. Page text spans (hybrid ASCII 8x16 + cached anti-aliased TrueType CJK)
 	var si: I64 = 0
 	for si < st.layout.spans.Len() {
 		let sp = st.layout.spans[si]
@@ -198,6 +237,7 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 				st.hoverHref.Len() > 0 && st.layout.links[sp.linkIdx].href == st.hoverHref
 			let fg = if isHoveredLink { COL_LINK_HOVER } else { sp.fg }
 			DrawTextClip(
+				var st.fr,
 				buf, WIN_W, sp.x, dy, sp.text, fg,
 				sp.scale, sp.bold, sp.italic, sp.underline,
 				WIN_W - 14i32, VIEW_Y0, VIEW_Y1,
@@ -225,11 +265,11 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 	// [<] Back button
 	let canBack = st.history.Len() > 0
 	DrawRoundedCardClip(buf, WIN_W, BACK_X, BTN_Y, BACK_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(buf, WIN_W, BACK_X + 13i32, BTN_Y + 7i32, "<", if canBack { COL_BTN_TEXT } else { COL_BTN_DIM }, 1i32, true, false, false, BACK_X + BACK_W, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, BACK_X + 13i32, BTN_Y + 7i32, "<", if canBack { COL_BTN_TEXT } else { COL_BTN_DIM }, 1i32, true, false, false, BACK_X + BACK_W, 0i32, TOOLBAR_H)
 
 	// [R] Reload button
 	DrawRoundedCardClip(buf, WIN_W, RELOAD_X, BTN_Y, RELOAD_W, BTN_H, COL_BTN_BG, COL_BTN_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(buf, WIN_W, RELOAD_X + 13i32, BTN_Y + 7i32, "R", COL_BTN_TEXT, 1i32, true, false, false, RELOAD_X + RELOAD_W, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, RELOAD_X + 13i32, BTN_Y + 7i32, "R", COL_BTN_TEXT, 1i32, true, false, false, RELOAD_X + RELOAD_W, 0i32, TOOLBAR_H)
 
 	// Scheme badge (TLS / HTTP / FILE / HOME)
 	var bBg = COL_BADGE_HTTP_BG
@@ -250,7 +290,7 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 	}
 	DrawRoundedCardClip(buf, WIN_W, BADGE_X, BTN_Y, BADGE_W, BTN_H, bBg, bFg, 0i32, TOOLBAR_H)
 	let bOff = if bTxt.Bytes().Len() == 3 { 13i32 } else { 9i32 }
-	DrawTextClip(buf, WIN_W, BADGE_X + bOff, BTN_Y + 7i32, bTxt, bFg, 1i32, true, false, false, BADGE_X + BADGE_W, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, BADGE_X + bOff, BTN_Y + 7i32, bTxt, bFg, 1i32, true, false, false, BADGE_X + BADGE_W, 0i32, TOOLBAR_H)
 
 	// Editable URL bar
 	let urlBorder = if st.urlFocused { COL_URL_FOCUS } else { COL_BTN_BORDER }
@@ -263,7 +303,7 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 	} else {
 		urlText
 	}
-	DrawTextClip(buf, WIN_W, URL_X + 10i32, BTN_Y + 7i32, showUrl, COL_BTN_TEXT, 1i32, false, false, false, URL_X + URL_W - 8i32, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, URL_X + 10i32, BTN_Y + 7i32, showUrl, COL_BTN_TEXT, 1i32, false, false, false, URL_X + URL_W - 8i32, 0i32, TOOLBAR_H)
 	if st.urlFocused {
 		let caretX = URL_X + 10i32 + (showUrl.Bytes().Len() as I32) * 8i32
 		if caretX < URL_X + URL_W - 6i32 {
@@ -273,23 +313,23 @@ fun RenderFrame(st: BrowserState, buf: *U32) {
 
 	// [GO] button
 	DrawRoundedCardClip(buf, WIN_W, GO_X, BTN_Y, GO_W, BTN_H, COL_GO_BG, COL_GO_BORDER, 0i32, TOOLBAR_H)
-	DrawTextClip(buf, WIN_W, GO_X + 15i32, BTN_Y + 7i32, "GO", 0x00FFFFFFu32, 1i32, true, false, false, GO_X + GO_W, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, GO_X + 15i32, BTN_Y + 7i32, "GO", 0x00FFFFFFu32, 1i32, true, false, false, GO_X + GO_W, 0i32, TOOLBAR_H)
 
 	// Right compact HTTP status indicator
 	let codeFg = if st.httpCode == "200" { 0x0034D399u32 } else if st.httpCode == "ERR" { 0x00F87171u32 } else { 0x00FBBF24u32 }
-	DrawTextClip(buf, WIN_W, CODE_X, BTN_Y + 7i32, st.httpCode, codeFg, 1i32, true, false, false, WIN_W - 6i32, 0i32, TOOLBAR_H)
+	DrawTextClip(var st.fr, buf, WIN_W, CODE_X, BTN_Y + 7i32, st.httpCode, codeFg, 1i32, true, false, false, WIN_W - 6i32, 0i32, TOOLBAR_H)
 
 	// 6. Bottom 24px status bar
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, STATUS_H, COL_STATUS_BG, VIEW_Y1, WIN_H)
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, 1i32, COL_CHROME_BORDER, VIEW_Y1, WIN_H)
 	let leftStatus = if st.hoverHref.Len() > 0 { "-> " + st.hoverHref } else { st.statusMsg }
-	DrawTextClip(buf, WIN_W, 10i32, VIEW_Y1 + 4i32, leftStatus, COL_STATUS_FG, 1i32, false, false, false, WIN_W - 230i32, VIEW_Y1, WIN_H)
-	DrawTextClip(buf, WIN_W, WIN_W - 216i32, VIEW_Y1 + 4i32, "PgUp/PgDn Scroll  Ctrl+Q", COL_BTN_DIM, 1i32, false, false, false, WIN_W - 6i32, VIEW_Y1, WIN_H)
+	DrawTextClip(var st.fr, buf, WIN_W, 10i32, VIEW_Y1 + 4i32, leftStatus, COL_STATUS_FG, 1i32, false, false, false, WIN_W - 230i32, VIEW_Y1, WIN_H)
+	DrawTextClip(var st.fr, buf, WIN_W, WIN_W - 216i32, VIEW_Y1 + 4i32, "PgUp/PgDn Scroll  Ctrl+Q", COL_BTN_DIM, 1i32, false, false, false, WIN_W - 6i32, VIEW_Y1, WIN_H)
 }
 
 fun PresentFrame(var st: BrowserState, fb: List[U32]) {
 	fixed (fb) {
-		RenderFrame(st, fb.AsPtr())
+		RenderFrame(var st, fb.AsPtr())
 		_ = unsafe OsWinPresentXrgb(st.winId, fb.AsPtr(), WIN_W, WIN_H, WIN_W)
 	}
 	st.dirty = false
@@ -304,7 +344,6 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 		st.history.Push(st.currentUrl)
 	}
 
-	// Show immediate loading indicator
 	st.statusMsg = "Loading " + raw + " ..."
 	st.httpCode = "..."
 	SetUrlEdit(var st, raw)
@@ -318,7 +357,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 		st.httpCode = "200"
 		st.statusMsg = "Ready | Built-in Home Page"
 		st.hoverHref = ""
-		st.layout = LayoutHtml(html.Bytes(), "about:home")
+		st.layout = LayoutHtml(html.Bytes(), "about:home", st.fr)
 		st.scrollY = 0i32
 		UpdateMaxScroll(var st)
 		SetUrlEdit(var st, st.currentUrl)
@@ -339,9 +378,9 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			st.statusMsg = resp.status.ToString() + " " + resp.statusText + " | " + resp.body.Len().ToString() + " B" + tlsTag
 
 			if LooksLikeHtml(resp.contentType, resp.body.AsSlice()) {
-				st.layout = LayoutHtml(resp.body.AsSlice(), resp.finalUrl)
+				st.layout = LayoutHtml(resp.body.AsSlice(), resp.finalUrl, st.fr)
 			} else {
-				st.layout = LayoutPlainText(resp.body.AsSlice(), resp.finalUrl)
+				st.layout = LayoutPlainText(resp.body.AsSlice(), resp.finalUrl, st.fr)
 			}
 			st.scrollY = 0i32
 			UpdateMaxScroll(var st)
@@ -367,7 +406,7 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 			st.statusMsg = "Error: " + e
 			st.hoverHref = ""
 			let errHtml = RenderErrorHtml(raw, e)
-			st.layout = LayoutHtml(errHtml.Bytes(), raw)
+			st.layout = LayoutHtml(errHtml.Bytes(), raw, st.fr)
 			st.scrollY = 0i32
 			UpdateMaxScroll(var st)
 			SetUrlEdit(var st, st.currentUrl)
@@ -394,6 +433,30 @@ fun HitTestLink(st: BrowserState, mx: I32, my: I32) -> String {
 	""
 }
 
+fun LoadCjkFont() -> ?Font {
+	let fontPath = "/fonts/cjk.ttf"
+	match fs.ReadBytes(fontPath) {
+		.Err(_) => {
+			Println("BROWSER_FONT_FALLBACK")
+			.None
+		}
+		.Ok(data) => {
+			let nBytes = data.Len()
+			match Font.Parse(data, FontOptions{ maxGlyphBitmapPx: 128 }) {
+				.Ok(f) => {
+					let fam = if f.FamilyName().Len() > 0 { f.FamilyName() } else { "TrueType" }
+					Println("BROWSER_FONT_OK " + fam + " " + nBytes.ToString() + " B")
+					.Some(f)
+				}
+				.Err(_) => {
+					Println("BROWSER_FONT_FALLBACK")
+					.None
+				}
+			}
+		}
+	}
+}
+
 pub fun Main() {
 	let args = os.Args()
 	let initialUrl = if args.Len() > 1 && StrTrim(args[1]).Len() > 0 {
@@ -401,6 +464,9 @@ pub fun Main() {
 	} else {
 		"about:home"
 	}
+
+	let ttfOpt = LoadCjkFont()
+	let fr = NewFontRenderer(ttfOpt)
 
 	let title = "LinOS Browser"
 	var winId: I64 = -1
@@ -426,6 +492,7 @@ pub fun Main() {
 
 	var st = BrowserState{
 		winId: winId
+		fr: fr
 		currentUrl: ""
 		urlEdit: []
 		urlFocused: false
@@ -435,7 +502,7 @@ pub fun Main() {
 		statusMsg: "Ready"
 		hoverHref: ""
 		history: []
-		layout: LayoutHtml(BuiltinHomeHtml().Bytes(), "about:home")
+		layout: LayoutHtml(BuiltinHomeHtml().Bytes(), "about:home", fr)
 		scrollY: 0i32
 		maxScroll: 0i32
 		dirty: true

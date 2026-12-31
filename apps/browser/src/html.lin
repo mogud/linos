@@ -1,4 +1,4 @@
-// Pure-Lin HTML parser, entity decoder, and flow layout renderer for LinOS Browser.
+// Pure-Lin HTML parser, full Unicode entity decoder, UTF-8 CJK + Latin flow layout renderer.
 // Supports: <title>, <h1>-<h3>, <p>, <br>, <hr>, <div>, <pre>, <code>, <ul>, <ol>, <li>,
 //           <b>/<strong>, <i>/<em>, <a href="...">, <blockquote>, HTML entities, plain text.
 
@@ -65,6 +65,7 @@ pub struct PageLayout {
 }
 
 struct LayoutBuilder {
+	fr: FontRenderer
 	title: String
 	baseUrl: String
 	rects: List[DrawRect]
@@ -91,10 +92,14 @@ struct LayoutBuilder {
 	preStartY: I32
 	needSpace: Bool
 	titleBuf: List[U8]
+	curLine: List[U8]
+	curLineStartX: I32
+	curLineW: I32
 }
 
-fun NewLayoutBuilder(baseUrl: String) -> LayoutBuilder {
+fun NewLayoutBuilder(baseUrl: String, fr: FontRenderer) -> LayoutBuilder {
 	LayoutBuilder{
+		fr: fr
 		title: ""
 		baseUrl: baseUrl
 		rects: []
@@ -121,6 +126,9 @@ fun NewLayoutBuilder(baseUrl: String) -> LayoutBuilder {
 		preStartY: 0i32
 		needSpace: false
 		titleBuf: []
+		curLine: []
+		curLineStartX: PAGE_MARGIN_X
+		curLineW: 0i32
 	}
 }
 
@@ -144,25 +152,18 @@ fun CurrentLineHeight(lb: LayoutBuilder) -> I32 {
 	22i32
 }
 
-fun EnsureLineBreak(var lb: LayoutBuilder, extraGap: I32) {
-	if lb.lineHasContent {
-		lb.y += lb.lineH
-		lb.lineHasContent = false
-	}
-	lb.y += extraGap
-	lb.x = CurrentLineLeft(lb)
-	lb.lineH = CurrentLineHeight(lb)
-	lb.needSpace = false
-}
-
-fun EmitSpan(var lb: LayoutBuilder, text: String, forceFg: U32, useForceFg: Bool) {
-	if text.Len() == 0 {
+fun FlushSpan(var lb: LayoutBuilder) {
+	if lb.curLine.Len() == 0 {
 		return
 	}
+	let text = String.FromBytes(lb.curLine.AsSlice())
+	lb.curLine.Clear()
+
 	let scale = CurrentScale(lb)
-	let charW = 8i32 * scale
-	let spanW = (text.Bytes().Len() as I32) * charW
+	let spanW = lb.curLineW
 	let spanH = 16i32 * scale
+	let sx = lb.curLineStartX
+	lb.curLineW = 0i32
 
 	var fg = COL_TEXT
 	var bg = COL_PAGE_BG
@@ -181,7 +182,7 @@ fun EmitSpan(var lb: LayoutBuilder, text: String, forceFg: U32, useForceFg: Bool
 		underline = true
 		linkIdx = lb.links.Len()
 		lb.links.Push(LinkHit{
-			x: lb.x
+			x: sx
 			y: lb.y
 			w: spanW
 			h: spanH + 2i32
@@ -204,16 +205,12 @@ fun EmitSpan(var lb: LayoutBuilder, text: String, forceFg: U32, useForceFg: Bool
 		fg = COL_MUTED
 	}
 
-	if useForceFg {
-		fg = forceFg
-	}
-
 	if lb.lineH < CurrentLineHeight(lb) {
 		lb.lineH = CurrentLineHeight(lb)
 	}
 
 	lb.spans.Push(DrawSpan{
-		x: lb.x
+		x: sx
 		y: lb.y
 		w: spanW
 		h: spanH
@@ -227,76 +224,163 @@ fun EmitSpan(var lb: LayoutBuilder, text: String, forceFg: U32, useForceFg: Bool
 		scale: scale
 		linkIdx: linkIdx
 	})
-	lb.x += spanW
+}
+
+fun EnsureLineBreak(var lb: LayoutBuilder, extraGap: I32) {
+	FlushSpan(var lb)
+	if lb.lineHasContent {
+		lb.y += lb.lineH
+		lb.lineHasContent = false
+	}
+	lb.y += extraGap
+	lb.x = CurrentLineLeft(lb)
+	lb.curLineStartX = lb.x
+	lb.curLineW = 0i32
+	lb.lineH = CurrentLineHeight(lb)
+	lb.needSpace = false
+}
+
+fun AppendCodepointToSpan(var lb: LayoutBuilder, cp: U32, cw: I32) {
+	if lb.curLine.Len() == 0 {
+		lb.curLineStartX = lb.x
+		lb.curLineW = 0i32
+	}
+	AppendUtf8(var lb.curLine, cp)
+	lb.curLineW += cw
+	lb.x += cw
 	lb.lineHasContent = true
 }
 
-fun EmitWord(var lb: LayoutBuilder, word: String) {
+fun AppendBytesToSpan(var lb: LayoutBuilder, bs: Slice[U8], widthPx: I32) {
+	if bs.Len() == 0 {
+		return
+	}
+	if lb.curLine.Len() == 0 {
+		lb.curLineStartX = lb.x
+		lb.curLineW = 0i32
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		lb.curLine.Push(bs[i])
+		i += 1
+	}
+	lb.curLineW += widthPx
+	lb.x += widthPx
+	lb.lineHasContent = true
+}
+
+fun EmitPendingSpace(var lb: LayoutBuilder) {
+	if !lb.needSpace || !lb.lineHasContent {
+		lb.needSpace = false
+		return
+	}
+	let scale = CurrentScale(lb)
+	let spaceW = FONT_W * scale
+	if lb.inLink {
+		// Include connecting space inside link span so link underline is continuous
+		AppendCodepointToSpan(var lb, 0x20u32, spaceW)
+	} else {
+		// Include space directly inside the active span to avoid splitting lines into tiny spans
+		if lb.curLine.Len() > 0 {
+			AppendCodepointToSpan(var lb, 0x20u32, spaceW)
+		} else {
+			lb.x += spaceW
+		}
+	}
+	lb.needSpace = false
+}
+
+fun EmitCjkCodepoint(var lb: LayoutBuilder, cp: U32) {
+	let scale = CurrentScale(lb)
+	let cw = MeasureCodepointWidth(lb.fr, cp, scale)
+	let right = CurrentLineRight(lb)
+	let spaceW = if lb.needSpace && lb.lineHasContent { FONT_W * scale } else { 0i32 }
+
+	if lb.lineHasContent && lb.x + spaceW + cw > right {
+		EnsureLineBreak(var lb, 0i32)
+	} else if lb.needSpace && lb.lineHasContent {
+		EmitPendingSpace(var lb)
+	}
+	lb.needSpace = false
+	AppendCodepointToSpan(var lb, cp, cw)
+}
+
+fun EmitWordBytes(var lb: LayoutBuilder, word: Slice[U8]) {
 	if word.Len() == 0 {
 		return
 	}
 	let scale = CurrentScale(lb)
-	let charW = 8i32 * scale
-	let wordW = (word.Bytes().Len() as I32) * charW
+	let wordW = MeasureBytesWidth(lb.fr, word, scale)
 	let left = CurrentLineLeft(lb)
 	let right = CurrentLineRight(lb)
-	let spaceW = if lb.needSpace && lb.lineHasContent { charW } else { 0i32 }
+	let spaceW = if lb.needSpace && lb.lineHasContent { FONT_W * scale } else { 0i32 }
 
 	if lb.lineHasContent && lb.x + spaceW + wordW > right {
 		EnsureLineBreak(var lb, 0i32)
 	} else if lb.needSpace && lb.lineHasContent {
-		if lb.inLink {
-			// Include connecting space inside link span so link underline is continuous
-			EmitSpan(var lb, " ", COL_LINK, false)
-		} else {
-			lb.x += charW
-		}
+		EmitPendingSpace(var lb)
 	}
 	lb.needSpace = false
 
-	// If a single word is wider than the whole line, hard-wrap it
-	let maxChars = ((right - left) / charW) as I64
-	if maxChars > 0 && word.Bytes().Len() > maxChars {
-		let bs = word.Bytes()
-		var off: I64 = 0
-		for off < bs.Len() {
-			let take = if off + maxChars <= bs.Len() { maxChars } else { bs.Len() - off }
-			let part = String.FromBytes(bs[off..off + take])
-			EmitSpan(var lb, part, 0u32, false)
-			off += take
-			if off < bs.Len() {
-				EnsureLineBreak(var lb, 0i32)
-			}
-		}
+	// If the word fits on the line, batch it directly into the active span
+	if lb.x + wordW <= right || wordW <= right - left {
+		AppendBytesToSpan(var lb, word, wordW)
 		return
 	}
-	EmitSpan(var lb, word, 0u32, false)
+
+	// Single token wider than the entire line: hard-wrap cleanly on UTF-8 codepoint boundaries
+	let n = word.Len()
+	var i: I64 = 0
+	for i < n {
+		let .(cp, next) = DecodeUtf8(word, i)
+		let cw = MeasureCodepointWidth(lb.fr, cp, scale)
+		if lb.lineHasContent && lb.x + cw > right {
+			EnsureLineBreak(var lb, 0i32)
+		}
+		AppendCodepointToSpan(var lb, cp, cw)
+		i = next
+	}
 }
 
-fun EmitPreLine(var lb: LayoutBuilder, line: String) {
+fun EmitPreLine(var lb: LayoutBuilder, line: Slice[U8]) {
 	let left = CurrentLineLeft(lb)
 	let right = CurrentLineRight(lb)
-	let maxChars = ((right - left) / 8i32) as I64
-	let bs = line.Bytes()
-	if bs.Len() == 0 {
-		lb.y += 20i32
-		lb.x = left
-		return
-	}
-	var off: I64 = 0
-	for off < bs.Len() {
-		let take = if maxChars > 0 && off + maxChars <= bs.Len() { maxChars } else { bs.Len() - off }
-		let chunk = String.FromBytes(bs[off..off + take])
-		lb.x = left
-		EmitSpan(var lb, chunk, COL_CODE_FG, true)
+	let n = line.Len()
+	lb.x = left
+	lb.curLineStartX = left
+	lb.curLineW = 0i32
+	lb.curLine.Clear()
+
+	if n == 0 {
 		lb.y += 20i32
 		lb.lineHasContent = false
-		off += take
+		return
 	}
+
+	var i: I64 = 0
+	for i < n {
+		let .(cp, next) = DecodeUtf8(line, i)
+		let cw = MeasureCodepointWidth(lb.fr, cp, 1i32)
+		if lb.lineHasContent && lb.x + cw > right {
+			FlushSpan(var lb)
+			lb.y += 20i32
+			lb.x = left
+			lb.curLineStartX = left
+			lb.curLineW = 0i32
+			lb.lineHasContent = false
+		}
+		AppendCodepointToSpan(var lb, cp, cw)
+		i = next
+	}
+	FlushSpan(var lb)
+	lb.y += 20i32
+	lb.lineHasContent = false
+	lb.x = left
 }
 
-fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U8, I64) {
-	// raw[start] == '&'
+/// Decodes an HTML named or numeric entity at `raw[start] == '&'`.
+/// Returns `(unicodeCodepoint, nextIdx)`.
+pub fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U32, I64) {
 	let n = raw.Len()
 	var end = start + 1
 	var limit = start + 12
@@ -305,24 +389,44 @@ fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U8, I64) {
 		end += 1
 	}
 	if end >= limit || raw[end] != b';' {
-		return .(b'&', start + 1)
+		return .(0x26u32, start + 1)
 	}
 	let name = String.FromBytes(raw[start + 1..end])
 	let next = end + 1
-	if name == "amp" { return .(b'&', next) }
-	if name == "lt" { return .(b'<', next) }
-	if name == "gt" { return .(b'>', next) }
-	if name == "quot" { return .(b'"', next) }
-	if name == "apos" { return .(b'\'', next) }
-	if name == "nbsp" { return .(0x20u8, next) }
-	if name == "mdash" || name == "ndash" { return .(b'-', next) }
-	if name == "bull" { return .(b'*', next) }
-	if name == "copy" { return .(b'c', next) }
-	if name == "rarr" { return .(b'>', next) }
-	if name == "larr" { return .(b'<', next) }
+
+	if name == "amp" { return .(0x0026u32, next) }
+	if name == "lt" { return .(0x003Cu32, next) }
+	if name == "gt" { return .(0x003Eu32, next) }
+	if name == "quot" { return .(0x0022u32, next) }
+	if name == "apos" { return .(0x0027u32, next) }
+	if name == "nbsp" { return .(0x0020u32, next) }
+	if name == "middot" { return .(0x00B7u32, next) }
+	if name == "bull" { return .(0x2022u32, next) }
+	if name == "copy" { return .(0x00A9u32, next) }
+	if name == "reg" { return .(0x00AEu32, next) }
+	if name == "trade" { return .(0x2122u32, next) }
+	if name == "mdash" { return .(0x2014u32, next) }
+	if name == "ndash" { return .(0x2013u32, next) }
+	if name == "hellip" { return .(0x2026u32, next) }
+	if name == "laquo" { return .(0x00ABu32, next) }
+	if name == "raquo" { return .(0x00BBu32, next) }
+	if name == "lsquo" { return .(0x2018u32, next) }
+	if name == "rsquo" { return .(0x2019u32, next) }
+	if name == "ldquo" { return .(0x201Cu32, next) }
+	if name == "rdquo" { return .(0x201Du32, next) }
+	if name == "times" { return .(0x00D7u32, next) }
+	if name == "divide" { return .(0x00F7u32, next) }
+	if name == "rarr" { return .(0x2192u32, next) }
+	if name == "larr" { return .(0x2190u32, next) }
+	if name == "uarr" { return .(0x2191u32, next) }
+	if name == "darr" { return .(0x2193u32, next) }
+	if name == "harr" { return .(0x2194u32, next) }
+	if name == "check" { return .(0x2713u32, next) }
+
 	let nb = name.Bytes()
 	if nb.Len() >= 2 && nb[0] == b'#' {
-		var code: I64 = 0
+		var code: U32 = 0u32
+		var ok = false
 		if nb[1] == b'x' || nb[1] == b'X' {
 			var i: I64 = 2
 			for i < nb.Len() {
@@ -336,7 +440,10 @@ fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U8, I64) {
 					d = 10 + ((c - 0x41u8) as I64)
 				}
 				if d < 0 { break }
-				code = (code << 4) | d
+				if code <= 0x10FFFFu32 {
+					code = (code << 4u32) | (d as U32)
+				}
+				ok = true
 				i += 1
 			}
 		} else {
@@ -344,21 +451,24 @@ fun DecodeEntity(raw: Slice[U8], start: I64) -> struct(U8, I64) {
 			for i < nb.Len() {
 				let c = nb[i]
 				if c < 0x30u8 || c > 0x39u8 { break }
-				code = code * 10 + ((c - 0x30u8) as I64)
+				if code <= 0x10FFFFu32 {
+					code = code * 10u32 + ((c - 0x30u8) as U32)
+				}
+				ok = true
 				i += 1
 			}
 		}
-		if code >= 32 && code <= 126 {
-			return .(code as U8, next)
+		if ok {
+			if code == 160u32 {
+				return .(0x20u32, next)
+			}
+			if code >= 0x20u32 && code <= 0x10FFFFu32 && !(code >= 0xD800u32 && code <= 0xDFFFu32) {
+				return .(code, next)
+			}
+			return .(0xFFFDu32, next)
 		}
-		if code == 160 { return .(0x20u8, next) }
-		if code == 8211 || code == 8212 { return .(b'-', next) }
-		if code == 8216 || code == 8217 { return .(b'\'', next) }
-		if code == 8220 || code == 8221 { return .(b'"', next) }
-		if code == 8226 { return .(b'*', next) }
-		return .(b'?', next)
 	}
-	.(b'&', start + 1)
+	.(0x26u32, start + 1)
 }
 
 fun ExtractHrefAttr(tagBody: Slice[U8]) -> String {
@@ -392,13 +502,12 @@ fun ExtractHrefAttr(tagBody: Slice[U8]) -> String {
 							}
 							p += 1
 						}
-						// Decode entities inside href (e.g. &amp;)
-						let out: List[U8] = []
+						var out: List[U8] = []
 						var k = vStart
 						for k < p {
 							if tagBody[k] == b'&' {
-								let .(ch, nx) = DecodeEntity(tagBody, k)
-								out.Push(ch)
+								let .(cp, nx) = DecodeEntity(tagBody, k)
+								AppendUtf8(var out, cp)
 								k = nx
 							} else {
 								out.Push(tagBody[k])
@@ -423,30 +532,35 @@ fun ProcessNormalText(var lb: LayoutBuilder, raw: Slice[U8]) {
 	if lb.inTitle {
 		var i: I64 = 0
 		for i < n {
-			var b = raw[i]
+			let b = raw[i]
 			if b == b'&' {
-				let .(ch, nx) = DecodeEntity(raw, i)
-				lb.titleBuf.Push(ch)
+				let .(cp, nx) = DecodeEntity(raw, i)
+				AppendUtf8(var lb.titleBuf, cp)
 				i = nx
 				continue
 			}
-			if b == 0x0Du8 || b == 0x0Au8 || b == 0x09u8 { b = 0x20u8 }
-			if b >= 0x20u8 && b <= 0x7Eu8 {
-				lb.titleBuf.Push(b)
+			if b == 0x0Du8 || b == 0x0Au8 || b == 0x09u8 {
+				lb.titleBuf.Push(0x20u8)
+				i += 1
+				continue
 			}
-			i += 1
+			let .(cp, nx) = DecodeUtf8(raw, i)
+			if cp >= 0x20u32 {
+				AppendUtf8(var lb.titleBuf, cp)
+			}
+			i = nx
 		}
 		return
 	}
 
 	if lb.inPre {
-		let line: List[U8] = []
+		var line: List[U8] = []
 		var i: I64 = 0
 		for i < n {
-			var b = raw[i]
+			let b = raw[i]
 			if b == b'&' {
-				let .(ch, nx) = DecodeEntity(raw, i)
-				line.Push(ch)
+				let .(cp, nx) = DecodeEntity(raw, i)
+				AppendUtf8(var line, cp)
 				i = nx
 				continue
 			}
@@ -455,7 +569,7 @@ fun ProcessNormalText(var lb: LayoutBuilder, raw: Slice[U8]) {
 				continue
 			}
 			if b == 0x0Au8 {
-				EmitPreLine(var lb, String.FromBytes(line.AsSlice()))
+				EmitPreLine(var lb, line.AsSlice())
 				line.Clear()
 				i += 1
 				continue
@@ -468,81 +582,56 @@ fun ProcessNormalText(var lb: LayoutBuilder, raw: Slice[U8]) {
 				i += 1
 				continue
 			}
-			if b >= 0x20u8 && b <= 0x7Eu8 {
-				line.Push(b)
-			} else if b >= 0xC0u8 {
-				line.Push(b'?')
-				// Skip UTF-8 continuation bytes
-				i += 1
-				for i < n && (raw[i] & 0xC0u8) == 0x80u8 { i += 1 }
-				continue
+			let .(cp, nx) = DecodeUtf8(raw, i)
+			if cp >= 0x20u32 {
+				AppendUtf8(var line, cp)
 			}
-			i += 1
+			i = nx
 		}
 		if line.Len() > 0 {
-			EmitPreLine(var lb, String.FromBytes(line.AsSlice()))
+			EmitPreLine(var lb, line.AsSlice())
 		}
 		return
 	}
 
-	// Normal HTML collapsing whitespace + word wrapping
-	let word: List[U8] = []
+	// Normal HTML: preserve UTF-8, collapse whitespace, keep Latin words unbroken, wrap CJK by codepoint
+	var word: List[U8] = []
 	var i: I64 = 0
 	for i < n {
-		var b = raw[i]
+		let b = raw[i]
+		var cp: U32 = 0u32
+		var nx: I64 = i + 1
 		if b == b'&' {
-			let .(ch, nx) = DecodeEntity(raw, i)
-			if ch == 0x20u8 {
-				if word.Len() > 0 {
-					EmitWord(var lb, String.FromBytes(word.AsSlice()))
-					word.Clear()
-				}
-				lb.needSpace = true
-			} else {
-				word.Push(ch)
-			}
-			i = nx
-			continue
+			let res = DecodeEntity(raw, i)
+			cp = res.0
+			nx = res.1
+		} else {
+			let res = DecodeUtf8(raw, i)
+			cp = res.0
+			nx = res.1
 		}
-		if b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 {
+
+		if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Du32 || cp == 0x0Au32 {
 			if word.Len() > 0 {
-				EmitWord(var lb, String.FromBytes(word.AsSlice()))
+				EmitWordBytes(var lb, word.AsSlice())
 				word.Clear()
 			}
 			lb.needSpace = true
-			i += 1
-			continue
+		} else if cp < 0x20u32 {
+			// Ignore other ASCII control characters
+		} else if IsBreakableCjk(cp) {
+			if word.Len() > 0 {
+				EmitWordBytes(var lb, word.AsSlice())
+				word.Clear()
+			}
+			EmitCjkCodepoint(var lb, cp)
+		} else {
+			AppendUtf8(var word, cp)
 		}
-		if b >= 0x21u8 && b <= 0x7Eu8 {
-			word.Push(b)
-			i += 1
-			continue
-		}
-		// Handle common UTF-8 sequences cleanly
-		if b == 0xE2u8 && i + 2 < n && raw[i + 1] == 0x80u8 {
-			let b2 = raw[i + 2]
-		if b2 == 0x94u8 || b2 == 0x93u8 {
-			word.Push(b'-')
-		} else if b2 == 0x98u8 || b2 == 0x99u8 {
-			word.Push(b'\'')
-		} else if b2 == 0x9Cu8 || b2 == 0x9Du8 {
-			word.Push(b'"')
-		} else if b2 == 0xA2u8 {
-			word.Push(b'*')
-		}
-			i += 3
-			continue
-		}
-		if b >= 0xC0u8 {
-			word.Push(b'?')
-			i += 1
-			for i < n && (raw[i] & 0xC0u8) == 0x80u8 { i += 1 }
-			continue
-		}
-		i += 1
+		i = nx
 	}
 	if word.Len() > 0 {
-		EmitWord(var lb, String.FromBytes(word.AsSlice()))
+		EmitWordBytes(var lb, word.AsSlice())
 	}
 }
 
@@ -551,7 +640,6 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 	if n == 0 {
 		return
 	}
-	// Ignore comments <!-- ... --> or <!DOCTYPE ...> or <?xml ...?>
 	if tagRaw[0] == b'!' || tagRaw[0] == b'?' {
 		return
 	}
@@ -600,7 +688,6 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 	if name == "h1" {
 		if isClose {
 			EnsureLineBreak(var lb, 6i32)
-			// Subtle underline rule beneath h1
 			lb.rects.Push(DrawRect{
 				x: CurrentLineLeft(lb)
 				y: lb.y - 2i32
@@ -656,6 +743,7 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 		if lb.lineHasContent {
 			EnsureLineBreak(var lb, 0i32)
 		} else {
+			FlushSpan(var lb)
 			lb.y += 16i32
 		}
 		return
@@ -706,6 +794,7 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 			lb.inPre = false
 			lb.y += 10i32
 			lb.x = CurrentLineLeft(lb)
+			lb.lineH = CurrentLineHeight(lb)
 		} else {
 			EnsureLineBreak(var lb, 8i32)
 			lb.preStartY = lb.y
@@ -722,10 +811,12 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 			lb.inPre = true
 			lb.y += 10i32
 			lb.x = CurrentLineLeft(lb)
+			lb.lineH = CurrentLineHeight(lb)
 		}
 		return
 	}
 	if name == "code" {
+		FlushSpan(var lb)
 		if isClose {
 			if lb.inlineCodeDepth > 0 { lb.inlineCodeDepth -= 1 }
 		} else {
@@ -799,6 +890,7 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 		return
 	}
 	if name == "b" || name == "strong" {
+		FlushSpan(var lb)
 		if isClose {
 			if lb.boldDepth > 0 { lb.boldDepth -= 1 }
 		} else {
@@ -807,6 +899,7 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 		return
 	}
 	if name == "i" || name == "em" {
+		FlushSpan(var lb)
 		if isClose {
 			if lb.italicDepth > 0 { lb.italicDepth -= 1 }
 		} else {
@@ -815,6 +908,7 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 		return
 	}
 	if name == "a" {
+		FlushSpan(var lb)
 		if isClose {
 			lb.inLink = false
 			lb.activeHref = ""
@@ -829,8 +923,8 @@ fun ProcessTag(var lb: LayoutBuilder, tagRaw: Slice[U8]) {
 	}
 }
 
-pub fun LayoutHtml(html: Slice[U8], baseUrl: String) -> PageLayout {
-	var lb = NewLayoutBuilder(baseUrl)
+pub fun LayoutHtml(html: Slice[U8], baseUrl: String, fr: FontRenderer) -> PageLayout {
+	var lb = NewLayoutBuilder(baseUrl, fr)
 	let n = html.Len()
 	var i: I64 = 0
 	var textStart: I64 = 0
@@ -840,7 +934,6 @@ pub fun LayoutHtml(html: Slice[U8], baseUrl: String) -> PageLayout {
 			if i > textStart {
 				ProcessNormalText(var lb, html[textStart..i])
 			}
-			// Check HTML comment <!-- ... -->
 			if i + 3 < n && html[i + 1] == b'!' && html[i + 2] == b'-' && html[i + 3] == b'-' {
 				var cEnd = i + 4
 				for cEnd + 2 < n {
@@ -894,10 +987,11 @@ pub fun LayoutHtml(html: Slice[U8], baseUrl: String) -> PageLayout {
 	}
 }
 
-pub fun LayoutPlainText(text: Slice[U8], baseUrl: String) -> PageLayout {
-	var lb = NewLayoutBuilder(baseUrl)
+pub fun LayoutPlainText(text: Slice[U8], baseUrl: String, fr: FontRenderer) -> PageLayout {
+	var lb = NewLayoutBuilder(baseUrl, fr)
 	lb.title = baseUrl
-	let maxCols: I64 = (PAGE_CONTENT_W / 8i32) as I64
+	let left = PAGE_MARGIN_X
+	let right = PAGE_MARGIN_X + PAGE_CONTENT_W
 	let n = text.Len()
 	var lineStart: I64 = 0
 	var i: I64 = 0
@@ -908,7 +1002,7 @@ pub fun LayoutPlainText(text: Slice[U8], baseUrl: String) -> PageLayout {
 			if lineEnd > lineStart && text[lineEnd - 1] == 0x0Du8 {
 				lineEnd -= 1
 			}
-			let clean: List[U8] = []
+			var clean: List[U8] = []
 			var k = lineStart
 			for k < lineEnd {
 				let b = text[k]
@@ -917,25 +1011,42 @@ pub fun LayoutPlainText(text: Slice[U8], baseUrl: String) -> PageLayout {
 					clean.Push(0x20u8)
 					clean.Push(0x20u8)
 					clean.Push(0x20u8)
-				} else if b >= 0x20u8 && b <= 0x7Eu8 {
-					clean.Push(b)
+					k += 1
 				} else {
-					clean.Push(b'?')
+					let .(cp, nx) = DecodeUtf8(text, k)
+					if cp >= 0x20u32 {
+						AppendUtf8(var clean, cp)
+					}
+					k = nx
 				}
-				k += 1
 			}
 			if clean.Len() == 0 {
 				lb.y += 18i32
 			} else {
-				var off: I64 = 0
-				for off < clean.Len() {
-					let take = if off + maxCols <= clean.Len() { maxCols } else { clean.Len() - off }
-					lb.x = PAGE_MARGIN_X
-					EmitSpan(var lb, String.FromBytes(clean[off..off + take]), COL_TEXT, false)
-					lb.y += 19i32
-					lb.lineHasContent = false
-					off += take
+				lb.x = left
+				lb.curLineStartX = left
+				lb.curLineW = 0i32
+				lb.curLine.Clear()
+				lb.lineHasContent = false
+				var p: I64 = 0
+				let cn = clean.Len()
+				for p < cn {
+					let .(cp, nx) = DecodeUtf8(clean.AsSlice(), p)
+					let cw = MeasureCodepointWidth(lb.fr, cp, 1i32)
+					if lb.lineHasContent && lb.x + cw > right {
+						FlushSpan(var lb)
+						lb.y += 19i32
+						lb.x = left
+						lb.curLineStartX = left
+						lb.curLineW = 0i32
+						lb.lineHasContent = false
+					}
+					AppendCodepointToSpan(var lb, cp, cw)
+					p = nx
 				}
+				FlushSpan(var lb)
+				lb.y += 19i32
+				lb.lineHasContent = false
 			}
 			lineStart = i + 1
 		}
@@ -954,7 +1065,8 @@ pub fun LayoutPlainText(text: Slice[U8], baseUrl: String) -> PageLayout {
 pub fun BuiltinHomeHtml() -> String {
 	"<html><head><title>LinOS Browser</title></head><body>" +
 	"<h1>LinOS Pure-Lin Browser</h1>" +
-	"<p>Welcome to the <b>LinOS Wave 4</b> graphical web browser — written in <i>100% pure Lin</i> with zero C, zero assembly, and real <b>RFC 8446 TLS 1.3</b> encryption.</p>" +
+	"<p>Welcome to the <b>LinOS Wave 4</b> graphical web browser &mdash; written in <i>100% pure Lin</i> with zero C, zero assembly, and real <b>RFC 8446 TLS 1.3</b> encryption.</p>" +
+	"<p><b>中文支持测试</b> &mdash; 纯 Lin TrueType (<code>glyf/loca</code>) 抗锯齿字体引擎 &check; &middot; 支持 UTF-8、HTML 实体与中英文混排自动换行。</p>" +
 	"<hr>" +
 	"<h2>Quick Links</h2>" +
 	"<ul>" +
@@ -966,7 +1078,7 @@ pub fun BuiltinHomeHtml() -> String {
 	"<pre>Protocol  : HTTP/1.1 (Content-Length, chunked, 301/302 redirects)\n" +
 	"Security  : TLS 1.3 (X25519 + AES-GCM / ChaCha20-Poly1305)\n" +
 	"DNS       : Pure-Lin RFC 1035 UDP A-record (10.0.2.3:53)\n" +
-	"Rendering : 1024x640 XRGB8888, 8x16 ASCII font, clickable links</pre>" +
+	"Typography: 8x16 ASCII + TrueType CJK (4x4 AA, 1024-entry cache)</pre>" +
 	"<blockquote>Click the URL bar above to enter an address, or click any blue link on this page. Use <b>Up/Down/PgUp/PgDn</b> to scroll and <b>Ctrl+Q</b> to quit.</blockquote>" +
 	"</body></html>"
 }
