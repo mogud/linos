@@ -1137,6 +1137,292 @@ pub fun BlitImageClip(
 	}
 }
 
+pub fun DrawBoxShadowClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	w: I32,
+	h: I32,
+	radius: I32,
+	sx: I32,
+	sy: I32,
+	blur: I32,
+	spread: I32,
+	rgb: U32,
+	alpha: U8,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if w <= 0i32 || h <= 0i32 || alpha == 0u8 {
+		return
+	}
+	let effBlur = if blur < 0i32 { 0i32 } else if blur > 24i32 { 24i32 } else { blur }
+	let baseX = x + sx - spread
+	let baseY = y + sy - spread
+	let baseW = w + 2i32 * spread
+	let baseH = h + 2i32 * spread
+	let baseR = if radius + spread > 0i32 { radius + spread } else { 0i32 }
+	if baseW <= 0i32 || baseH <= 0i32 {
+		return
+	}
+	if effBlur == 0i32 {
+		DrawBoxClip(
+			buf, stride, baseX, baseY, baseW, baseH,
+			rgb, alpha,
+			0i32, 0i32, 0i32, 0i32,
+			0u32, 0u32, 0u32, 0u32,
+			baseR, clipX0, clipX1, clipY0, clipY1,
+		)
+		return
+	}
+	let step = if effBlur >= 16i32 { 3i32 } else { 2i32 }
+	let rings = (effBlur / step) + 1i32
+	let denom = if rings > 0i32 { rings } else { 1i32 }
+	var ring = effBlur
+	for ring >= 0i32 {
+		let t = 1.0 - (ring as F64) / ((effBlur + step) as F64)
+		let ringAlphaF = (alpha as F64) * t * t / (denom as F64) * 1.4
+		let ra = if ringAlphaF < 1.0 { 0u8 } else if ringAlphaF > 255.0 { 255u8 } else { ringAlphaF as U8 }
+		if ra > 0u8 {
+			DrawBoxClip(
+				buf, stride,
+				baseX - ring, baseY - ring,
+				baseW + 2i32 * ring, baseH + 2i32 * ring,
+				rgb, ra,
+				0i32, 0i32, 0i32, 0i32,
+				0u32, 0u32, 0u32, 0u32,
+				baseR + ring,
+				clipX0, clipX1, clipY0, clipY1,
+			)
+		}
+		ring -= step
+	}
+}
+
+pub fun DrawGradientBoxClip(
+	buf: *U32,
+	stride: I32,
+	x: I32,
+	y: I32,
+	w: I32,
+	h: I32,
+	angleDeg: I32,
+	c0Rgb: U32,
+	c0Alpha: U8,
+	c1Rgb: U32,
+	c1Alpha: U8,
+	borderT: I32,
+	borderR: I32,
+	borderB: I32,
+	borderL: I32,
+	colT: U32,
+	colR: U32,
+	colB: U32,
+	colL: U32,
+	radius: I32,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if w <= 0i32 || h <= 0i32 {
+		return
+	}
+	var cx0 = if clipX0 < 0i32 { 0i32 } else { clipX0 }
+	var cx1 = if clipX1 > stride { stride } else { clipX1 }
+	var sx0 = if x < cx0 { cx0 } else { x }
+	var sx1 = if x + w > cx1 { cx1 } else { x + w }
+	var sy0 = if y < clipY0 { clipY0 } else { y }
+	var sy1 = if y + h > clipY1 { clipY1 } else { y + h }
+	if sx0 >= sx1 || sy0 >= sy1 {
+		return
+	}
+
+	let rad = ClampRadius(radius, w, h)
+	let angRad = (angleDeg as F64) * 3.14159265358979323846 / 180.0
+	let dx = SvgSin(angRad)
+	let dy = -SvgCos(angRad)
+	let wF = w as F64
+	let hF = h as F64
+	let halfW = wF * 0.5
+	let halfH = hF * 0.5
+	let maxProj = (if dx < 0.0 { -dx } else { dx }) * halfW + (if dy < 0.0 { -dy } else { dy }) * halfH
+	let span = if maxProj > 0.001 { maxProj * 2.0 } else { 1.0 }
+
+	let r0 = ((c0Rgb >> 16u32) & 0xFFu32) as F64
+	let g0 = ((c0Rgb >> 8u32) & 0xFFu32) as F64
+	let b0 = (c0Rgb & 0xFFu32) as F64
+	let a0 = c0Alpha as F64
+	let r1 = ((c1Rgb >> 16u32) & 0xFFu32) as F64
+	let g1 = ((c1Rgb >> 8u32) & 0xFFu32) as F64
+	let b1 = (c1Rgb & 0xFFu32) as F64
+	let a1 = c1Alpha as F64
+
+	var py = sy0
+	for py < sy1 {
+		let ly = py - y
+		let pyOff = (ly as F64) + 0.5 - halfH
+		let dyTerm = pyOff * dy + maxProj
+		var px = sx0
+		for px < sx1 {
+			let lx = px - x
+			let cov = if rad > 0i32 { RoundedRectCoverage(lx, ly, w, h, rad) } else { 255u8 }
+			if cov > 0u8 {
+				let pxOff = (lx as F64) + 0.5 - halfW
+				var t = (pxOff * dx + dyTerm) / span
+				if t < 0.0 { t = 0.0 }
+				if t > 1.0 { t = 1.0 }
+				let inv = 1.0 - t
+				let rr = (r0 * inv + r1 * t) as U32
+				let gg = (g0 * inv + g1 * t) as U32
+				let bb = (b0 * inv + b1 * t) as U32
+				let aa = (a0 * inv + a1 * t) as U32
+				let rgb = (rr << 16u32) | (gg << 8u32) | bb
+				let effA = if cov == 255u8 { aa as U8 } else { ((aa * (cov as U32)) / 255u32) as U8 }
+				if effA > 0u8 {
+					BlendPixelXYClip(buf, stride, px, py, rgb, effA, cx0, cx1, clipY0, clipY1)
+				}
+			}
+			px += 1i32
+		}
+		py += 1i32
+	}
+
+	if borderT > 0i32 || borderR > 0i32 || borderB > 0i32 || borderL > 0i32 {
+		DrawBoxClip(
+			buf, stride, x, y, w, h,
+			0u32, 0u8,
+			borderT, borderR, borderB, borderL,
+			colT, colR, colB, colL,
+			rad, cx0, cx1, clipY0, clipY1,
+		)
+	}
+}
+
+pub fun BlitImageCoverClip(
+	buf: *U32,
+	stride: I32,
+	dx: I32,
+	dy: I32,
+	dw: I32,
+	dh: I32,
+	imgW: I32,
+	imgH: I32,
+	rgba: List[U8],
+	radius: I32,
+	clipX0: I32,
+	clipX1: I32,
+	clipY0: I32,
+	clipY1: I32,
+) {
+	if dw <= 0i32 || dh <= 0i32 || imgW <= 0i32 || imgH <= 0i32 {
+		return
+	}
+	let need = (imgW as I64) * (imgH as I64) * 4
+	if rgba.Len() < need {
+		return
+	}
+	var cx0 = if clipX0 < 0i32 { 0i32 } else { clipX0 }
+	var cx1 = if clipX1 > stride { stride } else { clipX1 }
+	var sx0 = if dx < cx0 { cx0 } else { dx }
+	var sx1 = if dx + dw > cx1 { cx1 } else { dx + dw }
+	var sy0 = if dy < clipY0 { clipY0 } else { dy }
+	var sy1 = if dy + dh > clipY1 { clipY1 } else { dy + dh }
+	if sx0 >= sx1 || sy0 >= sy1 {
+		return
+	}
+
+	let imgW64 = imgW as I64
+	let imgH64 = imgH as I64
+	let dw64 = dw as I64
+	let dh64 = dh as I64
+	var cropX: I64 = 0
+	var cropY: I64 = 0
+	var cropW: I64 = imgW64
+	var cropH: I64 = imgH64
+	if imgW64 * dh64 > dw64 * imgH64 {
+		cropW = (imgH64 * dw64) / dh64
+		if cropW < 1 { cropW = 1 }
+		cropX = (imgW64 - cropW) / 2
+	} else {
+		cropH = (imgW64 * dh64) / dw64
+		if cropH < 1 { cropH = 1 }
+		cropY = (imgH64 - cropH) / 2
+	}
+
+	let rad = ClampRadius(radius, dw, dh)
+	let maxSx = imgW64 - 1
+	let maxSy = imgH64 - 1
+	var py = sy0
+	for py < sy1 {
+		let ly = py - dy
+		let syFp = (cropY << 8) + ((ly as I64) * cropH * 256) / dh64
+		var y0 = syFp >> 8
+		var fy = syFp & 255
+		if y0 > maxSy {
+			y0 = maxSy
+			fy = 0
+		}
+		if y0 < 0 {
+			y0 = 0
+			fy = 0
+		}
+		let y1 = if y0 < maxSy { y0 + 1 } else { maxSy }
+		let invFy = 256 - fy
+		let row0 = y0 * imgW64 * 4
+		let row1 = y1 * imgW64 * 4
+
+		var px = sx0
+		for px < sx1 {
+			let lx = px - dx
+			let sxFp = (cropX << 8) + ((lx as I64) * cropW * 256) / dw64
+			var x0 = sxFp >> 8
+			var fx = sxFp & 255
+			if x0 > maxSx {
+				x0 = maxSx
+				fx = 0
+			}
+			if x0 < 0 {
+				x0 = 0
+				fx = 0
+			}
+			let x1 = if x0 < maxSx { x0 + 1 } else { maxSx }
+			let invFx = 256 - fx
+
+			let i00 = row0 + x0 * 4
+			let i10 = row0 + x1 * 4
+			let i01 = row1 + x0 * 4
+			let i11 = row1 + x1 * 4
+
+			let w00 = invFx * invFy
+			let w10 = fx * invFy
+			let w01 = invFx * fy
+			let w11 = fx * fy
+
+			let aS = (rgba[i00 + 3] as I64 * w00 + rgba[i10 + 3] as I64 * w10 + rgba[i01 + 3] as I64 * w01 + rgba[i11 + 3] as I64 * w11) >> 16
+			if aS > 0 {
+				var a = if aS > 255 { 255u8 } else { aS as U8 }
+				if rad > 0i32 {
+					let cov = RoundedRectCoverage(lx, ly, dw, dh, rad)
+					a = (((a as U32) * (cov as U32)) / 255u32) as U8
+				}
+				if a > 0u8 {
+					let r = (rgba[i00] as I64 * w00 + rgba[i10] as I64 * w10 + rgba[i01] as I64 * w01 + rgba[i11] as I64 * w11) >> 16
+					let g = (rgba[i00 + 1] as I64 * w00 + rgba[i10 + 1] as I64 * w10 + rgba[i01 + 1] as I64 * w01 + rgba[i11 + 1] as I64 * w11) >> 16
+					let b = (rgba[i00 + 2] as I64 * w00 + rgba[i10 + 2] as I64 * w10 + rgba[i01 + 2] as I64 * w01 + rgba[i11 + 2] as I64 * w11) >> 16
+					let rgb = ((r as U32) << 16u32) | ((g as U32) << 8u32) | (b as U32)
+					BlendPixelXYClip(buf, stride, px, py, rgb, a, cx0, cx1, clipY0, clipY1)
+				}
+			}
+			px += 1i32
+		}
+		py += 1i32
+	}
+}
+
 pub fun DrawRoundedCardClip(
 	buf: *U32,
 	stride: I32,

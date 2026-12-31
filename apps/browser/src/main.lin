@@ -1,6 +1,7 @@
-// LinOS Wave 4 (M4.2) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
-// Supports DOM, CSS3 cascade/Flexbox/Grid, gzip/deflate, PNG/JPEG/Data-URI images,
-// #fragment anchors, and anti-aliased TrueType CJK typography.
+// LinOS Wave 4 (M4.3) pure-Lin graphical HTTP + TLS 1.3 HTTPS Browser (`BROWSER.A`).
+// Supports DOM, CSS3 cascade/Flexbox/Grid/Absolute, box-shadow, linear-gradient,
+// background-image: url(...) cover, SVG sprites & inline SVG, gzip/deflate,
+// PNG/JPEG/Data-URI images, #fragment anchors, and anti-aliased TrueType CJK typography.
 // Built with: lin build --target x86_64-custom --static -P pal_fs=true -P pal_process=true -P pal_net=true apps/browser -o build/esp/APPS/BROWSER.A
 
 import std.fs
@@ -16,6 +17,7 @@ const VIEW_H: I32 = VIEW_Y1 - VIEW_Y0
 const PAGE_VIEW_W: I32 = WIN_W - 10i32
 
 const MAX_EXTERNAL_CSS: I64 = 4
+const MAX_SVG_SPRITES: I64 = 4
 const MAX_PAGE_IMAGES: I64 = 16
 
 const WIN_EVT_KEY_DOWN: U32 = 1u32
@@ -253,7 +255,6 @@ fun StrListContains(list: List[String], target: String) -> Bool {
 }
 
 fun DecodeDataUriImage(uri: String) -> DecodedImage ! String {
-	// Format: data:image/png;base64,<payload>
 	let bs = uri.Bytes()
 	var comma: I64 = -1
 	var i: I64 = 0
@@ -273,6 +274,56 @@ fun DecodeDataUriImage(uri: String) -> DecodedImage ! String {
 	}
 	let raw = DecodeBase64(bs[comma + 1..bs.Len()])
 	DecodeImageBytes(raw.AsSlice())
+}
+
+fun TryFetchAndAddImage(
+	rawSrc: String,
+	baseUrl: String,
+	fetchExternal: Bool,
+	seen: List[String],
+	imgUrlMap: List[String],
+	pageImages: List[DecodedImage],
+) {
+	if pageImages.Len() >= MAX_PAGE_IMAGES {
+		return
+	}
+	let s = StrTrim(rawSrc)
+	if s.Len() == 0 {
+		return
+	}
+	let isData = StrStartsWithCI(s, "data:")
+	let resolved = if isData { s } else { ResolveUrl(baseUrl, s) }
+	if StrListContains(seen, resolved) {
+		return
+	}
+	seen.Push(resolved)
+
+	if isData {
+		match DecodeDataUriImage(s) {
+			.Ok(img) => {
+				Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " data:uri")
+				imgUrlMap.Push(resolved)
+				pageImages.Push(img)
+			}
+			.Err(_) => {}
+		}
+	} else if fetchExternal {
+		match HttpGet(resolved, true) {
+			.Ok(iResp) => {
+				if iResp.status >= 200 && iResp.status < 300 && iResp.body.Len() > 0 {
+					match DecodeImageBytes(iResp.body.AsSlice()) {
+						.Ok(img) => {
+							Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " " + resolved)
+							imgUrlMap.Push(resolved)
+							pageImages.Push(img)
+						}
+						.Err(_) => {}
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+	}
 }
 
 fun BuildHtmlLayout(htmlBytes: Slice[U8], baseUrl: String, fr: FontRenderer, fetchExternal: Bool) -> PageLayout {
@@ -309,52 +360,26 @@ fun BuildHtmlLayout(htmlBytes: Slice[U8], baseUrl: String, fr: FontRenderer, fet
 		isi += 1
 	}
 
-	// 2. Collect unique <img> URLs (up to 16) and decode PNG/JPEG/Data-URI images
-	let pageImages: List[DecodedImage] = []
-	let imgUrlMap: List[String] = []
-	let seen: List[String] = []
-	var ni: I64 = 0
-	for ni < doc.nodes.Len() && pageImages.Len() < MAX_PAGE_IMAGES {
-		let nd = doc.nodes[ni]
-		ni += 1
-		if nd.kind != NODE_ELEMENT || nd.tag != "img" {
-			continue
-		}
-		let rawSrc = match DomGetAttr(nd, "src") {
-			.Some(s) => StrTrim(s)
-			.None => ""
-		}
-		if rawSrc.Len() == 0 {
-			continue
-		}
-		let isData = StrStartsWithCI(rawSrc, "data:")
-		let resolved = if isData { rawSrc } else { ResolveUrl(baseUrl, rawSrc) }
-		if StrListContains(seen, resolved) {
-			continue
-		}
-		seen.Push(resolved)
-
-		if isData {
-			match DecodeDataUriImage(rawSrc) {
-				.Ok(img) => {
-					Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " data:uri")
-					imgUrlMap.Push(resolved)
-					pageImages.Push(img)
-				}
-				.Err(_) => {}
-			}
-		} else if fetchExternal {
-			match HttpGet(resolved, true) {
-				.Ok(iResp) => {
-					if iResp.status >= 200 && iResp.status < 300 && iResp.body.Len() > 0 {
-						match DecodeImageBytes(iResp.body.AsSlice()) {
-							.Ok(img) => {
-								Println("BROWSER_IMG_OK " + img.width.ToString() + "x" + img.height.ToString() + " " + resolved)
-								imgUrlMap.Push(resolved)
-								pageImages.Push(img)
-							}
-							.Err(_) => {}
-						}
+	// 2. Fetch up to 4 unique SVG sprite sheets
+	let svgSheets: List[SvgSpriteSheet] = []
+	if fetchExternal {
+		let seenSprites: List[String] = []
+		var spi: I64 = 0
+		var fetchedSp: I64 = 0
+		for spi < doc.svgSpriteHrefs.Len() && fetchedSp < MAX_SVG_SPRITES {
+			let href = StrTrim(doc.svgSpriteHrefs[spi])
+			spi += 1
+			if href.Len() == 0 { continue }
+			let spUrl = ResolveUrl(baseUrl, href)
+			if StrListContains(seenSprites, spUrl) { continue }
+			seenSprites.Push(spUrl)
+			match HttpGet(spUrl, true) {
+				.Ok(spResp) => {
+					if spResp.status >= 200 && spResp.status < 300 && spResp.body.Len() > 0 {
+						let sheet = ParseSvgSprites(spUrl, spResp.body.AsSlice())
+						Println("BROWSER_SVG_OK " + spUrl + " " + sheet.symbols.Len().ToString() + " symbols")
+						svgSheets.Push(sheet)
+						fetchedSp += 1
 					}
 				}
 				.Err(_) => {}
@@ -362,8 +387,29 @@ fun BuildHtmlLayout(htmlBytes: Slice[U8], baseUrl: String, fr: FontRenderer, fet
 		}
 	}
 
+	// 3. Compute styles BEFORE fetching images so CSS background-image: url(...) is discovered too
 	let styles = ComputeDocumentStyles(doc, sheets, PAGE_VIEW_W)
-	LayoutDom(doc, styles, fr, baseUrl, pageImages, imgUrlMap, PAGE_VIEW_W)
+
+	// 4. Collect unique <img src> and CSS background-image URLs (up to 16 total)
+	let pageImages: List[DecodedImage] = []
+	let imgUrlMap: List[String] = []
+	let seen: List[String] = []
+	var ni: I64 = 0
+	for ni < doc.nodes.Len() && pageImages.Len() < MAX_PAGE_IMAGES {
+		let nd = doc.nodes[ni]
+		if nd.kind == NODE_ELEMENT && nd.tag == "img" {
+			match DomGetAttr(nd, "src") {
+				.Some(s) => TryFetchAndAddImage(s, baseUrl, fetchExternal, seen, imgUrlMap, pageImages)
+				.None => {}
+			}
+		}
+		if ni < styles.Len() && styles[ni].bgImageUrl.Len() > 0 {
+			TryFetchAndAddImage(styles[ni].bgImageUrl, baseUrl, fetchExternal, seen, imgUrlMap, pageImages)
+		}
+		ni += 1
+	}
+
+	LayoutDom(doc, styles, fr, baseUrl, pageImages, imgUrlMap, svgSheets, PAGE_VIEW_W)
 }
 
 fun RenderFrame(var st: BrowserState, buf: *U32) {
@@ -372,25 +418,72 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 
 	let sy = st.scrollY
 
-	// 2. AA rounded / alpha / bordered boxes
+	// 2. Boxes: outer shadow -> cover background image / linear gradient / solid rounded box
 	var bi: I64 = 0
 	for bi < st.layout.boxes.Len() {
 		let b = st.layout.boxes[bi]
 		let dy = VIEW_Y0 + b.y - sy
-		if dy + b.h >= VIEW_Y0 && dy < VIEW_Y1 {
-			DrawBoxClip(
-				buf, WIN_W, b.x, dy, b.w, b.h,
-				b.bgRgb, b.bgAlpha,
-				b.borderT, b.borderR, b.borderB, b.borderL,
-				b.colT, b.colR, b.colB, b.colL,
-				b.radius,
-				0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
-			)
+		let padShadow = if b.shadowValid { b.shadowBlur + b.shadowSpread + 24i32 } else { 0i32 }
+		if dy + b.h + padShadow >= VIEW_Y0 && dy - padShadow < VIEW_Y1 {
+			if b.shadowValid {
+				DrawBoxShadowClip(
+					buf, WIN_W, b.x, dy, b.w, b.h, b.radius,
+					b.shadowX, b.shadowY, b.shadowBlur, b.shadowSpread,
+					b.shadowRgb, b.shadowAlpha,
+					0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+				)
+			}
+			if b.bgImgIdx >= 0 && b.bgImgIdx < st.layout.pageImages.Len() {
+				let bgImg = st.layout.pageImages[b.bgImgIdx]
+				if b.bgCover {
+					BlitImageCoverClip(
+						buf, WIN_W, b.x, dy, b.w, b.h,
+						bgImg.width, bgImg.height, bgImg.rgba,
+						b.radius,
+						0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+					)
+				} else {
+					BlitImageClip(
+						buf, WIN_W, b.x, dy, b.w, b.h,
+						bgImg.width, bgImg.height, bgImg.rgba,
+						b.radius,
+						0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+					)
+				}
+				if b.borderT > 0i32 || b.borderR > 0i32 || b.borderB > 0i32 || b.borderL > 0i32 {
+					DrawBoxClip(
+						buf, WIN_W, b.x, dy, b.w, b.h,
+						0u32, 0u8,
+						b.borderT, b.borderR, b.borderB, b.borderL,
+						b.colT, b.colR, b.colB, b.colL,
+						b.radius,
+						0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+					)
+				}
+			} else if b.gradValid {
+				DrawGradientBoxClip(
+					buf, WIN_W, b.x, dy, b.w, b.h, b.gradAngleDeg,
+					b.gradC0Rgb, b.gradC0Alpha, b.gradC1Rgb, b.gradC1Alpha,
+					b.borderT, b.borderR, b.borderB, b.borderL,
+					b.colT, b.colR, b.colB, b.colL,
+					b.radius,
+					0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+				)
+			} else {
+				DrawBoxClip(
+					buf, WIN_W, b.x, dy, b.w, b.h,
+					b.bgRgb, b.bgAlpha,
+					b.borderT, b.borderR, b.borderB, b.borderL,
+					b.colT, b.colR, b.colB, b.colL,
+					b.radius,
+					0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+				)
+			}
 		}
 		bi += 1
 	}
 
-	// 3. Decoded PNG/JPEG/Data-URI images (bilinear scaled, alpha-blended, rounded corners)
+	// 3. Decoded PNG/JPEG/Data-URI images
 	var ii: I64 = 0
 	for ii < st.layout.images.Len() {
 		let im = st.layout.images[ii]
@@ -407,7 +500,22 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 		ii += 1
 	}
 
-	// 4. All-TrueType text spans (ASCII + Unicode CJK at arbitrary px sizes)
+	// 4. Anti-aliased SVG vector icons & sprite symbols
+	var svi: I64 = 0
+	for svi < st.layout.svgs.Len() {
+		let sv = st.layout.svgs[svi]
+		let dy = VIEW_Y0 + sv.y - sy
+		if dy + sv.h >= VIEW_Y0 && dy < VIEW_Y1 {
+			RenderSvgMarkupClip(
+				buf, WIN_W, sv.x, dy, sv.w, sv.h,
+				sv.viewW, sv.viewH, sv.markup, sv.color, sv.strokeW,
+				0i32, PAGE_VIEW_W, VIEW_Y0, VIEW_Y1,
+			)
+		}
+		svi += 1
+	}
+
+	// 5. All-TrueType text spans
 	var si: I64 = 0
 	for si < st.layout.spans.Len() {
 		let sp = st.layout.spans[si]
@@ -426,7 +534,7 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 		si += 1
 	}
 
-	// 5. Vertical scrollbar indicator (right edge)
+	// 6. Vertical scrollbar indicator (right edge)
 	if st.maxScroll > 0i32 {
 		let trackX = WIN_W - 10i32
 		FillRectClip(buf, WIN_W, trackX, VIEW_Y0, 10i32, VIEW_H, COL_SCROLL_TRACK, VIEW_Y0, VIEW_Y1)
@@ -438,7 +546,7 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 		DrawRoundedCardClip(buf, WIN_W, trackX + 1i32, thumbY, 8i32, thumbH, COL_SCROLL_THUMB, COL_SCROLL_THUMB, VIEW_Y0, VIEW_Y1)
 	}
 
-	// 6. Top 46px dark-slate toolbar (crisp 8x16 ASCII chrome)
+	// 7. Top 46px dark-slate toolbar (crisp 8x16 ASCII chrome)
 	FillRectClip(buf, WIN_W, 0i32, 0i32, WIN_W, TOOLBAR_H, COL_CHROME_BG, 0i32, WIN_H)
 	FillRectClip(buf, WIN_W, 0i32, TOOLBAR_H - 1i32, WIN_W, 1i32, COL_CHROME_BORDER, 0i32, WIN_H)
 
@@ -493,7 +601,7 @@ fun RenderFrame(var st: BrowserState, buf: *U32) {
 	let codeFg = if st.httpCode == "200" { 0x0034D399u32 } else if st.httpCode == "ERR" { 0x00F87171u32 } else { 0x00FBBF24u32 }
 	DrawTextClip(var st.fr, buf, WIN_W, CODE_X, BTN_Y + 7i32, st.httpCode, codeFg, 1i32, true, false, false, WIN_W - 6i32, 0i32, TOOLBAR_H)
 
-	// 7. Bottom 24px status bar
+	// 8. Bottom 24px status bar
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, STATUS_H, COL_STATUS_BG, VIEW_Y1, WIN_H)
 	FillRectClip(buf, WIN_W, 0i32, VIEW_Y1, WIN_W, 1i32, COL_CHROME_BORDER, VIEW_Y1, WIN_H)
 	let leftStatus = if st.hoverHref.Len() > 0 { "-> " + st.hoverHref } else { st.statusMsg }
@@ -526,7 +634,6 @@ fun NavigateTo(var st: BrowserState, fb: List[U32], targetUrl: String, pushHisto
 		return
 	}
 
-	// Same-page #fragment jump (without refetching)
 	let frag = ExtractUrlFragment(raw)
 	let baseTarget = StripUrlFragment(raw)
 	if StrStartsWith(raw, "#") || (frag.Len() > 0 && baseTarget == StripUrlFragment(st.currentUrl) && st.currentUrl.Len() > 0) {
@@ -695,6 +802,7 @@ pub fun Main() {
 		boxes: []
 		images: []
 		pageImages: []
+		svgs: []
 		spans: []
 		links: []
 		anchors: []
@@ -754,15 +862,15 @@ pub fun Main() {
 					break
 				}
 				if st.urlFocused {
-					if evt.ch == 27u32 { // Esc
+					if evt.ch == 27u32 {
 						st.urlFocused = false
 						SetUrlEdit(var st, st.currentUrl)
 						st.dirty = true
-					} else if evt.ch == 10u32 || evt.ch == 13u32 { // Enter
+					} else if evt.ch == 10u32 || evt.ch == 13u32 {
 						st.urlFocused = false
 						let target = String.FromBytes(st.urlEdit.AsSlice())
 						NavigateTo(var st, fb, target, true)
-					} else if evt.ch == 8u32 { // Backspace
+					} else if evt.ch == 8u32 {
 						if st.urlEdit.Len() > 0 {
 							_ = st.urlEdit.Pop()
 							st.dirty = true
@@ -794,12 +902,12 @@ pub fun Main() {
 					} else if evt.code == KEY_END || evt.code == 0x4Fu32 {
 						st.scrollY = st.maxScroll
 						st.dirty = true
-					} else if evt.ch == 114u32 || evt.ch == 82u32 { // r / R reload
+					} else if evt.ch == 114u32 || evt.ch == 82u32 {
 						NavigateTo(var st, fb, st.currentUrl, false)
-					} else if evt.ch == 108u32 || evt.ch == 76u32 { // l / L focus URL
+					} else if evt.ch == 108u32 || evt.ch == 76u32 {
 						st.urlFocused = true
 						st.dirty = true
-					} else if evt.ch == 8u32 { // Backspace -> back
+					} else if evt.ch == 8u32 {
 						if st.history.Len() > 0 {
 							match st.history.Pop() {
 								.Some(prev) => NavigateTo(var st, fb, prev, false)

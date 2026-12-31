@@ -1,6 +1,6 @@
-// Pure-Lin CSS Box, Inline, Flexbox, Grid, List & Image Layout Engine (M4.2).
-// Produces a flat display list of AA rounded boxes, images, text spans, link hit regions,
-// and #fragment anchor targets for 1024x640 XRGB8888 rendering.
+// Pure-Lin CSS Box, Inline, Flexbox, Grid, Absolute, Shadow, Gradient, SVG & Image Layout Engine (M4.3).
+// Produces a flat display list of shadowed/gradient/cover-image AA rounded boxes, images,
+// SVG icons, text spans, link hit regions, and #fragment anchor targets for 1024x640 XRGB8888 rendering.
 
 pub struct DrawBox {
 	pub x: I32
@@ -18,6 +18,21 @@ pub struct DrawBox {
 	pub colB: U32
 	pub colL: U32
 	pub radius: I32
+	pub shadowValid: Bool
+	pub shadowX: I32
+	pub shadowY: I32
+	pub shadowBlur: I32
+	pub shadowSpread: I32
+	pub shadowRgb: U32
+	pub shadowAlpha: U8
+	pub gradValid: Bool
+	pub gradAngleDeg: I32
+	pub gradC0Rgb: U32
+	pub gradC0Alpha: U8
+	pub gradC1Rgb: U32
+	pub gradC1Alpha: U8
+	pub bgImgIdx: I64
+	pub bgCover: Bool
 }
 
 pub struct DrawImage {
@@ -27,6 +42,18 @@ pub struct DrawImage {
 	pub h: I32
 	pub imgIdx: I64
 	pub radius: I32
+}
+
+pub struct DrawSvg {
+	pub x: I32
+	pub y: I32
+	pub w: I32
+	pub h: I32
+	pub viewW: F64
+	pub viewH: F64
+	pub markup: String
+	pub color: U32
+	pub strokeW: F64
 }
 
 pub struct DrawSpan {
@@ -62,6 +89,7 @@ pub struct PageLayout {
 	pub boxes: List[DrawBox]
 	pub images: List[DrawImage]
 	pub pageImages: List[DecodedImage]
+	pub svgs: List[DrawSvg]
 	pub spans: List[DrawSpan]
 	pub links: List[LinkHit]
 	pub anchors: List[AnchorTarget]
@@ -75,9 +103,11 @@ struct LayoutCtx {
 	baseUrl: String
 	pageImages: List[DecodedImage]
 	imgUrlMap: List[String]
+	svgSheets: List[SvgSpriteSheet]
 	viewportW: I32
 	boxes: List[DrawBox]
 	images: List[DrawImage]
+	svgs: List[DrawSvg]
 	spans: List[DrawSpan]
 	links: List[LinkHit]
 	anchors: List[AnchorTarget]
@@ -86,6 +116,7 @@ struct LayoutCtx {
 struct DisplayMark {
 	b: I64
 	img: I64
+	svg: I64
 	sp: I64
 	lk: I64
 	an: I64
@@ -95,6 +126,7 @@ fun TakeMark(ctx: LayoutCtx) -> DisplayMark {
 	DisplayMark{
 		b: ctx.boxes.Len()
 		img: ctx.images.Len()
+		svg: ctx.svgs.Len()
 		sp: ctx.spans.Len()
 		lk: ctx.links.Len()
 		an: ctx.anchors.Len()
@@ -121,6 +153,14 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		ctx.images[i] = im
 		i += 1
 	}
+	i = m.svg
+	for i < ctx.svgs.Len() {
+		var sv = ctx.svgs[i]
+		sv.x += dx
+		sv.y += dy
+		ctx.svgs[i] = sv
+		i += 1
+	}
 	i = m.sp
 	for i < ctx.spans.Len() {
 		var sp = ctx.spans[i]
@@ -143,6 +183,55 @@ fun ShiftSince(var ctx: LayoutCtx, m: DisplayMark, dx: I32, dy: I32) {
 		an.y += dy
 		ctx.anchors[i] = an
 		i += 1
+	}
+}
+
+/// Moves newly emitted background boxes (`[am.b..end)`) and images (`[am.img..end)`)
+/// behind parent's foreground children (right after `insertBoxIdx` / `insertImgIdx`).
+fun MoveBoxesBehind(var ctx: LayoutCtx, fromIdx: I64, targetIdx: I64) {
+	if targetIdx < 0 || targetIdx >= fromIdx || fromIdx >= ctx.boxes.Len() {
+		return
+	}
+	let saved: List[DrawBox] = []
+	var i = fromIdx
+	for i < ctx.boxes.Len() {
+		saved.Push(ctx.boxes[i])
+		i += 1
+	}
+	let count = saved.Len()
+	// Shift [targetIdx..fromIdx) right by `count`
+	var j = fromIdx - 1
+	for j >= targetIdx {
+		ctx.boxes[j + count] = ctx.boxes[j]
+		j -= 1
+	}
+	var k: I64 = 0
+	for k < count {
+		ctx.boxes[targetIdx + k] = saved[k]
+		k += 1
+	}
+}
+
+fun MoveImagesBehind(var ctx: LayoutCtx, fromIdx: I64, targetIdx: I64) {
+	if targetIdx < 0 || targetIdx >= fromIdx || fromIdx >= ctx.images.Len() {
+		return
+	}
+	let saved: List[DrawImage] = []
+	var i = fromIdx
+	for i < ctx.images.Len() {
+		saved.Push(ctx.images[i])
+		i += 1
+	}
+	let count = saved.Len()
+	var j = fromIdx - 1
+	for j >= targetIdx {
+		ctx.images[j + count] = ctx.images[j]
+		j -= 1
+	}
+	var k: I64 = 0
+	for k < count {
+		ctx.images[targetIdx + k] = saved[k]
+		k += 1
 	}
 }
 
@@ -176,8 +265,28 @@ fun ResolveRadius(st: ComputedStyle, w: I32, h: I32) -> I32 {
 	if st.borderRadius > maxR { maxR } else if st.borderRadius < 0i32 { 0i32 } else { st.borderRadius }
 }
 
-fun HasVisibleBg(st: ComputedStyle) -> Bool {
-	st.bg.valid && st.bg.alpha > 0u8
+fun LookupImgIdx(ctx: LayoutCtx, rawSrc: String) -> I64 {
+	let s = StrTrim(rawSrc)
+	if s.Len() == 0 {
+		return -1
+	}
+	let resolved = if StrStartsWithCI(s, "data:") { s } else { ResolveUrl(ctx.baseUrl, s) }
+	var i: I64 = 0
+	for i < ctx.imgUrlMap.Len() {
+		if ctx.imgUrlMap[i] == resolved || ctx.imgUrlMap[i] == s {
+			if i < ctx.pageImages.Len() {
+				return i
+			}
+			return -1
+		}
+		i += 1
+	}
+	-1
+}
+
+fun HasVisibleBg(ctx: LayoutCtx, st: ComputedStyle) -> Bool {
+	(st.bg.valid && st.bg.alpha > 0u8) || st.bgGradValid || st.shadowValid ||
+		(st.bgImageUrl.Len() > 0 && LookupImgIdx(ctx, st.bgImageUrl) >= 0)
 }
 
 fun HasVisibleBorder(st: ComputedStyle) -> Bool {
@@ -188,7 +297,8 @@ fun BorderColOr(c: CssColor, fallback: U32) -> U32 {
 	if c.valid { c.rgb } else { fallback }
 }
 
-fun MakeDrawBox(x: I32, y: I32, w: I32, h: I32, st: ComputedStyle) -> DrawBox {
+fun MakeDrawBox(ctx: LayoutCtx, x: I32, y: I32, w: I32, h: I32, st: ComputedStyle) -> DrawBox {
+	let bgImgIdx = if st.bgImageUrl.Len() > 0 { LookupImgIdx(ctx, st.bgImageUrl) } else { -1 }
 	DrawBox{
 		x: x
 		y: y
@@ -205,6 +315,56 @@ fun MakeDrawBox(x: I32, y: I32, w: I32, h: I32, st: ComputedStyle) -> DrawBox {
 		colB: BorderColOr(st.borderColorB, st.color)
 		colL: BorderColOr(st.borderColorL, st.color)
 		radius: ResolveRadius(st, w, h)
+		shadowValid: st.shadowValid && st.shadowColor.valid && st.shadowColor.alpha > 0u8
+		shadowX: st.shadowX
+		shadowY: st.shadowY
+		shadowBlur: st.shadowBlur
+		shadowSpread: st.shadowSpread
+		shadowRgb: if st.shadowColor.valid { st.shadowColor.rgb } else { 0u32 }
+		shadowAlpha: if st.shadowColor.valid { st.shadowColor.alpha } else { 0u8 }
+		gradValid: st.bgGradValid && st.bgGradC0.valid && st.bgGradC1.valid
+		gradAngleDeg: st.bgGradAngleDeg
+		gradC0Rgb: if st.bgGradC0.valid { st.bgGradC0.rgb } else { 0u32 }
+		gradC0Alpha: if st.bgGradC0.valid { st.bgGradC0.alpha } else { 0u8 }
+		gradC1Rgb: if st.bgGradC1.valid { st.bgGradC1.rgb } else { 0u32 }
+		gradC1Alpha: if st.bgGradC1.valid { st.bgGradC1.alpha } else { 0u8 }
+		bgImgIdx: bgImgIdx
+		bgCover: st.bgSizeCover
+	}
+}
+
+fun MakePlainBox(x: I32, y: I32, w: I32, h: I32, rgb: U32, alpha: U8, bw: I32, bcol: U32, rad: I32) -> DrawBox {
+	DrawBox{
+		x: x
+		y: y
+		w: w
+		h: h
+		bgRgb: rgb
+		bgAlpha: alpha
+		borderT: bw
+		borderR: bw
+		borderB: bw
+		borderL: bw
+		colT: bcol
+		colR: bcol
+		colB: bcol
+		colL: bcol
+		radius: rad
+		shadowValid: false
+		shadowX: 0i32
+		shadowY: 0i32
+		shadowBlur: 0i32
+		shadowSpread: 0i32
+		shadowRgb: 0u32
+		shadowAlpha: 0u8
+		gradValid: false
+		gradAngleDeg: 180i32
+		gradC0Rgb: 0u32
+		gradC0Alpha: 0u8
+		gradC1Rgb: 0u32
+		gradC1Alpha: 0u8
+		bgImgIdx: -1
+		bgCover: false
 	}
 }
 
@@ -232,23 +392,74 @@ fun ParseHtmlDimAttr(node: DomNode, name: String) -> I32 {
 	}
 }
 
-fun LookupImgIdx(ctx: LayoutCtx, rawSrc: String) -> I64 {
-	let s = StrTrim(rawSrc)
-	if s.Len() == 0 {
-		return -1
-	}
-	let resolved = if StrStartsWithCI(s, "data:") { s } else { ResolveUrl(ctx.baseUrl, s) }
-	var i: I64 = 0
-	for i < ctx.imgUrlMap.Len() {
-		if ctx.imgUrlMap[i] == resolved || ctx.imgUrlMap[i] == s {
-			if i < ctx.pageImages.Len() {
-				return i
+fun ParseSvgStrokeWAttr(node: DomNode) -> F64 {
+	match DomGetAttr(node, "stroke-width") {
+		.None => 1.8
+		.Some(raw) => {
+			let bs = StrTrim(raw).Bytes()
+			var intPart: F64 = 0.0
+			var fracPart: F64 = 0.0
+			var fracDiv: F64 = 1.0
+			var seenDot = false
+			var got = false
+			var i: I64 = 0
+			for i < bs.Len() {
+				let b = bs[i]
+				if b >= 0x30u8 && b <= 0x39u8 {
+					got = true
+					let d = (b - 0x30u8) as F64
+					if seenDot {
+						fracDiv = fracDiv * 10.0
+						fracPart = fracPart + d / fracDiv
+					} else {
+						intPart = intPart * 10.0 + d
+					}
+				} else if b == b'.' && !seenDot {
+					seenDot = true
+				} else {
+					break
+				}
+				i += 1
 			}
-			return -1
+			let v = intPart + fracPart
+			if got && v > 0.0 { v } else { 1.8 }
 		}
-		i += 1
 	}
-	-1
+}
+
+fun ResolveSvgContent(ctx: LayoutCtx, node: DomNode) -> struct(String, F64, F64) {
+	if node.svgUseHref.Len() > 0 {
+		let bs = node.svgUseHref.Bytes()
+		var hash: I64 = -1
+		var i: I64 = 0
+		for i < bs.Len() {
+			if bs[i] == b'#' {
+				hash = i
+				break
+			}
+			i += 1
+		}
+		if hash >= 0 {
+			let file = StrTrim(StrSub(node.svgUseHref, 0, hash))
+			let symId = StrTrim(StrSub(node.svgUseHref, hash + 1, bs.Len()))
+			let spriteUrl = if file.Len() > 0 { ResolveUrl(ctx.baseUrl, file) } else { ctx.baseUrl }
+			match LookupSvgSymbol(ctx.svgSheets, spriteUrl, symId) {
+				.Some(sym) => {
+					return .(sym.markup, sym.viewBoxW, sym.viewBoxH)
+				}
+				.None => {
+					// Also try raw file name in case sprite URL was relative
+					match LookupSvgSymbol(ctx.svgSheets, file, symId) {
+						.Some(sym) => return .(sym.markup, sym.viewBoxW, sym.viewBoxH)
+						.None => {}
+					}
+				}
+			}
+		}
+	}
+	let vw = if node.svgViewBoxW > 0.0 { node.svgViewBoxW } else { 24.0 }
+	let vh = if node.svgViewBoxH > 0.0 { node.svgViewBoxH } else { 24.0 }
+	.(node.svgInnerMarkup, vw, vh)
 }
 
 fun ShouldSkipNode(node: DomNode, st: ComputedStyle) -> Bool {
@@ -269,10 +480,10 @@ fun IsBlockLike(node: DomNode, st: ComputedStyle) -> Bool {
 	if node.kind == NODE_TEXT {
 		return false
 	}
-	if node.tag == "hr" || node.tag == "pre" || node.tag == "svg" {
+	if node.tag == "hr" || node.tag == "pre" {
 		return true
 	}
-	if node.tag == "br" {
+	if node.tag == "br" || node.tag == "svg" {
 		return false
 	}
 	if st.display == DISP_BLOCK || st.display == DISP_FLEX || st.display == DISP_GRID {
@@ -350,12 +561,22 @@ fun ResolveImgSize(ctx: LayoutCtx, node: DomNode, st: ComputedStyle, imgIdx: I64
 	.(MaxI32(1i32, dw), MaxI32(1i32, dh))
 }
 
+fun ResolveSvgSize(node: DomNode, st: ComputedStyle) -> struct(I32, I32) {
+	let attrW = ParseHtmlDimAttr(node, "width")
+	let attrH = ParseHtmlDimAttr(node, "height")
+	let defSz = SafeFontSize(st) + 2i32
+	let sw = if st.widthPx > 0i32 { st.widthPx } else if attrW > 0i32 { attrW } else { defSz }
+	let sh = if st.heightPx > 0i32 { st.heightPx } else if attrH > 0i32 { attrH } else { sw }
+	.(MaxI32(8i32, MinI32(160i32, sw)), MaxI32(8i32, MinI32(160i32, sh)))
+}
+
 // --- Inline Token Collection & Line Wrapping ---
 
 const TOK_TEXT: I32 = 0i32
 const TOK_SPACE: I32 = 1i32
 const TOK_BR: I32 = 2i32
 const TOK_IMG: I32 = 3i32
+const TOK_SVG: I32 = 4i32
 
 struct InlineToken {
 	kind: I32
@@ -369,8 +590,8 @@ struct InlineToken {
 	underline: Bool
 	linkHref: String
 	inLink: Bool
-	pillId: I64      // >= 0 groups consecutive tokens inside an inline pill box
-	pillStyleIdx: I64 // node id for inline pill styling
+	pillId: I64
+	pillStyleIdx: I64
 	imgIdx: I64
 	imgNodeId: I64
 	isCjk: Bool
@@ -398,7 +619,7 @@ fun CollectInlineTokens(
 	}
 	let node = ctx.doc.nodes[nodeId]
 	let st = ctx.styles[nodeId]
-	if ShouldSkipNode(node, st) {
+	if ShouldSkipNode(node, st) || st.position == POS_ABSOLUTE {
 		return
 	}
 
@@ -642,7 +863,6 @@ fun CollectInlineTokens(
 		return
 	}
 
-	// Element node inside inline run
 	if node.tag == "br" {
 		out.Push(InlineToken{
 			kind: TOK_BR
@@ -666,10 +886,7 @@ fun CollectInlineTokens(
 	}
 
 	if node.tag == "img" {
-		let src = match DomGetAttr(node, "src") {
-			.Some(s) => s
-			.None => ""
-		}
+		let src = match DomGetAttr(node, "src") { .Some(s) => s; .None => "" }
 		let imgIdx = LookupImgIdx(ctx, src)
 		let .(dw, dh) = ResolveImgSize(ctx, node, st, imgIdx, MaxI32(120i32, ctx.viewportW - 60i32))
 		out.Push(InlineToken{
@@ -694,6 +911,25 @@ fun CollectInlineTokens(
 	}
 
 	if node.tag == "svg" {
+		let .(sw, sh) = ResolveSvgSize(node, st)
+		out.Push(InlineToken{
+			kind: TOK_SVG
+			text: ""
+			widthPx: sw
+			heightPx: sh
+			fg: st.color
+			fontSizePx: SafeFontSize(st)
+			bold: false
+			italic: false
+			underline: false
+			linkHref: linkHref
+			inLink: inLink
+			pillId: pillId
+			pillStyleIdx: pillStyleIdx
+			imgIdx: -1
+			imgNodeId: nodeId
+			isCjk: false
+		})
 		return
 	}
 
@@ -713,10 +949,11 @@ fun CollectInlineTokens(
 
 	var curPillId = pillId
 	var curPillNode = pillStyleIdx
-	let isPill = (HasVisibleBg(st) || HasVisibleBorder(st) || st.padL > 0i32 || st.padR > 0i32) &&
+	let isPill = (HasVisibleBg(ctx, st) || HasVisibleBorder(st) || st.padL > 0i32 || st.padR > 0i32) &&
 		(node.tag == "a" || node.tag == "code" || node.tag == "span" || node.tag == "button" ||
 			node.tag == "em" || node.tag == "strong" || node.tag == "b" || node.tag == "i" || node.tag == "label")
-	if isPill && curPillId < 0 {
+	// Skip empty inline elements with zero children and no explicit dimensions (Fix M4.2 #3!)
+	if isPill && curPillId < 0 && (node.children.Len() > 0 || st.widthPx > 0i32 || st.heightPx > 0i32) {
 		curPillId = pstate.nextPillId
 		pstate.nextPillId += 1
 		curPillNode = nodeId
@@ -768,7 +1005,7 @@ fun FlushInlineLine(
 		0i32
 	}
 
-	// 1. Emit pill background DrawBoxes for grouped inline pill tokens
+	// 1. Emit pill background DrawBoxes (skipping empty zero-width pills — Fix M4.2 #3)
 	var pi: I64 = 0
 	for pi < line.Len() {
 		let item = line[pi]
@@ -778,32 +1015,85 @@ fun FlushInlineLine(
 			let startX = baseX + alignDx + item.xRel
 			var endX = startX + item.tok.widthPx
 			var maxFs = item.tok.fontSizePx
+			var hasVisibleContent = item.tok.kind != TOK_SPACE || StrTrim(item.tok.text).Len() > 0
+			if item.tok.kind == TOK_TEXT && StrTrim(item.tok.text).Len() == 0 {
+				hasVisibleContent = false
+			}
 			var pj = pi + 1
 			for pj < line.Len() && line[pj].tok.pillId == pid {
 				endX = baseX + alignDx + line[pj].xRel + line[pj].tok.widthPx
 				if line[pj].tok.fontSizePx > maxFs { maxFs = line[pj].tok.fontSizePx }
+				if line[pj].tok.kind == TOK_IMG || line[pj].tok.kind == TOK_SVG || StrTrim(line[pj].tok.text).Len() > 0 {
+					hasVisibleContent = true
+				}
 				pj += 1
 			}
-			let pl = MaxI32(2i32, pst.padL)
-			let pr = MaxI32(2i32, pst.padR)
-			let pt = MinI32(6i32, pst.padT)
-			let pb = MinI32(6i32, pst.padB)
-			let boxY = y + MaxI32(0i32, (lineH - (maxFs + 6i32)) / 2i32) - pt
-			let boxH = maxFs + 6i32 + pt + pb
-			let boxX = startX - pl
-			let boxW = (endX - startX) + pl + pr
-			ctx.boxes.Push(MakeDrawBox(boxX, boxY, boxW, boxH, pst))
+			let contentW = endX - startX
+			if (contentW > 0i32 && hasVisibleContent) || pst.widthPx > 0i32 || pst.heightPx > 0i32 {
+				let pl = MaxI32(2i32, pst.padL)
+				let pr = MaxI32(2i32, pst.padR)
+				let pt = MinI32(6i32, pst.padT)
+				let pb = MinI32(6i32, pst.padB)
+				let boxY = y + MaxI32(0i32, (lineH - (maxFs + 6i32)) / 2i32) - pt
+				let boxH = maxFs + 6i32 + pt + pb
+				let boxX = startX - pl
+				let boxW = MaxI32(pst.widthPx, contentW + pl + pr)
+				ctx.boxes.Push(MakeDrawBox(ctx, boxX, boxY, boxW, boxH, pst))
+			}
 			pi = pj
 		} else {
 			pi += 1
 		}
 	}
 
-	// 2. Emit merged text spans, link hit boxes, and inline images
+	// 2. Emit merged text spans, link hit boxes, inline images, and inline SVGs
 	var i: I64 = 0
 	for i < line.Len() {
 		let it = line[i]
 		let tk = it.tok
+		if tk.kind == TOK_SVG {
+			if tk.imgNodeId >= 0 && tk.imgNodeId < ctx.doc.nodes.Len() {
+				let snode = ctx.doc.nodes[tk.imgNodeId]
+				let sst = ctx.styles[tk.imgNodeId]
+				let sx = baseX + alignDx + it.xRel
+				let sy = y + MaxI32(0i32, (lineH - tk.heightPx) / 2i32)
+				if HasVisibleBg(ctx, sst) || HasVisibleBorder(sst) {
+					ctx.boxes.Push(MakeDrawBox(ctx, sx, sy, tk.widthPx, tk.heightPx, sst))
+				}
+				let .(markup, vw, vh) = ResolveSvgContent(ctx, snode)
+				if markup.Len() > 0 {
+					let pL = MaxI32(0i32, sst.padL) + MaxI32(0i32, sst.borderL)
+					let pR = MaxI32(0i32, sst.padR) + MaxI32(0i32, sst.borderR)
+					let pT = MaxI32(0i32, sst.padT) + MaxI32(0i32, sst.borderT)
+					let pB = MaxI32(0i32, sst.padB) + MaxI32(0i32, sst.borderB)
+					let iw = MaxI32(8i32, tk.widthPx - pL - pR)
+					let ih = MaxI32(8i32, tk.heightPx - pT - pB)
+					ctx.svgs.Push(DrawSvg{
+						x: sx + pL
+						y: sy + pT
+						w: iw
+						h: ih
+						viewW: vw
+						viewH: vh
+						markup: markup
+						color: sst.color
+						strokeW: ParseSvgStrokeWAttr(snode)
+					})
+				}
+				if tk.inLink && tk.linkHref.Len() > 0 {
+					ctx.links.Push(LinkHit{
+						x: sx
+						y: sy
+						w: tk.widthPx
+						h: tk.heightPx
+						href: tk.linkHref
+					})
+				}
+			}
+			i += 1
+			continue
+		}
+
 		if tk.kind == TOK_IMG {
 			if tk.imgNodeId >= 0 && tk.imgNodeId < ctx.doc.nodes.Len() {
 				let inode = ctx.doc.nodes[tk.imgNodeId]
@@ -826,23 +1116,7 @@ fun FlushInlineLine(
 						.Some(a) => "[" + a + "]"
 						.None => "[img]"
 					}
-					ctx.boxes.Push(DrawBox{
-						x: ix
-						y: iy
-						w: MaxI32(24i32, dw)
-						h: MaxI32(20i32, dh)
-						bgRgb: 0x001E293Bu32
-						bgAlpha: 255u8
-						borderT: 1i32
-						borderR: 1i32
-						borderB: 1i32
-						borderL: 1i32
-						colT: 0x00475569u32
-						colR: 0x00475569u32
-						colB: 0x00475569u32
-						colL: 0x00475569u32
-						radius: 4i32
-					})
+					ctx.boxes.Push(MakePlainBox(ix, iy, MaxI32(24i32, dw), MaxI32(20i32, dh), 0x001E293Bu32, 255u8, 1i32, 0x00475569u32, 4i32))
 					ctx.spans.Push(DrawSpan{
 						x: ix + 4i32
 						y: iy + 3i32
@@ -895,10 +1169,10 @@ fun FlushInlineLine(
 				j += 1
 			}
 			let textStr = String.FromBytes(buf.AsSlice())
-			// Trim lone leading/trailing whitespace spans from emitting useless empty draw calls
 			if StrTrim(textStr).Len() > 0 || tk.inLink {
 				var linkIdx: I64 = -1
-				let sy = y + MaxI32(0i32, (lineH - tk.fontSizePx - 4i32) / 2i32)
+				// Dead-center text vertically inside lineH (Fix M4.2 #2)
+				let sy = y + MaxI32(0i32, (lineH - tk.fontSizePx - 1i32) / 2i32)
 				if tk.inLink && tk.linkHref.Len() > 0 {
 					linkIdx = ctx.links.Len()
 					ctx.links.Push(LinkHit{
@@ -967,7 +1241,6 @@ fun LayoutInlineRun(
 			continue
 		}
 
-		// Pill padding allowance when transitioning into a new pill
 		let extraPad = if tk.pillId >= 0 && (line.Len() == 0 || line[line.Len() - 1].tok.pillId != tk.pillId) {
 			if tk.pillStyleIdx >= 0 && tk.pillStyleIdx < ctx.styles.Len() {
 				let pst = ctx.styles[tk.pillStyleIdx]
@@ -976,7 +1249,6 @@ fun LayoutInlineRun(
 		} else { 0i32 }
 
 		if allowWrap && line.Len() > 0 && curX + tk.widthPx + extraPad > safeW {
-			// Strip trailing space before wrapping
 			for line.Len() > 0 && line[line.Len() - 1].tok.kind == TOK_SPACE {
 				let rem = line.Pop()
 				match rem {
@@ -995,7 +1267,6 @@ fun LayoutInlineRun(
 			}
 		}
 
-		// Hard-wrap an overlong single non-CJK word on codepoint boundaries
 		if allowWrap && tk.kind == TOK_TEXT && !tk.isCjk && tk.widthPx > safeW {
 			let bs = tk.text.Bytes()
 			var pos: I64 = 0
@@ -1041,7 +1312,6 @@ fun LayoutInlineRun(
 		curX = placedX + tk.widthPx
 		if tk.pillId >= 0 && tk.pillStyleIdx >= 0 && tk.pillStyleIdx < ctx.styles.Len() {
 			let pst = ctx.styles[tk.pillStyleIdx]
-			// Add right pill pad if next token leaves this pill
 			let nextSame = i + 1 < tokens.Len() && tokens[i + 1].pillId == tk.pillId
 			if !nextSame {
 				curX += MaxI32(2i32, pst.padR)
@@ -1073,7 +1343,7 @@ fun EstimateInlineTextW(ctx: LayoutCtx, nodeId: I64, depth: I64) -> I32 {
 	}
 	let node = ctx.doc.nodes[nodeId]
 	let st = ctx.styles[nodeId]
-	if ShouldSkipNode(node, st) {
+	if ShouldSkipNode(node, st) || st.position == POS_ABSOLUTE {
 		return 0i32
 	}
 	if node.kind == NODE_TEXT {
@@ -1086,7 +1356,8 @@ fun EstimateInlineTextW(ctx: LayoutCtx, nodeId: I64, depth: I64) -> I32 {
 		return dw + st.padL + st.padR + st.borderL + st.borderR
 	}
 	if node.tag == "svg" {
-		return if st.widthPx > 0i32 { st.widthPx } else { 24i32 }
+		let .(sw, _) = ResolveSvgSize(node, st)
+		return sw + st.padL + st.padR + st.borderL + st.borderR
 	}
 	var sum: I32 = st.padL + st.padR + st.borderL + st.borderR
 	var ci: I64 = 0
@@ -1115,6 +1386,10 @@ fun EstimateFlexItemW(ctx: LayoutCtx, nodeId: I64, availW: I32) -> I32 {
 		let .(dw, _) = ResolveImgSize(ctx, node, st, idx, availW)
 		return dw + st.padL + st.padR + st.borderL + st.borderR
 	}
+	if node.tag == "svg" {
+		let .(sw, _) = ResolveSvgSize(node, st)
+		return sw + st.padL + st.padR + st.borderL + st.borderR
+	}
 	var est = EstimateInlineTextW(ctx, nodeId, 0)
 	if est < 16i32 { est = 24i32 }
 	if st.maxWidthPx > 0i32 && est > st.maxWidthPx {
@@ -1138,18 +1413,18 @@ fun ResolveGridColWidths(tracks: List[GridTrack], availW: I32, gapX: I32) -> Lis
 	var i: I64 = 0
 	for i < cols {
 		let tr = tracks[i]
-		if tr.kind == 1i32 { // px
+		if tr.kind == 1i32 {
 			let w = tr.val as I32
 			out.Push(MaxI32(1i32, w))
 			remW -= w
-		} else if tr.kind == 2i32 { // pct
+		} else if tr.kind == 2i32 {
 			let w = (((availW as F64) * tr.val) / 100.0) as I32
 			out.Push(MaxI32(1i32, w))
 			remW -= w
-		} else if tr.kind == 0i32 { // fr
+		} else if tr.kind == 0i32 {
 			out.Push(0i32)
 			totalFr += (if tr.val > 0.0 { tr.val } else { 1.0 })
-		} else { // auto -> treat as 1fr
+		} else {
 			out.Push(0i32)
 			totalFr += 1.0
 		}
@@ -1171,7 +1446,7 @@ fun ResolveGridColWidths(tracks: List[GridTrack], availW: I32, gapX: I32) -> Lis
 	out
 }
 
-// --- Block / Flex / Grid Recursive Layout ---
+// --- Block / Flex / Grid / Absolute Recursive Layout ---
 
 fun LayoutNode(
 	var ctx: LayoutCtx,
@@ -1201,7 +1476,6 @@ fun LayoutNode(
 	let mR = MaxI32(0i32, st.marginR)
 	let innerAvailW = MaxI32(1i32, availW - mL - mR)
 
-	// Text node reached directly as a flex/grid item
 	if node.kind == NODE_TEXT {
 		let trimmed = StrTrim(node.text)
 		if trimmed.Len() == 0 {
@@ -1213,15 +1487,37 @@ fun LayoutNode(
 		return LayoutInlineRun(var ctx, tokens, x, y, availW, st.textAlign, st.whiteSpace, SafeLineHeight(st))
 	}
 
-	// <svg>: skip children; draw styled rounded badge box if visible
+	// <svg>: emit styled rounded badge DrawBox (if visible) + DrawSvg vector icon
 	if node.tag == "svg" {
-		if HasVisibleBg(st) || HasVisibleBorder(st) {
-			let sw = if st.widthPx > 0i32 { st.widthPx } else { 28i32 }
-			let sh = if st.heightPx > 0i32 { st.heightPx } else { 28i32 }
-			ctx.boxes.Push(MakeDrawBox(x + mL, y + mT, sw, sh, st))
-			return mT + sh + mB
+		let .(sw, sh) = ResolveSvgSize(node, st)
+		let pL = MaxI32(0i32, st.padL) + MaxI32(0i32, st.borderL)
+		let pR = MaxI32(0i32, st.padR) + MaxI32(0i32, st.borderR)
+		let pT = MaxI32(0i32, st.padT) + MaxI32(0i32, st.borderT)
+		let pB = MaxI32(0i32, st.padB) + MaxI32(0i32, st.borderB)
+		let outerW = sw
+		let outerH = sh
+		let bx = x + mL
+		let by = y + mT
+		if HasVisibleBg(ctx, st) || HasVisibleBorder(st) {
+			ctx.boxes.Push(MakeDrawBox(ctx, bx, by, outerW, outerH, st))
 		}
-		return 0i32
+		let .(markup, vw, vh) = ResolveSvgContent(ctx, node)
+		if markup.Len() > 0 {
+			let iw = MaxI32(8i32, outerW - pL - pR)
+			let ih = MaxI32(8i32, outerH - pT - pB)
+			ctx.svgs.Push(DrawSvg{
+				x: bx + pL
+				y: by + pT
+				w: iw
+				h: ih
+				viewW: vw
+				viewH: vh
+				markup: markup
+				color: st.color
+				strokeW: ParseSvgStrokeWAttr(node)
+			})
+		}
+		return mT + outerH + mB
 	}
 
 	// <hr>
@@ -1229,23 +1525,7 @@ fun LayoutNode(
 		let hrW = ResolveBoxWidth(st, innerAvailW)
 		let hrH = if st.borderT > 0i32 { st.borderT } else { 1i32 }
 		let hrCol = BorderColOr(st.borderColorT, 0x00CBD5E1u32)
-		ctx.boxes.Push(DrawBox{
-			x: x + mL
-			y: y + mT
-			w: hrW
-			h: hrH
-			bgRgb: hrCol
-			bgAlpha: 255u8
-			borderT: 0i32
-			borderR: 0i32
-			borderB: 0i32
-			borderL: 0i32
-			colT: hrCol
-			colR: hrCol
-			colB: hrCol
-			colL: hrCol
-			radius: 0i32
-		})
+		ctx.boxes.Push(MakePlainBox(x + mL, y + mT, hrW, hrH, hrCol, 255u8, 0i32, hrCol, 0i32))
 		return mT + hrH + mB
 	}
 
@@ -1262,8 +1542,8 @@ fun LayoutNode(
 			x + mL
 		}
 		let by = y + mT
-		if HasVisibleBg(st) || HasVisibleBorder(st) {
-			ctx.boxes.Push(MakeDrawBox(bx, by, outerW, outerH, st))
+		if HasVisibleBg(ctx, st) || HasVisibleBorder(st) {
+			ctx.boxes.Push(MakeDrawBox(ctx, bx, by, outerW, outerH, st))
 		}
 		if imgIdx >= 0 {
 			ctx.images.Push(DrawImage{
@@ -1276,23 +1556,7 @@ fun LayoutNode(
 			})
 		} else {
 			let alt = match DomGetAttr(node, "alt") { .Some(a) => "[" + a + "]"; .None => "[img]" }
-			ctx.boxes.Push(DrawBox{
-				x: bx
-				y: by
-				w: MaxI32(36i32, dw)
-				h: MaxI32(24i32, dh)
-				bgRgb: 0x001E293Bu32
-				bgAlpha: 255u8
-				borderT: 1i32
-				borderR: 1i32
-				borderB: 1i32
-				borderL: 1i32
-				colT: 0x00475569u32
-				colR: 0x00475569u32
-				colB: 0x00475569u32
-				colL: 0x00475569u32
-				radius: 4i32
-			})
+			ctx.boxes.Push(MakePlainBox(bx, by, MaxI32(36i32, dw), MaxI32(24i32, dh), 0x001E293Bu32, 255u8, 1i32, 0x00475569u32, 4i32))
 			ctx.spans.Push(DrawSpan{
 				x: bx + 6i32
 				y: by + 4i32
@@ -1329,16 +1593,38 @@ fun LayoutNode(
 	let pB = MaxI32(0i32, st.padB)
 	let pL = MaxI32(0i32, st.padL)
 
-	let hasBox = HasVisibleBg(st) || HasVisibleBorder(st)
+	let hasBox = HasVisibleBg(ctx, st) || HasVisibleBorder(st)
 	var boxIdx: I64 = -1
 	if hasBox {
 		boxIdx = ctx.boxes.Len()
-		ctx.boxes.Push(MakeDrawBox(boxX, boxY, boxW, MaxI32(1i32, pT + pB + bT + bB), st))
+		ctx.boxes.Push(MakeDrawBox(ctx, boxX, boxY, boxW, MaxI32(1i32, pT + pB + bT + bB), st))
 	}
+	let afterSelfBoxIdx = ctx.boxes.Len()
+	let afterSelfImgIdx = ctx.images.Len()
 
 	let innerX = boxX + bL + pL
 	let innerY = boxY + bT + pT
 	let innerW = MaxI32(1i32, boxW - bL - bR - pL - pR)
+
+	// Collect position:absolute children separately so they do not advance normal flow
+	let absChildren: List[I64] = []
+	let flowChildren: List[I64] = []
+	var aci: I64 = 0
+	for aci < node.children.Len() {
+		let cid = node.children[aci]
+		if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
+			let cn = ctx.doc.nodes[cid]
+			let cs = ctx.styles[cid]
+			if !ShouldSkipNode(cn, cs) {
+				if cs.position == POS_ABSOLUTE && !cs.visuallyHidden {
+					absChildren.Push(cid)
+				} else {
+					flowChildren.Push(cid)
+				}
+			}
+		}
+		aci += 1
+	}
 
 	// Optional <li> bullet / number when !listStyleNone
 	if node.tag == "li" && !st.listStyleNone {
@@ -1362,28 +1648,11 @@ fun LayoutNode(
 				linkIdx: -1
 			})
 		} else {
-			ctx.boxes.Push(DrawBox{
-				x: innerX - 13i32
-				y: innerY + MaxI32(4i32, SafeFontSize(st) / 2i32 - 2i32)
-				w: 5i32
-				h: 5i32
-				bgRgb: st.color
-				bgAlpha: 255u8
-				borderT: 0i32
-				borderR: 0i32
-				borderB: 0i32
-				borderL: 0i32
-				colT: st.color
-				colR: st.color
-				colB: st.color
-				colL: st.color
-				radius: 2i32
-			})
+			ctx.boxes.Push(MakePlainBox(innerX - 13i32, innerY + MaxI32(4i32, SafeFontSize(st) / 2i32 - 2i32), 5i32, 5i32, st.color, 255u8, 0i32, st.color, 2i32))
 		}
 	}
 
-	// Track active <a> href for clickable wrapping boxes
-	let linkMark = TakeMark(ctx)
+	let contentMark = TakeMark(ctx)
 	var selfLinkHref = ""
 	if node.tag == "a" {
 		match DomGetAttr(node, "href") {
@@ -1411,56 +1680,51 @@ fun LayoutNode(
 		var colIdx: I64 = 0
 		var rowY = innerY
 		var rowMaxH: I32 = 0i32
-		var rowMarks: List[DisplayMark] = []
 		var rowBoxIdxs: List[I64] = []
 		var rowHeights: List[I32] = []
 		var childNum: I64 = 0
 		var ci: I64 = 0
-		for ci < node.children.Len() {
-			let cid = node.children[ci]
-			if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
-				let cn = ctx.doc.nodes[cid]
-				let cs = ctx.styles[cid]
-				if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
-					var cellX = innerX
-					var k: I64 = 0
-					for k < colIdx {
-						cellX += colWidths[k] + gapX
-						k += 1
-					}
-					let cellW = colWidths[colIdx]
-					childNum += 1
-					let cm = TakeMark(ctx)
-					let ch = LayoutNode(var ctx, cid, cellX, rowY, cellW, childNum, depth + 1)
-					rowMarks.Push(cm)
-					rowBoxIdxs.Push(if cm.b < ctx.boxes.Len() { cm.b } else { -1 })
-					rowHeights.Push(ch)
-					if ch > rowMaxH { rowMaxH = ch }
-					colIdx += 1
-					if colIdx >= ncols {
-						if st.alignItems == ALIGN_STRETCH {
-							var ri: I64 = 0
-							for ri < rowBoxIdxs.Len() {
-								let bi = rowBoxIdxs[ri]
-								if bi >= 0 && bi < ctx.boxes.Len() {
-									var rbx = ctx.boxes[bi]
-									let mh = MaxI32(0i32, rowHeights[ri])
-									if rbx.h < rowMaxH && mh <= rowMaxH {
-										rbx.h = rowMaxH
-										rbx.radius = ResolveRadius(cs, rbx.w, rbx.h)
-										ctx.boxes[bi] = rbx
-									}
+		for ci < flowChildren.Len() {
+			let cid = flowChildren[ci]
+			let cn = ctx.doc.nodes[cid]
+			let cs = ctx.styles[cid]
+			if !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+				var cellX = innerX
+				var k: I64 = 0
+				for k < colIdx {
+					cellX += colWidths[k] + gapX
+					k += 1
+				}
+				let cellW = colWidths[colIdx]
+				childNum += 1
+				let cm = TakeMark(ctx)
+				let ch = LayoutNode(var ctx, cid, cellX, rowY, cellW, childNum, depth + 1)
+				rowBoxIdxs.Push(if cm.b < ctx.boxes.Len() { cm.b } else { -1 })
+				rowHeights.Push(ch)
+				if ch > rowMaxH { rowMaxH = ch }
+				colIdx += 1
+				if colIdx >= ncols {
+					if st.alignItems == ALIGN_STRETCH {
+						var ri: I64 = 0
+						for ri < rowBoxIdxs.Len() {
+							let bi = rowBoxIdxs[ri]
+							if bi >= 0 && bi < ctx.boxes.Len() {
+								var rbx = ctx.boxes[bi]
+								let mh = MaxI32(0i32, rowHeights[ri])
+								if rbx.h < rowMaxH && mh <= rowMaxH {
+									rbx.h = rowMaxH
+									rbx.radius = ResolveRadius(cs, rbx.w, rbx.h)
+									ctx.boxes[bi] = rbx
 								}
-								ri += 1
 							}
+							ri += 1
 						}
-						rowY += rowMaxH + gapY
-						rowMaxH = 0i32
-						colIdx = 0
-						rowMarks.Clear()
-						rowBoxIdxs.Clear()
-						rowHeights.Clear()
 					}
+					rowY += rowMaxH + gapY
+					rowMaxH = 0i32
+					colIdx = 0
+					rowBoxIdxs.Clear()
+					rowHeights.Clear()
 				}
 			}
 			ci += 1
@@ -1492,45 +1756,40 @@ fun LayoutNode(
 			var childNum: I64 = 0
 			var first = true
 			var ci: I64 = 0
-			for ci < node.children.Len() {
-				let cid = node.children[ci]
-				if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
-					let cn = ctx.doc.nodes[cid]
-					let cs = ctx.styles[cid]
-					if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
-						if !first { curY += gapY }
-						first = false
-						childNum += 1
-						let cm = TakeMark(ctx)
-						let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, childNum, depth + 1)
-						if (st.alignItems == ALIGN_CENTER || st.alignItems == ALIGN_END) && cm.b < ctx.boxes.Len() {
-							let itemW = ctx.boxes[cm.b].w
-							if innerW > itemW {
-								let dx = if st.alignItems == ALIGN_CENTER { (innerW - itemW) / 2i32 } else { innerW - itemW }
-								ShiftSince(var ctx, cm, dx, 0i32)
-							}
+			for ci < flowChildren.Len() {
+				let cid = flowChildren[ci]
+				let cn = ctx.doc.nodes[cid]
+				if !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+					if !first { curY += gapY }
+					first = false
+					childNum += 1
+					let cm = TakeMark(ctx)
+					let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, childNum, depth + 1)
+					if (st.alignItems == ALIGN_CENTER || st.alignItems == ALIGN_END) && cm.b < ctx.boxes.Len() {
+						let itemW = ctx.boxes[cm.b].w
+						if innerW > itemW {
+							let dx = if st.alignItems == ALIGN_CENTER { (innerW - itemW) / 2i32 } else { innerW - itemW }
+							ShiftSince(var ctx, cm, dx, 0i32)
 						}
-						curY += ch
 					}
+					curY += ch
 				}
 				ci += 1
 			}
 		} else {
-			// FLEX_ROW with optional wrapping, flexGrow, justifyContent, alignItems
+			// FLEX_ROW with wrapping, non-wrapping shrink, flexGrow, justifyContent, alignItems
 			let flexItems: List[I64] = []
 			var ci: I64 = 0
-			for ci < node.children.Len() {
-				let cid = node.children[ci]
-				if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
-					let cn = ctx.doc.nodes[cid]
-					let cs = ctx.styles[cid]
-					if !ShouldSkipNode(cn, cs) && !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
-						flexItems.Push(cid)
-					}
+			for ci < flowChildren.Len() {
+				let cid = flowChildren[ci]
+				let cn = ctx.doc.nodes[cid]
+				if !(cn.kind == NODE_TEXT && StrTrim(cn.text).Len() == 0) {
+					flexItems.Push(cid)
 				}
 				ci += 1
 			}
 
+			let contentMinH = MaxI32(0i32, MaxI32(st.minHeightPx, st.heightPx) - pT - pB - bT - bB)
 			var rowStart: I64 = 0
 			var rowY = innerY
 			let totalItems = flexItems.Len()
@@ -1563,9 +1822,7 @@ fun LayoutNode(
 				let needShrink = !st.flexWrap && rowCount > 1 && sumItemEstW > availForItems
 				var extraW = MaxI32(0i32, innerW - rowEstW)
 
-				// Lay out row items sequentially first, measuring actual widths & heights
 				let marks: List[DisplayMark] = []
-				let actualW: List[I32] = []
 				let actualH: List[I32] = []
 				let boxIdxs: List[I64] = []
 				var rx = innerX
@@ -1586,7 +1843,6 @@ fun LayoutNode(
 					let cm = TakeMark(ctx)
 					let ih = LayoutNode(var ctx, fid, rx, rowY, MaxI32(1i32, iw), ri + 1, depth + 1)
 					marks.Push(cm)
-					actualW.Push(iw)
 					actualH.Push(ih)
 					boxIdxs.Push(if cm.b < ctx.boxes.Len() { cm.b } else { -1 })
 					if ih > rowMaxH { rowMaxH = ih }
@@ -1596,8 +1852,9 @@ fun LayoutNode(
 
 				let usedW = (rx - innerX) - gapX
 				let freeW = MaxI32(0i32, innerW - usedW)
+				// Use effectiveRowH including container minHeightPx for dead-center vertical alignment (Fix M4.2 #2)
+				let effectiveRowH = if totalItems == rowCount { MaxI32(rowMaxH, contentMinH) } else { rowMaxH }
 
-				// Apply justifyContent horizontal shift + alignItems vertical shift
 				var k: I64 = 0
 				for k < rowCount {
 					var dx: I32 = 0i32
@@ -1609,14 +1866,14 @@ fun LayoutNode(
 						dx = ((freeW as I64) * k / ((rowCount - 1) as I64)) as I32
 					}
 					var dy: I32 = 0i32
-					if st.alignItems == ALIGN_CENTER && rowMaxH > actualH[k] {
-						dy = (rowMaxH - actualH[k]) / 2i32
-					} else if st.alignItems == ALIGN_END && rowMaxH > actualH[k] {
-						dy = rowMaxH - actualH[k]
+					if st.alignItems == ALIGN_CENTER && effectiveRowH > actualH[k] {
+						dy = (effectiveRowH - actualH[k]) / 2i32
+					} else if st.alignItems == ALIGN_END && effectiveRowH > actualH[k] {
+						dy = effectiveRowH - actualH[k]
 					} else if st.alignItems == ALIGN_STRETCH && boxIdxs[k] >= 0 && boxIdxs[k] < ctx.boxes.Len() {
 						var b = ctx.boxes[boxIdxs[k]]
-						if b.h < rowMaxH {
-							b.h = rowMaxH
+						if b.h < effectiveRowH {
+							b.h = effectiveRowH
 							ctx.boxes[boxIdxs[k]] = b
 						}
 					}
@@ -1624,42 +1881,38 @@ fun LayoutNode(
 					k += 1
 				}
 
-				rowY += rowMaxH + (if rowEnd < totalItems { gapY } else { 0i32 })
+				rowY += effectiveRowH + (if rowEnd < totalItems { gapY } else { 0i32 })
 				rowStart = rowEnd
 			}
 			curY = rowY
 		}
 	} else {
-		// Normal block flow: batch consecutive inline children into wrapped inline runs
+		// Normal block flow: group consecutive inline children into wrapped runs
 		var pstate = InlinePillState{ nextPillId: 1 }
 		var inlineBuf: List[InlineToken] = []
 		var listNum: I64 = 0
 		var ci: I64 = 0
-		for ci < node.children.Len() {
-			let cid = node.children[ci]
-			if cid >= 0 && cid < ctx.doc.nodes.Len() && cid < ctx.styles.Len() {
-				let cn = ctx.doc.nodes[cid]
-				let cs = ctx.styles[cid]
-				if !ShouldSkipNode(cn, cs) {
-					if IsBlockLike(cn, cs) {
-						if inlineBuf.Len() > 0 {
-							let usedH = LayoutInlineRun(
-								var ctx, inlineBuf, innerX, curY, innerW,
-								st.textAlign, st.whiteSpace, SafeLineHeight(st),
-							)
-							curY += usedH
-							inlineBuf.Clear()
-						}
-						if cn.tag == "li" { listNum += 1 }
-						let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, listNum, depth + 1)
-						curY += ch
-					} else {
-						CollectInlineTokens(
-							ctx, cid, selfLinkHref, selfLinkHref.Len() > 0, -1, -1,
-							st.whiteSpace, st, inlineBuf, var pstate, depth + 1,
-						)
-					}
+		for ci < flowChildren.Len() {
+			let cid = flowChildren[ci]
+			let cn = ctx.doc.nodes[cid]
+			let cs = ctx.styles[cid]
+			if IsBlockLike(cn, cs) {
+				if inlineBuf.Len() > 0 {
+					let usedH = LayoutInlineRun(
+						var ctx, inlineBuf, innerX, curY, innerW,
+						st.textAlign, st.whiteSpace, SafeLineHeight(st),
+					)
+					curY += usedH
+					inlineBuf.Clear()
 				}
+				if cn.tag == "li" { listNum += 1 }
+				let ch = LayoutNode(var ctx, cid, innerX, curY, innerW, listNum, depth + 1)
+				curY += ch
+			} else {
+				CollectInlineTokens(
+					ctx, cid, selfLinkHref, selfLinkHref.Len() > 0, -1, -1,
+					st.whiteSpace, st, inlineBuf, var pstate, depth + 1,
+				)
 			}
 			ci += 1
 		}
@@ -1672,12 +1925,18 @@ fun LayoutNode(
 		}
 	}
 
+	let naturalContentH = curY - innerY
 	var boxH = (curY - boxY) + pB + bB
-	if st.minHeightPx > 0i32 && boxH < st.minHeightPx {
-		boxH = st.minHeightPx
-	}
-	if st.heightPx > 0i32 && st.heightPx > boxH {
-		boxH = st.heightPx
+	let targetH = MaxI32(st.minHeightPx, st.heightPx)
+	if targetH > boxH {
+		// Vertically center single-element buttons/links when box height > content height
+		if (node.tag == "button" || node.tag == "a") && naturalContentH > 0i32 {
+			let innerTargetH = targetH - pT - pB - bT - bB
+			if innerTargetH > naturalContentH {
+				ShiftSince(var ctx, contentMark, 0i32, (innerTargetH - naturalContentH) / 2i32)
+			}
+		}
+		boxH = targetH
 	}
 	if boxIdx >= 0 && boxIdx < ctx.boxes.Len() {
 		var bx = ctx.boxes[boxIdx]
@@ -1686,8 +1945,52 @@ fun LayoutNode(
 		ctx.boxes[boxIdx] = bx
 	}
 
-	// If this block element itself is an <a> wrapping block content, make the entire box clickable
-	if selfLinkHref.Len() > 0 && linkMark.lk == ctx.links.Len() {
+	// Lay out position:absolute children relative to parent border box (boxX, boxY, boxW, boxH)
+	var ai: I64 = 0
+	for ai < absChildren.Len() {
+		let aid = absChildren[ai]
+		let ast = ctx.styles[aid]
+		var ax = boxX
+		var aw = boxW
+		if ast.hasLeft && ast.hasRight {
+			ax = boxX + ast.leftPx
+			aw = MaxI32(1i32, boxW - ast.leftPx - ast.rightPx)
+		} else if ast.hasRight {
+			aw = if ast.widthPx > 0i32 { ast.widthPx } else { EstimateFlexItemW(ctx, aid, boxW) }
+			ax = boxX + boxW - ast.rightPx - aw
+		} else {
+			ax = boxX + (if ast.hasLeft { ast.leftPx } else { 0i32 })
+			aw = if ast.widthPx > 0i32 { ast.widthPx } else { EstimateFlexItemW(ctx, aid, boxW) }
+		}
+
+		var ay = boxY
+		var ah: I32 = -1i32
+		if ast.hasTop && ast.hasBottom {
+			ay = boxY + ast.topPx
+			ah = MaxI32(1i32, boxH - ast.topPx - ast.bottomPx)
+		} else if ast.hasBottom {
+			ah = if ast.heightPx > 0i32 { ast.heightPx } else { 24i32 }
+			ay = boxY + boxH - ast.bottomPx - ah
+		} else {
+			ay = boxY + (if ast.hasTop { ast.topPx } else { 0i32 })
+			ah = if ast.heightPx > 0i32 { ast.heightPx } else { -1i32 }
+		}
+
+		let am = TakeMark(ctx)
+		_ = LayoutNode(var ctx, aid, ax, ay, MaxI32(1i32, aw), 0, depth + 1)
+		if ah > 0i32 && ast.hasTop && ast.hasBottom && am.b < ctx.boxes.Len() {
+			var abx = ctx.boxes[am.b]
+			abx.h = ah
+			ctx.boxes[am.b] = abx
+		}
+		if ast.zIndex < 0i32 {
+			MoveBoxesBehind(var ctx, am.b, afterSelfBoxIdx)
+			MoveImagesBehind(var ctx, am.img, afterSelfImgIdx)
+		}
+		ai += 1
+	}
+
+	if selfLinkHref.Len() > 0 && contentMark.lk == ctx.links.Len() {
 		ctx.links.Push(LinkHit{
 			x: boxX
 			y: boxY
@@ -1707,10 +2010,10 @@ pub fun LayoutDom(
 	baseUrl: String,
 	pageImages: List[DecodedImage],
 	imgUrlMap: List[String],
+	svgSheets: List[SvgSpriteSheet],
 	viewportW: I32,
 ) -> PageLayout {
 	var pageBg: U32 = 0x00F8FAFCu32
-	// Prefer body background, fall back to html root background
 	if doc.bodyId >= 0 && doc.bodyId < styles.Len() && styles[doc.bodyId].bg.valid && styles[doc.bodyId].bg.alpha > 0u8 {
 		pageBg = styles[doc.bodyId].bg.rgb
 	} else {
@@ -1731,9 +2034,11 @@ pub fun LayoutDom(
 		baseUrl: baseUrl
 		pageImages: pageImages
 		imgUrlMap: imgUrlMap
+		svgSheets: svgSheets
 		viewportW: viewportW
 		boxes: []
 		images: []
+		svgs: []
 		spans: []
 		links: []
 		anchors: []
@@ -1752,6 +2057,7 @@ pub fun LayoutDom(
 		boxes: ctx.boxes
 		images: ctx.images
 		pageImages: pageImages
+		svgs: ctx.svgs
 		spans: ctx.spans
 		links: ctx.links
 		anchors: ctx.anchors
