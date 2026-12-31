@@ -1,0 +1,423 @@
+@file:Bare
+
+// UEFI Boot Services handoff: GOP framebuffer, RSDP, optional ESP app preload,
+// MemoryMap capture, and ExitBootServices.
+
+import core.ffi { CFunc }
+import core.mem
+import kernel.abi
+
+// UEFI status / memory type constants
+const EFI_SUCCESS: USize = 0usize
+const EFI_INVALID_PARAMETER: USize = 0x8000000000000002usize
+const EFI_LOADER_DATA: U32 = 2u32
+const EFI_ALLOCATE_ANY_PAGES: U32 = 0u32
+
+const EFI_FILE_MODE_READ: U64 = 1u64
+
+const EFI_BOOT_SERVICES_CODE: U32 = 3u32
+const EFI_BOOT_SERVICES_DATA: U32 = 4u32
+const EFI_CONVENTIONAL_MEMORY: U32 = 7u32
+const EFI_ACPI_RECLAIM_MEMORY: U32 = 9u32
+const EFI_MEMORY_MAPPED_IO: U32 = 11u32
+const EFI_MEMORY_MAPPED_IO_PORT_SPACE: U32 = 12u32
+
+@NoGc
+fun ReadU64(addr: U64) -> U64 {
+	unsafe mem.VolatileRead(addr as *U64)
+}
+
+@NoGc
+fun ReadU32(addr: U64) -> U32 {
+	unsafe mem.VolatileRead(addr as *U32)
+}
+
+@NoGc
+fun ReadU16(addr: U64) -> U16 {
+	unsafe mem.VolatileRead(addr as *U16)
+}
+
+@NoGc
+fun ReadU8(addr: U64) -> U8 {
+	unsafe mem.VolatileRead(addr as *U8)
+}
+
+@NoGc
+fun WriteGuid(dst: *U8, d1: U32, d2: U16, d3: U16, d4_0: U8, d4_1: U8, d4_2: U8, d4_3: U8, d4_4: U8, d4_5: U8, d4_6: U8, d4_7: U8) {
+	unsafe {
+		*(dst as *U32) = d1
+		*((dst + 4) as *U16) = d2
+		*((dst + 6) as *U16) = d3
+		*(dst + 8) = d4_0
+		*(dst + 9) = d4_1
+		*(dst + 10) = d4_2
+		*(dst + 11) = d4_3
+		*(dst + 12) = d4_4
+		*(dst + 13) = d4_5
+		*(dst + 14) = d4_6
+		*(dst + 15) = d4_7
+	}
+}
+
+@NoGc
+fun GuidEqual(a: *U8, b: *U8) -> Bool {
+	unsafe {
+		let a0 = *(a as *U64)
+		let a1 = *((a + 8) as *U64)
+		let b0 = *(b as *U64)
+		let b1 = *((b + 8) as *U64)
+		a0 == b0 && a1 == b1
+	}
+}
+
+@NoGc
+fun AllocEfiPages(bsAddr: U64, pages: USize) -> U64 {
+	let allocFn = ReadU64(bsAddr + 40u64) as CFunc[(U32, U32, USize, *U64) -> USize]
+	var addr: U64 = 0u64
+	let st = unsafe allocFn(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &addr)
+	if st != EFI_SUCCESS {
+		return 0u64
+	}
+	addr
+}
+
+@NoGc
+fun FreeEfiPages(bsAddr: U64, addr: U64, pages: USize) {
+	if addr == 0u64 || pages == 0usize {
+		return
+	}
+	let freeFn = ReadU64(bsAddr + 48u64) as CFunc[(U64, USize) -> USize]
+	_ = unsafe freeFn(addr, pages)
+}
+
+@NoGc
+fun LocateGop(bsAddr: U64, info: *abi.BootInfo) -> Bool {
+	var guid: Array[U8, 16] = Array.Zero()
+	// 9042a9de-23dc-4a38-96fb-7aded080516a
+	WriteGuid(
+		&guid[0],
+		0x9042a9deu32,
+		0x23dcu16,
+		0x4a38u16,
+		0x96u8, 0xfbu8, 0x7au8, 0xdeu8, 0xd0u8, 0x80u8, 0x51u8, 0x6au8,
+	)
+	let locateFn = ReadU64(bsAddr + 320u64) as CFunc[(*U8, *CVoid, **CVoid) -> USize]
+	var gopPtr: *CVoid = 0 as I64 as *CVoid
+	let st = unsafe locateFn(&guid[0], 0 as I64 as *CVoid, &gopPtr)
+	if st != EFI_SUCCESS || (gopPtr as U64) == 0u64 {
+		return false
+	}
+	let gopAddr = gopPtr as U64
+	let modeAddr = ReadU64(gopAddr + 24u64)
+	if modeAddr == 0u64 {
+		return false
+	}
+	let modeInfoAddr = ReadU64(modeAddr + 8u64)
+	if modeInfoAddr == 0u64 {
+		return false
+	}
+	let width = ReadU32(modeInfoAddr + 4u64)
+	let height = ReadU32(modeInfoAddr + 8u64)
+	let pixelFmt = ReadU32(modeInfoAddr + 12u64)
+	let stride = ReadU32(modeInfoAddr + 32u64)
+	let fbBase = ReadU64(modeAddr + 24u64)
+	let fbSize = ReadU64(modeAddr + 32u64)
+	unsafe {
+		(*info).fbPhys = fbBase
+		(*info).fbSize = fbSize
+		(*info).fbWidth = width
+		(*info).fbHeight = height
+		(*info).fbStride = stride
+		(*info).fbFormat = if pixelFmt == 0u32 { abi.FB_FMT_RGBX8888 } else { abi.FB_FMT_BGRX8888 }
+	}
+	fbBase != 0u64 && width > 0u32 && height > 0u32
+}
+
+@NoGc
+fun FindRsdp(stAddr: U64) -> U64 {
+	let count = ReadU64(stAddr + 104u64)
+	let tablePtr = ReadU64(stAddr + 112u64)
+	if tablePtr == 0u64 || count == 0u64 {
+		return 0u64
+	}
+	var acpi2Guid: Array[U8, 16] = Array.Zero()
+	// 8868e871-e4f1-11d3-bc22-0080c73c8881
+	WriteGuid(
+		&acpi2Guid[0],
+		0x8868e871u32,
+		0xe4f1u16,
+		0x11d3u16,
+		0xbcu8, 0x22u8, 0x00u8, 0x80u8, 0xc7u8, 0x3cu8, 0x88u8, 0x81u8,
+	)
+	var acpi1Guid: Array[U8, 16] = Array.Zero()
+	// eb9d2d30-2d88-11d3-9a16-0090273fc14d
+	WriteGuid(
+		&acpi1Guid[0],
+		0xeb9d2d30u32,
+		0x2d88u16,
+		0x11d3u16,
+		0x9au8, 0x16u8, 0x00u8, 0x90u8, 0x27u8, 0x3fu8, 0xc1u8, 0x4du8,
+	)
+	var acpi1Rsdp: U64 = 0u64
+	var i: U64 = 0u64
+	for i < count {
+		let entry = tablePtr + i * 24u64
+		if GuidEqual(entry as *U8, &acpi2Guid[0]) {
+			return ReadU64(entry + 16u64)
+		}
+		if acpi1Rsdp == 0u64 && GuidEqual(entry as *U8, &acpi1Guid[0]) {
+			acpi1Rsdp = ReadU64(entry + 16u64)
+		}
+		i += 1u64
+	}
+	acpi1Rsdp
+}
+
+@NoGc
+fun CopyAsciiToBlobName(dst: *U8, s: String) {
+	let bs = s.Bytes()
+	var i = 0
+	for i < 31 && i < bs.Len() {
+		unsafe {
+			*(dst + i) = bs[i]
+		}
+		i += 1
+	}
+	unsafe {
+		*(dst + i) = 0u8
+	}
+}
+
+@NoGc
+fun TryLoadEspFile(bsAddr: U64, rootDir: U64, pathUtf16: *U16, shortName: String, info: *abi.BootInfo) -> Bool {
+	let openFn = ReadU64(rootDir + 8u64) as CFunc[(*CVoid, **CVoid, *U16, U64, U64) -> USize]
+	var filePtr: *CVoid = 0 as I64 as *CVoid
+	let stOpen = unsafe openFn(rootDir as *CVoid, &filePtr, pathUtf16, EFI_FILE_MODE_READ, 0u64)
+	if stOpen != EFI_SUCCESS || (filePtr as U64) == 0u64 {
+		return false
+	}
+	let fileAddr = filePtr as U64
+	let closeFn = ReadU64(fileAddr + 16u64) as CFunc[(*CVoid) -> USize]
+	let readFn = ReadU64(fileAddr + 32u64) as CFunc[(*CVoid, *USize, *U8) -> USize]
+	let getPosFn = ReadU64(fileAddr + 48u64) as CFunc[(*CVoid, *U64) -> USize]
+	let setPosFn = ReadU64(fileAddr + 56u64) as CFunc[(*CVoid, U64) -> USize]
+
+	// Seek to end to determine file size (0xFFFFFFFFFFFFFFFF)
+	let stEnd = unsafe setPosFn(filePtr, 0xFFFFFFFFFFFFFFFFu64)
+	if stEnd != EFI_SUCCESS {
+		_ = unsafe closeFn(filePtr)
+		return false
+	}
+	var fileSize: U64 = 0u64
+	let stPos = unsafe getPosFn(filePtr, &fileSize)
+	if stPos != EFI_SUCCESS || fileSize == 0u64 || fileSize > (64u64 * 1024u64 * 1024u64) {
+		_ = unsafe closeFn(filePtr)
+		return false
+	}
+	_ = unsafe setPosFn(filePtr, 0u64)
+
+	let pages = ((fileSize + 4095u64) / 4096u64) as USize
+	let bufAddr = AllocEfiPages(bsAddr, pages)
+	if bufAddr == 0u64 {
+		_ = unsafe closeFn(filePtr)
+		return false
+	}
+
+	var totalRead: U64 = 0u64
+	for totalRead < fileSize {
+		var chunk: USize = (fileSize - totalRead) as USize
+		let stRd = unsafe readFn(filePtr, &chunk, (bufAddr + totalRead) as *U8)
+		if stRd != EFI_SUCCESS || chunk == 0usize {
+			FreeEfiPages(bsAddr, bufAddr, pages)
+			_ = unsafe closeFn(filePtr)
+			return false
+		}
+		totalRead = totalRead + (chunk as U64)
+	}
+	_ = unsafe closeFn(filePtr)
+
+	unsafe {
+		let idx = (*info).appCount as I64
+		if idx >= 16 {
+			FreeEfiPages(bsAddr, bufAddr, pages)
+			return false
+		}
+		CopyAsciiToBlobName(&((*info).apps[idx].name[0]), shortName)
+		(*info).apps[idx].physAddr = bufAddr
+		(*info).apps[idx].size = fileSize
+		(*info).appCount = (*info).appCount + 1u32
+	}
+	true
+}
+
+@NoGc
+fun PreloadEspApps(imageHandle: *CVoid, bsAddr: U64, info: *abi.BootInfo) {
+	let handleProtoFn = ReadU64(bsAddr + 152u64) as CFunc[(*CVoid, *U8, **CVoid) -> USize]
+
+	var liGuid: Array[U8, 16] = Array.Zero()
+	// 5b1b31a1-9562-11d2-8e3f-00a0c969723b
+	WriteGuid(
+		&liGuid[0],
+		0x5b1b31a1u32,
+		0x9562u16,
+		0x11d2u16,
+		0x8eu8, 0x3fu8, 0x00u8, 0xa0u8, 0xc9u8, 0x69u8, 0x72u8, 0x3bu8,
+	)
+	var liPtr: *CVoid = 0 as I64 as *CVoid
+	if unsafe handleProtoFn(imageHandle, &liGuid[0], &liPtr) != EFI_SUCCESS || (liPtr as U64) == 0u64 {
+		return
+	}
+	let devHandle = ReadU64((liPtr as U64) + 24u64) as *CVoid
+	if (devHandle as U64) == 0u64 {
+		return
+	}
+
+	var sfsGuid: Array[U8, 16] = Array.Zero()
+	// 964e5b22-6459-11d2-8e39-00a0c969723b
+	WriteGuid(
+		&sfsGuid[0],
+		0x964e5b22u32,
+		0x6459u16,
+		0x11d2u16,
+		0x8eu8, 0x39u8, 0x00u8, 0xa0u8, 0xc9u8, 0x69u8, 0x72u8, 0x3bu8,
+	)
+	var sfsPtr: *CVoid = 0 as I64 as *CVoid
+	if unsafe handleProtoFn(devHandle, &sfsGuid[0], &sfsPtr) != EFI_SUCCESS || (sfsPtr as U64) == 0u64 {
+		return
+	}
+	let openVolFn = ReadU64((sfsPtr as U64) + 8u64) as CFunc[(*CVoid, **CVoid) -> USize]
+	var rootPtr: *CVoid = 0 as I64 as *CVoid
+	if unsafe openVolFn(sfsPtr, &rootPtr) != EFI_SUCCESS || (rootPtr as U64) == 0u64 {
+		return
+	}
+	let rootDir = rootPtr as U64
+
+	// \APPS\PAL.A
+	let pPal: Array[U16, 12] = [92u16, 65u16, 80u16, 80u16, 83u16, 92u16, 80u16, 65u16, 76u16, 46u16, 65u16, 0u16]
+	if TryLoadEspFile(bsAddr, rootDir, &pPal[0], "PAL.A", info) {
+		SerialWriteLine("BOOT_PRELOAD: PAL.A")
+	}
+	// \APPS\HELLO.A
+	let pHello: Array[U16, 14] = [92u16, 65u16, 80u16, 80u16, 83u16, 92u16, 72u16, 69u16, 76u16, 76u16, 79u16, 46u16, 65u16, 0u16]
+	if TryLoadEspFile(bsAddr, rootDir, &pHello[0], "HELLO.A", info) {
+		SerialWriteLine("BOOT_PRELOAD: HELLO.A")
+	}
+	// \APPS\FAULT.A
+	let pFault: Array[U16, 14] = [92u16, 65u16, 80u16, 80u16, 83u16, 92u16, 70u16, 65u16, 85u16, 76u16, 84u16, 46u16, 65u16, 0u16]
+	if TryLoadEspFile(bsAddr, rootDir, &pFault[0], "FAULT.A", info) {
+		SerialWriteLine("BOOT_PRELOAD: FAULT.A")
+	}
+	// Close root dir
+	let closeRoot = ReadU64(rootDir + 16u64) as CFunc[(*CVoid) -> USize]
+	_ = unsafe closeRoot(rootPtr)
+}
+
+@NoGc
+fun RecordMemRegions(mapBuf: U64, mapSize: USize, descSize: USize, info: *abi.BootInfo) {
+	unsafe {
+		(*info).memRegionCount = 0u32
+	}
+	if descSize == 0usize {
+		return
+	}
+	var off: U64 = 0u64
+	let end = mapSize as U64
+	let step = descSize as U64
+	for off + 32u64 <= end {
+		let mType = ReadU32(mapBuf + off)
+		let phys = ReadU64(mapBuf + off + 8u64)
+		let pages = ReadU64(mapBuf + off + 24u64)
+		off = off + step
+		if pages == 0u64 {
+			continue
+		}
+		var kind = abi.MEM_KIND_RESERVED
+		if mType == EFI_CONVENTIONAL_MEMORY || mType == EFI_BOOT_SERVICES_CODE || mType == EFI_BOOT_SERVICES_DATA {
+			kind = abi.MEM_KIND_USABLE
+		} else if mType == EFI_ACPI_RECLAIM_MEMORY {
+			kind = abi.MEM_KIND_ACPI_RECLAIM
+		} else if mType == EFI_MEMORY_MAPPED_IO || mType == EFI_MEMORY_MAPPED_IO_PORT_SPACE {
+			kind = abi.MEM_KIND_MMIO
+		}
+		unsafe {
+			let cnt = (*info).memRegionCount as I64
+			if cnt > 0 && (*info).memRegions[cnt - 1].kind == kind {
+				let prevEnd = (*info).memRegions[cnt - 1].physStart + ((*info).memRegions[cnt - 1].pageCount * 4096u64)
+				if prevEnd == phys {
+					(*info).memRegions[cnt - 1].pageCount = (*info).memRegions[cnt - 1].pageCount + pages
+					continue
+				}
+			}
+			if cnt < 256 {
+				(*info).memRegions[cnt] = abi.MemRegion{
+					physStart: phys
+					pageCount: pages
+					kind: kind
+					pad: 0u32
+				}
+				(*info).memRegionCount = (*info).memRegionCount + 1u32
+			}
+		}
+	}
+}
+
+@NoGc
+pub fun UefiBootCollectAndExit(imageHandle: *CVoid, systemTable: *CVoid, info: *abi.BootInfo) -> Bool {
+	let stAddr = systemTable as U64
+	if stAddr == 0u64 {
+		return false
+	}
+	let bsAddr = ReadU64(stAddr + 96u64)
+	if bsAddr == 0u64 {
+		return false
+	}
+
+	// Disable UEFI watchdog timer so the VM isn't reset after 5 minutes.
+	let setWd = ReadU64(bsAddr + 256u64) as CFunc[(USize, U64, USize, *U16) -> USize]
+	_ = unsafe setWd(0usize, 0u64, 0usize, 0 as I64 as *U16)
+
+	if !LocateGop(bsAddr, info) {
+		SerialWriteLine("BOOT_ERR: GOP not found")
+		return false
+	}
+	unsafe {
+		(*info).rsdpPhys = FindRsdp(stAddr)
+	}
+	PreloadEspApps(imageHandle, bsAddr, info)
+
+	// Allocate a generous 64 KiB buffer for UEFI memory map before ExitBootServices.
+	let mapPages: USize = 16usize
+	let mapBuf = AllocEfiPages(bsAddr, mapPages)
+	if mapBuf == 0u64 {
+		SerialWriteLine("BOOT_ERR: memmap alloc failed")
+		return false
+	}
+
+	let getMapFn = ReadU64(bsAddr + 56u64) as CFunc[(*USize, *U8, *USize, *USize, *U32) -> USize]
+	let exitBsFn = ReadU64(bsAddr + 232u64) as CFunc[(*CVoid, USize) -> USize]
+
+	var attempt = 0
+	for attempt < 4 {
+		var mapSize: USize = (mapPages * 4096usize)
+		var mapKey: USize = 0usize
+		var descSize: USize = 0usize
+		var descVer: U32 = 0u32
+		let stMap = unsafe getMapFn(&mapSize, mapBuf as *U8, &mapKey, &descSize, &descVer)
+		if stMap != EFI_SUCCESS {
+			SerialWriteLine("BOOT_ERR: GetMemoryMap failed")
+			return false
+		}
+		RecordMemRegions(mapBuf, mapSize, descSize, info)
+		let stExit = unsafe exitBsFn(imageHandle, mapKey)
+		if stExit == EFI_SUCCESS {
+			return true
+		}
+		if stExit != EFI_INVALID_PARAMETER {
+			SerialWriteLine("BOOT_ERR: ExitBootServices failed")
+			return false
+		}
+		attempt += 1
+	}
+	SerialWriteLine("BOOT_ERR: ExitBootServices retries exhausted")
+	false
+}

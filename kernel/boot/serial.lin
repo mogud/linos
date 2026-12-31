@@ -1,0 +1,129 @@
+@file:Bare
+
+// COM1 (0x3F8) serial driver for early boot diagnostics and M1 log output.
+
+pub const COM1_PORT: U16 = 0x3F8u16
+
+@NoGc
+pub fun IoOut8(port: U16, val: U8) {
+	let p = port as U64
+	let v = val as U64
+	unsafe {
+		asm(p, v, "rax", "rdx") {
+			mov rdx, ${p}
+			mov rax, ${v}
+			out dx, al
+		}
+	}
+}
+
+@NoGc
+pub fun IoIn8(port: U16) -> U8 {
+	let p = port as U64
+	var res: U64 = 0u64
+	unsafe {
+		asm(p, out res, "rax", "rdx") {
+			mov rdx, ${p}
+			xor rax, rax
+			in al, dx
+			mov ${res}, rax
+		}
+	}
+	res as U8
+}
+
+@NoGc
+pub fun SerialInit() {
+	IoOut8(COM1_PORT + 1u16, 0x00u8) // Disable interrupts
+	IoOut8(COM1_PORT + 3u16, 0x80u8) // Enable DLAB
+	IoOut8(COM1_PORT + 0u16, 0x01u8) // 115200 baud (divisor 1)
+	IoOut8(COM1_PORT + 1u16, 0x00u8)
+	IoOut8(COM1_PORT + 3u16, 0x03u8) // 8N1
+	IoOut8(COM1_PORT + 2u16, 0xC7u8) // Enable FIFO, clear, 14-byte threshold
+	IoOut8(COM1_PORT + 4u16, 0x0Bu8) // IRQs enabled, RTS/DSR set
+}
+
+@NoGc
+pub fun SerialWriteByte(b: U8) {
+	var spin = 0
+	for spin < 100000 {
+		if (IoIn8(COM1_PORT + 5u16) & 0x20u8) != 0u8 {
+			break
+		}
+		spin += 1
+	}
+	IoOut8(COM1_PORT, b)
+}
+
+@NoGc
+pub fun SerialWriteBytes(ptr: *U8, len: U64) {
+	if (ptr as U64) == 0u64 || len == 0u64 {
+		return
+	}
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			let b = *(ptr + (i as I64))
+			if b == 10u8 {
+				SerialWriteByte(13u8)
+			}
+			SerialWriteByte(b)
+			i += 1u64
+		}
+	}
+}
+
+@NoGc
+pub fun SerialWriteStr(s: String) {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i = 0
+	for i < n {
+		let b = bs[i]
+		if b == 10u8 {
+			SerialWriteByte(13u8)
+		}
+		SerialWriteByte(b)
+		i += 1
+	}
+}
+
+@NoGc
+pub fun SerialWriteLine(s: String) {
+	SerialWriteStr(s)
+	SerialWriteByte(13u8)
+	SerialWriteByte(10u8)
+}
+
+@NoGc
+pub fun SerialWriteHex64(val: U64) {
+	SerialWriteStr("0x")
+	let hex = b"0123456789ABCDEF"
+	var shift = 60
+	for shift >= 0 {
+		let nib = ((val >> (shift as U64)) & 0xFu64) as I64
+		SerialWriteByte(hex[nib])
+		shift -= 4
+	}
+}
+
+@NoGc
+pub fun SerialWriteU64(val: U64) {
+	if val == 0u64 {
+		SerialWriteByte(48u8)
+		return
+	}
+	var buf: Array[U8, 24] = Array.Zero()
+	var n = 0
+	var v = val
+	for v > 0u64 {
+		buf[n] = (48u64 + (v % 10u64)) as U8
+		v = v / 10u64
+		n += 1
+	}
+	var i = n - 1
+	for i >= 0 {
+		SerialWriteByte(buf[i])
+		i -= 1
+	}
+}

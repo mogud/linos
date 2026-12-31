@@ -1,0 +1,252 @@
+@file:Bare
+
+// Shared @ReprC ABI contract for LinOS kernel modules.
+// Owned by Coordinator; keep in sync with docs/abi.md.
+
+import core.ffi { CFunc }
+
+// --- Virtual Memory Layout ---
+pub const PAGE_SIZE: U64 = 4096u64
+pub const USER_APP_BASE: U64 = 0x0000008000400000u64
+pub const USER_HEAP_BASE: U64 = 0x0000008010000000u64
+pub const USER_PAL_BASE: U64 = 0x0000008070000000u64
+pub const USER_STACK_GUARD: U64 = 0x000000807FEFF000u64
+pub const USER_STACK_LOW: U64 = 0x000000807FF00000u64
+pub const USER_STACK_TOP: U64 = 0x0000008080000000u64
+pub const USER_STACK_SIZE: U64 = 0x00100000u64
+
+// --- GDT Selectors ---
+pub const GDT_KERNEL_CS: U16 = 0x08u16
+pub const GDT_KERNEL_DS: U16 = 0x10u16
+pub const GDT_USER_DS: U16 = 0x1Bu16
+pub const GDT_USER_CS: U16 = 0x23u16
+pub const GDT_TSS_SEL: U16 = 0x28u16
+
+// --- Memory Region Kinds ---
+pub const MEM_KIND_USABLE: U32 = 1u32
+pub const MEM_KIND_RESERVED: U32 = 2u32
+pub const MEM_KIND_ACPI_RECLAIM: U32 = 3u32
+pub const MEM_KIND_MMIO: U32 = 4u32
+
+// --- GOP Pixel Formats ---
+pub const FB_FMT_RGBX8888: U32 = 0u32
+pub const FB_FMT_BGRX8888: U32 = 1u32
+
+// --- PAL Streams & Clocks ---
+pub const LIN_PAL_STDOUT: I32 = 1i32
+pub const LIN_PAL_STDERR: I32 = 2i32
+pub const LIN_PAL_CLOCK_MONOTONIC: I32 = 0i32
+pub const LIN_PAL_CLOCK_WALL: I32 = 1i32
+
+// --- PAL Error Codes ---
+pub const LIN_PAL_ERR_NOT_FOUND: I64 = -1
+pub const LIN_PAL_ERR_PERM: I64 = -2
+pub const LIN_PAL_ERR_EXISTS: I64 = -3
+pub const LIN_PAL_ERR_IS_DIR: I64 = -4
+pub const LIN_PAL_ERR_NOT_DIR: I64 = -5
+pub const LIN_PAL_ERR_NOT_EMPTY: I64 = -6
+pub const LIN_PAL_ERR_INVALID: I64 = -7
+pub const LIN_PAL_ERR_INTR: I64 = -8
+pub const LIN_PAL_ERR_OTHER: I64 = -9
+pub const LIN_PAL_ERR_PIPE: I64 = -10
+pub const LIN_PAL_ERR_UNSUPPORTED: I64 = -11
+pub const LIN_PAL_ERR_TIMED_OUT: I64 = -12
+pub const LIN_PAL_ERR_WOULD_BLOCK: I64 = -13
+pub const LIN_PAL_ERR_CONN_RESET: I64 = -14
+pub const LIN_PAL_ERR_CONN_REFUSED: I64 = -15
+pub const LIN_PAL_ERR_ADDR_IN_USE: I64 = -16
+
+// --- Syscall Numbers ---
+pub const SYS_PAL_ALLOC_PAGES: U64 = 0u64
+pub const SYS_PAL_FREE_PAGES: U64 = 1u64
+pub const SYS_PAL_WRITE: U64 = 2u64
+pub const SYS_PAL_EXIT: U64 = 3u64
+pub const SYS_PAL_ABORT: U64 = 4u64
+pub const SYS_PAL_CLOCK_NS: U64 = 5u64
+pub const SYS_PAL_RANDOM_BYTES: U64 = 6u64
+pub const SYS_PAL_STACK_BOUNDS: U64 = 7u64
+pub const SYS_PAL_YIELD: U64 = 8u64
+pub const SYS_PAL_SLEEP_NS: U64 = 9u64
+
+pub const SYS_PAL_FS_OPEN: U64 = 10u64
+pub const SYS_PAL_FS_READ: U64 = 11u64
+pub const SYS_PAL_FS_WRITE: U64 = 12u64
+pub const SYS_PAL_FS_CLOSE: U64 = 13u64
+pub const SYS_PAL_FS_STAT: U64 = 14u64
+pub const SYS_PAL_FS_READDIR: U64 = 15u64
+pub const SYS_PAL_FS_MKDIR: U64 = 16u64
+pub const SYS_PAL_FS_REMOVE: U64 = 17u64
+pub const SYS_PAL_FS_RENAME: U64 = 18u64
+pub const SYS_PAL_FS_SEEK: U64 = 19u64
+pub const SYS_PAL_FS_SYNC: U64 = 20u64
+
+pub const SYS_PAL_PROC_ARGS: U64 = 21u64
+pub const SYS_PAL_PROC_ENV: U64 = 22u64
+pub const SYS_PAL_PROC_GETCWD: U64 = 23u64
+pub const SYS_PAL_PROC_CHDIR: U64 = 24u64
+pub const SYS_PAL_PROC_SETENV: U64 = 25u64
+pub const SYS_PAL_PROC_READ_STDIN: U64 = 26u64
+pub const SYS_PAL_PROC_SPAWN: U64 = 27u64
+pub const SYS_PAL_PROC_WAIT: U64 = 28u64
+pub const SYS_PAL_PROC_KILL: U64 = 29u64
+
+pub const SYS_PAL_THREAD_SPAWN: U64 = 30u64
+pub const SYS_PAL_THREAD_JOIN: U64 = 31u64
+pub const SYS_PAL_CPU_COUNT: U64 = 32u64
+pub const SYS_PAL_FUTEX_WAIT: U64 = 33u64
+pub const SYS_PAL_FUTEX_WAKE: U64 = 34u64
+pub const SYS_PAL_TLS_GET: U64 = 35u64
+pub const SYS_PAL_TLS_SET: U64 = 36u64
+
+pub const SYS_PAL_NET_OPEN: U64 = 37u64
+pub const SYS_PAL_NET_BIND_LISTEN: U64 = 38u64
+pub const SYS_PAL_NET_ACCEPT: U64 = 39u64
+pub const SYS_PAL_NET_CONNECT: U64 = 40u64
+pub const SYS_PAL_NET_RECV: U64 = 41u64
+pub const SYS_PAL_NET_SEND: U64 = 42u64
+pub const SYS_PAL_NET_SETOPT: U64 = 43u64
+pub const SYS_PAL_NET_GETADDR: U64 = 44u64
+pub const SYS_PAL_NET_CLOSE: U64 = 45u64
+pub const SYS_PAL_NET_POLL: U64 = 46u64
+
+pub const SYS_OS_WIN_CREATE: U64 = 64u64
+pub const SYS_OS_WIN_PRESENT_XRGB: U64 = 65u64
+pub const SYS_OS_WIN_POLL_EVENT: U64 = 66u64
+pub const SYS_OS_WIN_SET_TITLE: U64 = 67u64
+pub const SYS_OS_WIN_DESTROY: U64 = 68u64
+pub const SYS_OS_WIN_GET_SCREEN_INFO: U64 = 69u64
+
+// --- Window Event Kinds ---
+pub const WIN_EVT_NONE: U32 = 0u32
+pub const WIN_EVT_KEY_DOWN: U32 = 1u32
+pub const WIN_EVT_KEY_UP: U32 = 2u32
+pub const WIN_EVT_MOUSE_MOVE: U32 = 3u32
+pub const WIN_EVT_MOUSE_DOWN: U32 = 4u32
+pub const WIN_EVT_MOUSE_UP: U32 = 5u32
+pub const WIN_EVT_CLOSE: U32 = 6u32
+
+// --- Key Modifier Bits ---
+pub const WIN_MOD_SHIFT: U32 = 0x01u32
+pub const WIN_MOD_CTRL: U32 = 0x02u32
+pub const WIN_MOD_ALT: U32 = 0x04u32
+
+// --- Shared Boot & IPC Structs ---
+
+@ReprC
+pub struct MemRegion {
+	pub physStart: U64
+	pub pageCount: U64
+	pub kind: U32
+	pub pad: U32
+}
+
+@ReprC
+pub struct BootAppBlob {
+	pub name: Array[U8, 32]
+	pub physAddr: U64
+	pub size: U64
+}
+
+@ReprC
+pub struct BootInfo {
+	pub fbPhys: U64
+	pub fbSize: U64
+	pub fbWidth: U32
+	pub fbHeight: U32
+	pub fbStride: U32
+	pub fbFormat: U32
+	pub rsdpPhys: U64
+	pub memRegionCount: U32
+	pub memPad: U32
+	pub memRegions: Array[MemRegion, 256]
+	pub appCount: U32
+	pub appPad: U32
+	pub apps: Array[BootAppBlob, 16]
+}
+
+@ReprC
+pub struct SyscallFrame {
+	pub r15: U64
+	pub r14: U64
+	pub r13: U64
+	pub r12: U64
+	pub rbp: U64
+	pub rbx: U64
+	pub r9: U64
+	pub r8: U64
+	pub r10: U64
+	pub rdx: U64
+	pub rsi: U64
+	pub rdi: U64
+	pub rax: U64
+	pub userRip: U64
+	pub userRflags: U64
+	pub userRsp: U64
+}
+
+@ReprC
+pub struct WinEvent {
+	pub kind: U32
+	pub code: U32
+	pub ch: U32
+	pub mods: U32
+	pub x: I32
+	pub y: I32
+	pub reserved0: U32
+	pub reserved1: U32
+}
+
+@ReprC
+pub struct ScreenInfo {
+	pub width: U32
+	pub height: U32
+	pub stridePixels: U32
+	pub pixelFormat: U32
+}
+
+@ReprC
+pub struct ProcSpawnArgs {
+	pub nulArgv: *U8
+	pub argvBytes: U64
+	pub cwd: *U8
+	pub cwdLen: U64
+	pub nulEnv: *U8
+	pub envBytes: U64
+	pub stdioFlags: U32
+	pub pad: U32
+	pub outPipes3: *I64
+}
+
+// --- Process Exit / Fault Result ---
+pub const PROC_EXIT_CLEAN: I32 = 0i32
+pub const PROC_EXIT_ABORT: I32 = 1i32
+pub const PROC_EXIT_FAULT: I32 = 2i32
+
+@ReprC
+pub struct ProcRunResult {
+	pub status: I32
+	pub exitCode: I32
+	pub faultVec: U64
+	pub faultErr: U64
+	pub faultRip: U64
+	pub faultCr2: U64
+}
+
+// --- Cross-module Hook Table (wired by kernel/main.lin) ---
+@ReprC
+pub struct KernelHooks {
+	pub serialWrite: ?CFunc[(*U8, U64) -> Unit]
+	pub consoleWrite: ?CFunc[(I32, *U8, U64) -> I64]
+	pub onTimerTick: ?CFunc[() -> Unit]
+	pub onKeyIrq: ?CFunc[() -> Unit]
+	pub onMouseIrq: ?CFunc[() -> Unit]
+	pub clockNs: ?CFunc[(I32) -> I64]
+	pub sleepNs: ?CFunc[(I64) -> Unit]
+	pub pumpUi: ?CFunc[() -> Unit]
+	pub winCreate: ?CFunc[(*U8, U64, I32, I32) -> I64]
+	pub winPresent: ?CFunc[(I64, *U32, I32, I32, I32) -> I32]
+	pub winPollEvent: ?CFunc[(I64, *WinEvent) -> I32]
+	pub winSetTitle: ?CFunc[(I64, *U8, U64) -> I32]
+	pub winDestroy: ?CFunc[(I64) -> I32]
+	pub winGetScreenInfo: ?CFunc[(*ScreenInfo) -> I32]
+}

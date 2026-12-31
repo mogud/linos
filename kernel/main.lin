@@ -1,0 +1,138 @@
+@file:Bare
+
+// LinOS Kernel Entry (Phase 0 minimal UEFI skeleton).
+// Owned exclusively by Coordinator.
+
+import core.mem
+import kernel.abi
+import kernel.boot
+
+unsafe var gBootInfo: abi.BootInfo = mem.Uninit[abi.BootInfo]()
+
+@NoGc
+@PanicHandler
+fun KernelPanic(msg: String) {
+	boot.SerialWriteStr("LINOS_PANIC: ")
+	boot.SerialWriteLine(msg)
+	unsafe {
+		asm {
+			cli
+		}
+	}
+	for true {
+		unsafe {
+			asm {
+				hlt
+			}
+		}
+	}
+}
+
+@NoGc
+@Export("lin_list_check_bounds")
+pub fun LinListCheckBounds(idx: I64, len: I64) {
+	if idx < 0 || idx >= len {
+		KernelPanic("bounds check failed")
+	}
+}
+
+@NoGc
+fun PackPixel(fmt: U32, rgb: U32) -> U32 {
+	if fmt == abi.FB_FMT_RGBX8888 {
+		let r = (rgb >> 16u32) & 0xFFu32
+		let g = (rgb >> 8u32) & 0xFFu32
+		let b = rgb & 0xFFu32
+		r | (g << 8u32) | (b << 16u32)
+	} else {
+		rgb & 0x00FFFFFFu32
+	}
+}
+
+@NoGc
+fun EarlySplash(info: *abi.BootInfo) {
+	unsafe {
+		let fb = (*info).fbPhys
+		let w = (*info).fbWidth
+		let h = (*info).fbHeight
+		let stride = (*info).fbStride
+		let fmt = (*info).fbFormat
+		if fb == 0u64 || w == 0u32 || h == 0u32 {
+			return
+		}
+		let bg = PackPixel(fmt, 0x1E293Bu32)
+		let bar = PackPixel(fmt, 0x38BDF8u32)
+		var y: U32 = 0u32
+		for y < h {
+			let col = if y < 28u32 { bar } else { bg }
+			let rowBase = fb + ((y as U64) * (stride as U64) * 4u64)
+			var x: U32 = 0u32
+			for x < w {
+				*((rowBase + ((x as U64) * 4u64)) as *U32) = col
+				x += 1u32
+			}
+			y += 1u32
+		}
+	}
+}
+
+@NoGc
+fun PrintBootSummary(info: *abi.BootInfo) {
+	unsafe {
+		boot.SerialWriteStr("GOP: ")
+		boot.SerialWriteU64((*info).fbWidth as U64)
+		boot.SerialWriteStr("x")
+		boot.SerialWriteU64((*info).fbHeight as U64)
+		boot.SerialWriteStr(" stride=")
+		boot.SerialWriteU64((*info).fbStride as U64)
+		boot.SerialWriteStr(" fmt=")
+		boot.SerialWriteU64((*info).fbFormat as U64)
+		boot.SerialWriteStr(" fb=")
+		boot.SerialWriteHex64((*info).fbPhys)
+		boot.SerialWriteLine("")
+
+		var usablePages: U64 = 0u64
+		var i: U32 = 0u32
+		for i < (*info).memRegionCount {
+			if (*info).memRegions[i as I64].kind == abi.MEM_KIND_USABLE {
+				usablePages = usablePages + (*info).memRegions[i as I64].pageCount
+			}
+			i += 1u32
+		}
+		let usableMiB = (usablePages * 4096u64) / (1024u64 * 1024u64)
+		boot.SerialWriteStr("RAM_USABLE_MIB: ")
+		boot.SerialWriteU64(usableMiB)
+		boot.SerialWriteStr(" regions=")
+		boot.SerialWriteU64((*info).memRegionCount as U64)
+		boot.SerialWriteStr(" apps=")
+		boot.SerialWriteU64((*info).appCount as U64)
+		boot.SerialWriteLine("")
+	}
+}
+
+@NoGc
+@Export("efi_main")
+pub fun EfiMain(imageHandle: *CVoid, systemTable: *CVoid) -> USize {
+	boot.SerialInit()
+	boot.SerialWriteLine("LINOS_EARLY_BOOT")
+
+	unsafe {
+		mem.Zero(&gBootInfo as *U8, SizeOf[abi.BootInfo]())
+		if !boot.UefiBootCollectAndExit(imageHandle, systemTable, &gBootInfo) {
+			boot.SerialWriteLine("LINOS_BOOT_FAIL")
+			for true {
+				asm {
+					hlt
+				}
+			}
+		}
+		EarlySplash(&gBootInfo)
+		PrintBootSummary(&gBootInfo)
+		boot.SerialWriteLine("LINOS_BOOT_OK")
+		for true {
+			asm {
+				hlt
+			}
+		}
+	}
+	0usize
+}

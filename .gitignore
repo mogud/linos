@@ -1,0 +1,9 @@
+build/
+.lin/
+*.efi
+*.a
+*.o
+*.elf
+*.ppm
+*.png
+serial.log
