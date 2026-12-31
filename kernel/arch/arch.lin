@@ -52,6 +52,13 @@ pub fun ArchSetHooks(hooks: *abi.KernelHooks) {
 }
 
 @NoGc
+pub fun ArchGetHooks() -> *abi.KernelHooks {
+	unsafe {
+		&gArchHooks
+	}
+}
+
+@NoGc
 pub fun ArchInit(bootInfo: *abi.BootInfo, hooks: *abi.KernelHooks) {
 	_ = bootInfo
 	ArchDisableInterrupts()

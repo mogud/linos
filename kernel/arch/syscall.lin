@@ -1,7 +1,9 @@
 @file:Bare
 
 // SYSCALL/SYSRET MSR setup, PerCpu GS struct, @Naked SyscallEntry, and
-// linos_syscall_dispatch (SysV64 ABI) covering Tier 0 PAL + OS Window ABI.
+// linos_syscall_dispatch (SysV64 ABI) covering Tier 0 PAL (0..9),
+// Tier 1 FS PAL (10..20), Tier 1 Process PAL (21..29), cpu_count (32),
+// and OS Window ABI (64..69).
 
 import core.ffi { CFunc }
 import core.mem
@@ -35,17 +37,68 @@ unsafe var gPerCpu: PerCpu = PerCpu{
 
 unsafe var gRngState: U64 = 0x9E3779B97F4A7C15u64
 
-// Process callbacks wired by kernel.proc.ProcInit() (avoids circular import)
-unsafe var gAllocUserPages: ?CFunc[(U64, U64) -> U64] = .None
-unsafe var gFreeUserPages: ?CFunc[(U64, U64) -> Unit] = .None
-unsafe var gOnUserExit: ?CFunc[(I32) -> Unit] = .None
-unsafe var gOnUserAbort: ?CFunc[() -> Unit] = .None
-unsafe var gProcArgsCb: ?CFunc[(U64, U64) -> I64] = .None
+// Process & FS callbacks wired by kernel.proc.ProcInit() (avoids circular import)
+@ReprC
+pub struct ProcSyscallCallbacks {
+	pub allocPages: ?CFunc[(U64, U64) -> U64]
+	pub freePages: ?CFunc[(U64, U64) -> Unit]
+	pub writeStream: ?CFunc[(I32, U64, U64) -> I64]
+	pub onExit: ?CFunc[(I32) -> Unit]
+	pub onAbort: ?CFunc[() -> Unit]
+
+	pub fsOpen: ?CFunc[(U64, U64, U32) -> I64]
+	pub fsRead: ?CFunc[(I64, U64, U64) -> I64]
+	pub fsWrite: ?CFunc[(I64, U64, U64) -> I64]
+	pub fsClose: ?CFunc[(I64) -> I32]
+	pub fsStat: ?CFunc[(U64, U64, I32, U64, U64) -> I32]
+	pub fsReaddir: ?CFunc[(U64, U64, U64, U64) -> I64]
+	pub fsMkdir: ?CFunc[(U64, U64) -> I32]
+	pub fsRemove: ?CFunc[(U64, U64) -> I32]
+	pub fsRename: ?CFunc[(U64, U64, U64, U64) -> I32]
+	pub fsSeek: ?CFunc[(I64, I64, I32) -> I64]
+	pub fsSync: ?CFunc[(I64) -> I32]
+
+	pub procArgs: ?CFunc[(U64, U64) -> I64]
+	pub procEnv: ?CFunc[(U64, U64, U64, U64) -> I64]
+	pub procGetcwd: ?CFunc[(U64, U64) -> I64]
+	pub procChdir: ?CFunc[(U64, U64) -> I32]
+	pub procSetenv: ?CFunc[(U64, U64, U64, U64) -> I32]
+	pub procReadStdin: ?CFunc[(U64, U64) -> I64]
+	pub procSpawn: ?CFunc[(U64) -> I64]
+	pub procWait: ?CFunc[(I64, I32, U64) -> I32]
+	pub procKill: ?CFunc[(I64) -> I32]
+}
+
+unsafe var gProcCb: ProcSyscallCallbacks = mem.Uninit[ProcSyscallCallbacks]()
+unsafe var gProcCbInitialized: Bool = false
+
+@NoGc
+fun EnsureProcCbZeroed() {
+	unsafe {
+		if !gProcCbInitialized {
+			mem.Zero(&gProcCb as *U8, SizeOf[ProcSyscallCallbacks]())
+			gProcCbInitialized = true
+		}
+	}
+}
+
+@NoGc
+pub fun ArchSetProcSyscallCallbacks(cbs: *ProcSyscallCallbacks) {
+	unsafe {
+		if (cbs as U64) == 0u64 {
+			mem.Zero(&gProcCb as *U8, SizeOf[ProcSyscallCallbacks]())
+		} else {
+			gProcCb = *cbs
+		}
+		gProcCbInitialized = true
+	}
+}
 
 @NoGc
 pub fun ArchSetProcArgsCallback(cb: ?CFunc[(U64, U64) -> I64]) {
+	EnsureProcCbZeroed()
 	unsafe {
-		gProcArgsCb = cb
+		gProcCb.procArgs = cb
 	}
 }
 
@@ -56,11 +109,12 @@ pub fun ArchSetProcessCallbacks(
 	onExit: ?CFunc[(I32) -> Unit],
 	onAbort: ?CFunc[() -> Unit],
 ) {
+	EnsureProcCbZeroed()
 	unsafe {
-		gAllocUserPages = allocPages
-		gFreeUserPages = freePages
-		gOnUserExit = onExit
-		gOnUserAbort = onAbort
+		gProcCb.allocPages = allocPages
+		gProcCb.freePages = freePages
+		gProcCb.onExit = onExit
+		gProcCb.onAbort = onAbort
 	}
 }
 
@@ -129,6 +183,22 @@ pub fun ArchSetCurrentPid(pid: U64) {
 }
 
 @NoGc
+pub fun ArchGetGsBase() -> U64 {
+	ArchReadMsr(IA32_GS_BASE)
+}
+
+@NoGc
+pub fun ArchGetKernelGsBase() -> U64 {
+	ArchReadMsr(IA32_KERNEL_GS_BASE)
+}
+
+@NoGc
+pub fun ArchSetGsBases(gsBase: U64, kernelGsBase: U64) {
+	ArchWriteMsr(IA32_GS_BASE, gsBase)
+	ArchWriteMsr(IA32_KERNEL_GS_BASE, kernelGsBase)
+}
+
+@NoGc
 pub fun ArchResetGsBase() {
 	unsafe {
 		ArchWriteMsr(IA32_GS_BASE, 0u64)
@@ -152,14 +222,20 @@ fun NextRandU64() -> U64 {
 }
 
 @NoGc
-fun HandlePalWrite(stream: I32, ptr: U64, len: U64) -> I64 {
+fun HandlePalWrite(cr3: U64, stream: I32, ptr: U64, len: U64) -> I64 {
 	if len == 0u64 {
 		return 0
 	}
-	if !mm.VmmIsUserRangeMapped(mm.VmmGetCr3(), ptr, len, false) {
+	if !mm.VmmIsUserRangeMapped(cr3, ptr, len, false) {
 		return abi.LIN_PAL_ERR_INVALID
 	}
 	unsafe {
+		match gProcCb.writeStream {
+			.Some(cb) => {
+				return cb(stream, ptr, len)
+			}
+			.None => {}
+		}
 		match gArchHooks.consoleWrite {
 			.Some(cb) => cb(stream, ptr as *U8, len)
 			.None => {
@@ -171,11 +247,11 @@ fun HandlePalWrite(stream: I32, ptr: U64, len: U64) -> I64 {
 }
 
 @NoGc
-fun HandlePalRandomBytes(dst: U64, len: U64) -> I64 {
+fun HandlePalRandomBytes(cr3: U64, dst: U64, len: U64) -> I64 {
 	if len == 0u64 {
 		return 0
 	}
-	if !mm.VmmIsUserRangeMapped(mm.VmmGetCr3(), dst, len, true) {
+	if !mm.VmmIsUserRangeMapped(cr3, dst, len, true) {
 		return abi.LIN_PAL_ERR_INVALID
 	}
 	var i: U64 = 0u64
@@ -197,8 +273,7 @@ fun HandlePalRandomBytes(dst: U64, len: U64) -> I64 {
 }
 
 @NoGc
-fun HandlePalStackBounds(outLow: U64, outHigh: U64) -> I64 {
-	let cr3 = mm.VmmGetCr3()
+fun HandlePalStackBounds(cr3: U64, outLow: U64, outHigh: U64) -> I64 {
 	if !mm.VmmIsUserRangeMapped(cr3, outLow, 8u64, true) ||
 			!mm.VmmIsUserRangeMapped(cr3, outHigh, 8u64, true) {
 		return abi.LIN_PAL_ERR_INVALID
@@ -213,6 +288,7 @@ fun HandlePalStackBounds(outLow: U64, outHigh: U64) -> I64 {
 @NoGc
 @Export("linos_syscall_dispatch", abi: "sysv64")
 pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
+	EnsureProcCbZeroed()
 	unsafe {
 		let nr = (*frame).rax
 		let a0 = (*frame).rdi
@@ -225,8 +301,9 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 
 		var ret: I64 = abi.LIN_PAL_ERR_UNSUPPORTED
 
+		// --- Tier 0 PAL (0..9) ---
 		if nr == abi.SYS_PAL_ALLOC_PAGES {
-			match gAllocUserPages {
+			match gProcCb.allocPages {
 				.Some(cb) => {
 					ret = cb(a0, a1) as I64
 				}
@@ -235,7 +312,7 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 				}
 			}
 		} else if nr == abi.SYS_PAL_FREE_PAGES {
-			match gFreeUserPages {
+			match gProcCb.freePages {
 				.Some(cb) => {
 					cb(a0, a1)
 				}
@@ -243,9 +320,9 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 			}
 			ret = 0
 		} else if nr == abi.SYS_PAL_WRITE {
-			ret = HandlePalWrite(a0 as I32, a1, a2)
+			ret = HandlePalWrite(cr3, a0 as I32, a1, a2)
 		} else if nr == abi.SYS_PAL_EXIT {
-			match gOnUserExit {
+			match gProcCb.onExit {
 				.Some(cb) => {
 					cb(a0 as I32)
 				}
@@ -253,7 +330,7 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 			}
 			ret = 0
 		} else if nr == abi.SYS_PAL_ABORT {
-			match gOnUserAbort {
+			match gProcCb.onAbort {
 				.Some(cb) => {
 					cb()
 				}
@@ -271,9 +348,9 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 				}
 			}
 		} else if nr == abi.SYS_PAL_RANDOM_BYTES {
-			ret = HandlePalRandomBytes(a0, a1)
+			ret = HandlePalRandomBytes(cr3, a0, a1)
 		} else if nr == abi.SYS_PAL_STACK_BOUNDS {
-			ret = HandlePalStackBounds(a0, a1)
+			ret = HandlePalStackBounds(cr3, a0, a1)
 		} else if nr == abi.SYS_PAL_YIELD {
 			match gArchHooks.pumpUi {
 				.Some(cb) => cb()
@@ -286,11 +363,148 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 				.None => {}
 			}
 			ret = 0
+		// --- Tier 1 FS PAL (10..20) ---
+		} else if nr == abi.SYS_PAL_FS_OPEN {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsOpen {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2 as U32)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_READ {
+			if a2 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, a2, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsRead {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1, a2)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_WRITE {
+			if a2 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a1, a2, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsWrite {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1, a2)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_CLOSE {
+			match gProcCb.fsClose {
+				.Some(cb) => {
+					ret = cb(a0 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_STAT {
+			if (a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false)) ||
+					(a3 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a3, 8u64, true)) ||
+					(a4 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a4, 8u64, true)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsStat {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2 as I32, a3, a4) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_READDIR {
+			if (a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false)) ||
+					(a2 != 0u64 && a3 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a2, a3, true)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsReaddir {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2, a3)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_MKDIR {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsMkdir {
+					.Some(cb) => {
+						ret = cb(a0, a1) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_REMOVE {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsRemove {
+					.Some(cb) => {
+						ret = cb(a0, a1) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_RENAME {
+			if (a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false)) ||
+					(a3 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a2, a3, false)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.fsRename {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2, a3) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_SEEK {
+			match gProcCb.fsSeek {
+				.Some(cb) => {
+					ret = cb(a0 as I64, a1 as I64, a2 as I32)
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		} else if nr == abi.SYS_PAL_FS_SYNC {
+			match gProcCb.fsSync {
+				.Some(cb) => {
+					ret = cb(a0 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		// --- Tier 1 Process PAL (21..29) ---
 		} else if nr == abi.SYS_PAL_PROC_ARGS {
 			if a0 != 0u64 && a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, true) {
 				ret = abi.LIN_PAL_ERR_INVALID
 			} else {
-				match gProcArgsCb {
+				match gProcCb.procArgs {
 					.Some(cb) => {
 						ret = cb(a0, a1)
 					}
@@ -299,10 +513,114 @@ pub fun SyscallDispatch(frame: *abi.SyscallFrame) {
 					}
 				}
 			}
+		} else if nr == abi.SYS_PAL_PROC_ENV {
+			if (a0 != 0u64 && a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false)) ||
+					(a2 != 0u64 && a3 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a2, a3, true)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procEnv {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2, a3)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_GETCWD {
+			if a0 != 0u64 && a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procGetcwd {
+					.Some(cb) => {
+						ret = cb(a0, a1)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_CHDIR {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procChdir {
+					.Some(cb) => {
+						ret = cb(a0, a1) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_SETENV {
+			if (a0 != 0u64 && a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false)) ||
+					(a2 != 0u64 && a3 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a2, a3, false)) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procSetenv {
+					.Some(cb) => {
+						ret = cb(a0, a1, a2, a3) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_READ_STDIN {
+			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procReadStdin {
+					.Some(cb) => {
+						ret = cb(a0, a1)
+					}
+					.None => {
+						ret = 0
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_SPAWN {
+			if !mm.VmmIsUserRangeMapped(cr3, a0, SizeOf[abi.ProcSpawnArgs]() as U64, false) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procSpawn {
+					.Some(cb) => {
+						ret = cb(a0)
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_WAIT {
+			if a2 != 0u64 && !mm.VmmIsUserRangeMapped(cr3, a2, 4u64, true) {
+				ret = abi.LIN_PAL_ERR_INVALID
+			} else {
+				match gProcCb.procWait {
+					.Some(cb) => {
+						ret = cb(a0 as I64, a1 as I32, a2) as I64
+					}
+					.None => {
+						ret = abi.LIN_PAL_ERR_UNSUPPORTED
+					}
+				}
+			}
+		} else if nr == abi.SYS_PAL_PROC_KILL {
+			match gProcCb.procKill {
+				.Some(cb) => {
+					ret = cb(a0 as I64) as I64
+				}
+				.None => {
+					ret = abi.LIN_PAL_ERR_UNSUPPORTED
+				}
+			}
+		// --- Tier 1 Threads / Net PAL (30..46) ---
 		} else if nr == abi.SYS_PAL_CPU_COUNT {
 			ret = 1
-		} else if nr >= 10u64 && nr <= 46u64 {
+		} else if nr >= 30u64 && nr <= 46u64 {
 			ret = abi.LIN_PAL_ERR_UNSUPPORTED
+		// --- OS Window ABI (64..69) ---
 		} else if nr == abi.SYS_OS_WIN_CREATE {
 			if a1 > 0u64 && !mm.VmmIsUserRangeMapped(cr3, a0, a1, false) {
 				ret = abi.LIN_PAL_ERR_INVALID
@@ -445,6 +763,7 @@ fun SyscallEntry() {
 
 @NoGc
 pub fun SyscallInit(initialKernelRsp: U64) {
+	EnsureProcCbZeroed()
 	unsafe {
 		gPerCpu.kernelRsp = initialKernelRsp
 		gPerCpu.userRspScratch = 0u64

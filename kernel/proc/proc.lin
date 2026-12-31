@@ -1,18 +1,34 @@
 @file:Bare
 
-// Process control block, Ring 3 address space mapping, entry/exit/abort/fault
-// trampolines (iretq <-> saved kernel context).
+// Process control block, Ring 3 address space mapping, virtual anonymous pipes,
+// per-process cwd/env/argv, nested synchronous spawn/wait/kill, FS PAL routing,
+// and Ring 3 entry/exit/abort/fault trampolines (iretq <-> saved kernel context).
 
 import core.ffi { CFunc }
 import core.mem
 import kernel.abi
 import kernel.arch
+import kernel.boot
 import kernel.mm
 
 const MAX_PROCS: I64 = 16
+const MAX_CHILDREN: I64 = 32
 const PROC_KSTACK_PAGES: U64 = 16u64 // 64 KiB kernel syscall/exception stack per process
 const PROC_USER_STACK_PAGES: U64 = abi.USER_STACK_SIZE / abi.PAGE_SIZE // 256 pages = 1 MiB
 const USER_STUB_BASE: U64 = 0x000000807FEE0000u64 // Safely below USER_STACK_GUARD (0x7FEFF000)
+
+const PROC_ARGV_MAX: U64 = 256u64
+const PROC_CWD_MAX: U64 = 256u64
+const PROC_ENV_MAX: U64 = 2048u64
+
+const PIPE_COUNT: I64 = 16
+const PIPE_HANDLE_BASE: I64 = 10000
+const PIPE_HANDLE_END: I64 = PIPE_HANDLE_BASE + (PIPE_COUNT * 2)
+const PIPE_BUF_PAGES: U64 = 16u64 // 64 KiB per pipe
+const PIPE_BUF_CAP: U64 = PIPE_BUF_PAGES * abi.PAGE_SIZE
+
+const STDIO_FD_INHERIT: I64 = -1
+const STDIO_FD_NULL: I64 = -2
 
 @ReprC
 pub struct ProcContext {
@@ -40,6 +56,9 @@ pub struct Process {
 	pub pid: U64
 	pub active: Bool
 	pub userStackMapped: Bool
+	pub ownsStdinPipe: Bool
+	pub ownsStdoutPipe: Bool
+	pub ownsStderrPipe: Bool
 	pub cr3: U64
 	pub kernelStackPhys: U64
 	pub kernelStackTop: U64
@@ -48,13 +67,46 @@ pub struct Process {
 	pub userStackPhys: Array[U64, 256]
 	pub argvBuf: Array[U8, 256]
 	pub argvLen: U64
+	pub cwdBuf: Array[U8, 256]
+	pub cwdLen: U64
+	pub envBuf: Array[U8, 2048]
+	pub envLen: U64
+	pub stdinPipeId: I64
+	pub stdoutPipeId: I64
+	pub stderrPipeId: I64
 	pub result: abi.ProcRunResult
 	pub ctx: ProcContext
 }
 
+@ReprC
+struct PipeSlot {
+	pub active: Bool
+	pub readOpen: Bool
+	pub writeOpen: Bool
+	pub pad: U8
+	pub bufPhys: U64
+	pub head: U64
+	pub tail: U64
+	pub used: U64
+}
+
+@ReprC
+struct ChildRecord {
+	pub active: Bool
+	pub pad0: U8
+	pub pad1: U8
+	pub pad2: U8
+	pub exitCode: I32
+}
+
 unsafe var gProcs: Array[Process, 16] = mem.Uninit[Array[Process, 16]]()
+unsafe var gPipes: Array[PipeSlot, 16] = mem.Uninit[Array[PipeSlot, 16]]()
+unsafe var gChildren: Array[ChildRecord, 32] = mem.Uninit[Array[ChildRecord, 32]]()
 unsafe var gCurrentProc: *Process = 0 as I64 as *Process
 unsafe var gProcInitialized: Bool = false
+unsafe var gSharedPalPhys: U64 = 0u64
+unsafe var gSharedPalSize: U64 = 0u64
+unsafe var gNextPid: U64 = 2u64
 
 @NoGc
 fun AlignUpPage(val: U64) -> U64 {
@@ -66,6 +118,280 @@ fun AlignUpPage(val: U64) -> U64 {
 fun AlignDownPage(val: U64) -> U64 {
 	val & (0u64 - abi.PAGE_SIZE)
 }
+
+@NoGc
+fun CopyRawBytes(dst: *U8, src: *U8, len: U64) {
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			*(dst + (i as I64)) = *(src + (i as I64))
+			i = i + 1u64
+		}
+	}
+}
+
+@NoGc
+fun BytesEqual(a: *U8, b: *U8, len: U64) -> Bool {
+	var i: U64 = 0u64
+	unsafe {
+		for i < len {
+			if *(a + (i as I64)) != *(b + (i as I64)) {
+				return false
+			}
+			i = i + 1u64
+		}
+	}
+	true
+}
+
+// Resolves `raw[0..rawLen)` against `cwd[0..cwdLen)` and folds `.` / `..`.
+// Always produces an absolute path starting with `/` and without trailing `/` (except root `/`).
+@NoGc
+fun NormalizePath(cwd: *U8, cwdLen: U64, raw: *U8, rawLen: U64, out: *U8, outCap: U64) -> I64 {
+	if outCap < 2u64 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	var outLen: U64 = 0u64
+	unsafe {
+		let isAbs = rawLen > 0u64 && *raw == 47u8 // '/'
+		if !isAbs {
+			// Seed output with normalized cwd segments
+			var ci: U64 = 0u64
+			for ci < cwdLen {
+				for ci < cwdLen && *(cwd + (ci as I64)) == 47u8 {
+					ci = ci + 1u64
+				}
+				let segStart = ci
+				for ci < cwdLen && *(cwd + (ci as I64)) != 47u8 {
+					ci = ci + 1u64
+				}
+				let segLen = ci - segStart
+				if segLen == 0u64 {
+					continue
+				}
+				if segLen == 1u64 && *(cwd + (segStart as I64)) == 46u8 {
+					continue
+				}
+				if segLen == 2u64 && *(cwd + (segStart as I64)) == 46u8 && *(cwd + ((segStart + 1u64) as I64)) == 46u8 {
+					for outLen > 0u64 && *(out + ((outLen - 1u64) as I64)) != 47u8 {
+						outLen = outLen - 1u64
+					}
+					if outLen > 0u64 {
+						outLen = outLen - 1u64
+					}
+					continue
+				}
+				if outLen + 1u64 + segLen >= outCap {
+					return abi.LIN_PAL_ERR_INVALID
+				}
+				*(out + (outLen as I64)) = 47u8
+				outLen = outLen + 1u64
+				CopyRawBytes(out + (outLen as I64), cwd + (segStart as I64), segLen)
+				outLen = outLen + segLen
+			}
+		}
+
+		var ri: U64 = 0u64
+		for ri < rawLen {
+			for ri < rawLen && *(raw + (ri as I64)) == 47u8 {
+				ri = ri + 1u64
+			}
+			let segStart = ri
+			for ri < rawLen && *(raw + (ri as I64)) != 47u8 {
+				ri = ri + 1u64
+			}
+			let segLen = ri - segStart
+			if segLen == 0u64 {
+				continue
+			}
+			if segLen == 1u64 && *(raw + (segStart as I64)) == 46u8 {
+				continue
+			}
+			if segLen == 2u64 && *(raw + (segStart as I64)) == 46u8 && *(raw + ((segStart + 1u64) as I64)) == 46u8 {
+				for outLen > 0u64 && *(out + ((outLen - 1u64) as I64)) != 47u8 {
+					outLen = outLen - 1u64
+				}
+				if outLen > 0u64 {
+					outLen = outLen - 1u64
+				}
+				continue
+			}
+			if outLen + 1u64 + segLen >= outCap {
+				return abi.LIN_PAL_ERR_INVALID
+			}
+			*(out + (outLen as I64)) = 47u8
+			outLen = outLen + 1u64
+			CopyRawBytes(out + (outLen as I64), raw + (segStart as I64), segLen)
+			outLen = outLen + segLen
+		}
+
+		if outLen == 0u64 {
+			*out = 47u8
+			outLen = 1u64
+		}
+		*(out + (outLen as I64)) = 0u8
+	}
+	outLen as I64
+}
+
+@NoGc
+fun NormalizeForCurrent(rawPtr: U64, rawLen: U64, out: *U8, outCap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) != 0u64 && (*proc).cwdLen > 0u64 {
+			return NormalizePath(&((*proc).cwdBuf[0]) as *U8, (*proc).cwdLen, rawPtr as *U8, rawLen, out, outCap)
+		}
+		var root: U8 = 47u8
+		NormalizePath(&root, 1u64, rawPtr as *U8, rawLen, out, outCap)
+	}
+}
+
+// --- Virtual Anonymous Pipe Pool (handles 10000..10031) ---
+
+@NoGc
+fun PipeAlloc(outRead: *I64, outWrite: *I64) -> Bool {
+	unsafe {
+		var s = 0
+		for s < PIPE_COUNT {
+			if !gPipes[s].active {
+				let buf = mm.PmmAllocPages(PIPE_BUF_PAGES)
+				if buf == 0u64 {
+					return false
+				}
+				mem.Zero(buf as *U8, PIPE_BUF_CAP as I64)
+				gPipes[s] = PipeSlot{
+					active: true
+					readOpen: true
+					writeOpen: true
+					pad: 0u8
+					bufPhys: buf
+					head: 0u64
+					tail: 0u64
+					used: 0u64
+				}
+				*outRead = PIPE_HANDLE_BASE + ((s as I64) * 2)
+				*outWrite = PIPE_HANDLE_BASE + ((s as I64) * 2) + 1
+				return true
+			}
+			s = s + 1
+		}
+	}
+	false
+}
+
+@NoGc
+fun PipeWrite(handle: I64, src: *U8, len: U64) -> I64 {
+	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	let rel = handle - PIPE_HANDLE_BASE
+	if (rel & 1) != 1 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	let slot = rel >> 1
+	unsafe {
+		if !gPipes[slot].active || !gPipes[slot].writeOpen {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		if !gPipes[slot].readOpen {
+			return abi.LIN_PAL_ERR_PIPE
+		}
+		if len == 0u64 {
+			return 0
+		}
+		let space = PIPE_BUF_CAP - gPipes[slot].used
+		let toWrite = if len < space { len } else { space }
+		let buf = gPipes[slot].bufPhys as *U8
+		var tail = gPipes[slot].tail
+		var i: U64 = 0u64
+		for i < toWrite {
+			*(buf + (tail as I64)) = *(src + (i as I64))
+			tail = tail + 1u64
+			if tail == PIPE_BUF_CAP {
+				tail = 0u64
+			}
+			i = i + 1u64
+		}
+		gPipes[slot].tail = tail
+		gPipes[slot].used = gPipes[slot].used + toWrite
+		toWrite as I64
+	}
+}
+
+@NoGc
+fun PipeRead(handle: I64, dst: *U8, cap: U64) -> I64 {
+	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	let rel = handle - PIPE_HANDLE_BASE
+	if (rel & 1) != 0 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	let slot = rel >> 1
+	unsafe {
+		if !gPipes[slot].active || !gPipes[slot].readOpen {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		if cap == 0u64 {
+			return 0
+		}
+		let avail = gPipes[slot].used
+		let toRead = if cap < avail { cap } else { avail }
+		let buf = gPipes[slot].bufPhys as *U8
+		var head = gPipes[slot].head
+		var i: U64 = 0u64
+		for i < toRead {
+			*(dst + (i as I64)) = *(buf + (head as I64))
+			head = head + 1u64
+			if head == PIPE_BUF_CAP {
+				head = 0u64
+			}
+			i = i + 1u64
+		}
+		gPipes[slot].head = head
+		gPipes[slot].used = gPipes[slot].used - toRead
+		toRead as I64
+	}
+}
+
+@NoGc
+fun PipeClose(handle: I64) -> I32 {
+	if handle < PIPE_HANDLE_BASE || handle >= PIPE_HANDLE_END {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let rel = handle - PIPE_HANDLE_BASE
+	let slot = rel >> 1
+	let isWrite = (rel & 1) == 1
+	unsafe {
+		if !gPipes[slot].active {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		if isWrite {
+			if !gPipes[slot].writeOpen {
+				return abi.LIN_PAL_ERR_INVALID as I32
+			}
+			gPipes[slot].writeOpen = false
+		} else {
+			if !gPipes[slot].readOpen {
+				return abi.LIN_PAL_ERR_INVALID as I32
+			}
+			gPipes[slot].readOpen = false
+		}
+		if !gPipes[slot].readOpen && !gPipes[slot].writeOpen {
+			if gPipes[slot].bufPhys != 0u64 {
+				mm.PmmFreePages(gPipes[slot].bufPhys, PIPE_BUF_PAGES)
+			}
+			gPipes[slot].bufPhys = 0u64
+			gPipes[slot].head = 0u64
+			gPipes[slot].tail = 0u64
+			gPipes[slot].used = 0u64
+			gPipes[slot].active = false
+		}
+	}
+	0i32
+}
+
+// --- Ring 3 Entry / Exit Trampolines ---
 
 @NoGc
 @Naked
@@ -169,6 +495,8 @@ fun OnUserFault(vec: U64, errCode: U64, rip: U64, cr2: U64) {
 	FinishCurrentProcess(abi.PROC_EXIT_FAULT, -1i32, vec, errCode, rip, cr2)
 }
 
+// --- User Heap Allocation ---
+
 @NoGc
 fun AllocUserPagesForCurrent(bytes: U64, align: U64) -> U64 {
 	unsafe {
@@ -177,7 +505,6 @@ fun AllocUserPagesForCurrent(bytes: U64, align: U64) -> U64 {
 			return 0u64
 		}
 		var effAlign = if align < abi.PAGE_SIZE { abi.PAGE_SIZE } else { align }
-		// Ensure power-of-two alignment
 		if (effAlign & (effAlign - 1u64)) != 0u64 {
 			var p: U64 = abi.PAGE_SIZE
 			for p < effAlign && p < (1u64 << 32u64) {
@@ -254,6 +581,828 @@ fun FreeUserPagesForCurrent(ptr: U64, bytes: U64) {
 	}
 }
 
+// --- Stdio Stream Routing (pipes vs null vs console) ---
+
+@NoGc
+fun WriteStreamForCurrent(stream: I32, ptr: U64, len: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) != 0u64 {
+			var fd = STDIO_FD_INHERIT
+			if stream == abi.LIN_PAL_STDOUT {
+				fd = (*proc).stdoutPipeId
+			} else if stream == abi.LIN_PAL_STDERR {
+				fd = (*proc).stderrPipeId
+			}
+			if fd == STDIO_FD_NULL {
+				return len as I64
+			}
+			if fd >= PIPE_HANDLE_BASE {
+				return PipeWrite(fd, ptr as *U8, len)
+			}
+		}
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).consoleWrite {
+			.Some(cb) => cb(stream, ptr as *U8, len)
+			.None => {
+				boot.SerialWriteBytes(ptr as *U8, len)
+				len as I64
+			}
+		}
+	}
+}
+
+@NoGc
+fun ReadStdinForCurrent(dst: U64, cap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) != 0u64 {
+			let fd = (*proc).stdinPipeId
+			if fd >= PIPE_HANDLE_BASE {
+				return PipeRead(fd, dst as *U8, cap)
+			}
+		}
+	}
+	0 // EOF when not piped
+}
+
+// --- Tier 1 FS PAL Syscall Callbacks (10..20) ---
+
+@NoGc
+fun FsOpenForCurrent(pathPtr: U64, pathLen: U64, flags: U32) -> I64 {
+	var norm: Array[U8, 256] = Array.Zero()
+	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+	if normLen < 0 {
+		return normLen
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsOpen {
+			.Some(cb) => cb(&norm[0] as *U8, normLen as U64, flags)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED
+		}
+	}
+}
+
+@NoGc
+fun FsReadForCurrent(handle: I64, dstPtr: U64, cap: U64) -> I64 {
+	if handle >= PIPE_HANDLE_BASE {
+		return PipeRead(handle, dstPtr as *U8, cap)
+	}
+	if handle < 0 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsRead {
+			.Some(cb) => cb(handle, dstPtr as *U8, cap)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED
+		}
+	}
+}
+
+@NoGc
+fun FsWriteForCurrent(handle: I64, srcPtr: U64, len: U64) -> I64 {
+	if handle >= PIPE_HANDLE_BASE {
+		return PipeWrite(handle, srcPtr as *U8, len)
+	}
+	if handle < 0 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsWrite {
+			.Some(cb) => cb(handle, srcPtr as *U8, len)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED
+		}
+	}
+}
+
+@NoGc
+fun FsCloseForCurrent(handle: I64) -> I32 {
+	if handle >= PIPE_HANDLE_BASE {
+		return PipeClose(handle)
+	}
+	if handle < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsClose {
+			.Some(cb) => cb(handle)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun FsStatForCurrent(pathPtr: U64, pathLen: U64, followLinks: I32, outSizePtr: U64, outKindPtr: U64) -> I32 {
+	var norm: Array[U8, 256] = Array.Zero()
+	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+	if normLen < 0 {
+		return normLen as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsStat {
+			.Some(cb) => cb(&norm[0] as *U8, normLen as U64, followLinks, outSizePtr as *I64, outKindPtr as *I64)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun FsReaddirForCurrent(pathPtr: U64, pathLen: U64, bufPtr: U64, bufCap: U64) -> I64 {
+	var norm: Array[U8, 256] = Array.Zero()
+	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+	if normLen < 0 {
+		return normLen
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsReaddir {
+			.Some(cb) => cb(&norm[0] as *U8, normLen as U64, bufPtr as *U8, bufCap)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED
+		}
+	}
+}
+
+@NoGc
+fun FsMkdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
+	var norm: Array[U8, 256] = Array.Zero()
+	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+	if normLen < 0 {
+		return normLen as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsMkdir {
+			.Some(cb) => cb(&norm[0] as *U8, normLen as U64)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun FsRemoveForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
+	var norm: Array[U8, 256] = Array.Zero()
+	let normLen = unsafe NormalizeForCurrent(pathPtr, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+	if normLen < 0 {
+		return normLen as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsRemove {
+			.Some(cb) => cb(&norm[0] as *U8, normLen as U64)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun FsRenameForCurrent(fromPtr: U64, fromLen: U64, toPtr: U64, toLen: U64) -> I32 {
+	var normFrom: Array[U8, 256] = Array.Zero()
+	let fromNormLen = unsafe NormalizeForCurrent(fromPtr, fromLen, &normFrom[0] as *U8, PROC_CWD_MAX)
+	if fromNormLen < 0 {
+		return fromNormLen as I32
+	}
+	var normTo: Array[U8, 256] = Array.Zero()
+	let toNormLen = unsafe NormalizeForCurrent(toPtr, toLen, &normTo[0] as *U8, PROC_CWD_MAX)
+	if toNormLen < 0 {
+		return toNormLen as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsRename {
+			.Some(cb) => cb(&normFrom[0] as *U8, fromNormLen as U64, &normTo[0] as *U8, toNormLen as U64)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun FsSeekForCurrent(handle: I64, offset: I64, whence: I32) -> I64 {
+	if handle >= PIPE_HANDLE_BASE {
+		return abi.LIN_PAL_ERR_PIPE
+	}
+	if handle < 0 {
+		return abi.LIN_PAL_ERR_INVALID
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsSeek {
+			.Some(cb) => cb(handle, offset, whence)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED
+		}
+	}
+}
+
+@NoGc
+fun FsSyncForCurrent(handle: I64) -> I32 {
+	if handle >= PIPE_HANDLE_BASE {
+		if handle < PIPE_HANDLE_END {
+			return 0i32
+		}
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	if handle < 0 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsSync {
+			.Some(cb) => cb(handle)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+// --- Tier 1 Process PAL Syscall Callbacks (21..29) ---
+
+@NoGc
+fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			return 0
+		}
+		let need = (*proc).argvLen
+		if dst == 0u64 || cap < need {
+			return need as I64
+		}
+		CopyRawBytes(dst as *U8, &((*proc).argvBuf[0]) as *U8, need)
+		need as I64
+	}
+}
+
+@NoGc
+fun ProcEnvForCurrent(keyPtr: U64, keyLen: U64, dstPtr: U64, cap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			return 0
+		}
+		let env = &((*proc).envBuf[0]) as *U8
+		let envLen = (*proc).envLen
+
+		// key == NULL: enumerate all entries as `KEY=VAL\0...`
+		if keyPtr == 0u64 {
+			if dstPtr == 0u64 || cap < envLen {
+				return envLen as I64
+			}
+			CopyRawBytes(dstPtr as *U8, env, envLen)
+			return envLen as I64
+		}
+
+		// key != NULL: look up exact key and return value without trailing NUL
+		let key = keyPtr as *U8
+		var off: U64 = 0u64
+		for off < envLen {
+			var end = off
+			for end < envLen && *(env + (end as I64)) != 0u8 {
+				end = end + 1u64
+			}
+			var eq = off
+			for eq < end && *(env + (eq as I64)) != 61u8 { // '='
+				eq = eq + 1u64
+			}
+			if eq < end {
+				let kLen = eq - off
+				if kLen == keyLen && BytesEqual(env + (off as I64), key, keyLen) {
+					let valStart = eq + 1u64
+					let valLen = end - valStart
+					if dstPtr == 0u64 || cap < valLen {
+						return valLen as I64
+					}
+					CopyRawBytes(dstPtr as *U8, env + (valStart as I64), valLen)
+					return valLen as I64
+				}
+			}
+			off = end + 1u64
+		}
+		abi.LIN_PAL_ERR_NOT_FOUND
+	}
+}
+
+@NoGc
+fun ProcGetcwdForCurrent(dstPtr: U64, cap: U64) -> I64 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			if dstPtr == 0u64 || cap < 1u64 {
+				return 1
+			}
+			*(dstPtr as *U8) = 47u8
+			return 1
+		}
+		let need = (*proc).cwdLen
+		if dstPtr == 0u64 || cap < need {
+			return need as I64
+		}
+		CopyRawBytes(dstPtr as *U8, &((*proc).cwdBuf[0]) as *U8, need)
+		need as I64
+	}
+}
+
+@NoGc
+fun ProcChdirForCurrent(pathPtr: U64, pathLen: U64) -> I32 {
+	unsafe {
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		var norm: Array[U8, 256] = Array.Zero()
+		let normLen = NormalizePath(&((*proc).cwdBuf[0]) as *U8, (*proc).cwdLen, pathPtr as *U8, pathLen, &norm[0] as *U8, PROC_CWD_MAX)
+		if normLen < 0 {
+			return normLen as I32
+		}
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).fsStat {
+			.Some(cb) => {
+				var sz: I64 = 0
+				var kind: I64 = 0
+				let rc = cb(&norm[0] as *U8, normLen as U64, 1i32, &sz, &kind)
+				if rc < 0i32 {
+					return rc
+				}
+				if kind != abi.LIN_PAL_FS_KIND_DIR {
+					return abi.LIN_PAL_ERR_NOT_DIR as I32
+				}
+			}
+			.None => {
+				return abi.LIN_PAL_ERR_UNSUPPORTED as I32
+			}
+		}
+		CopyRawBytes(&((*proc).cwdBuf[0]) as *U8, &norm[0] as *U8, normLen as U64)
+		(*proc).cwdBuf[normLen as I64] = 0u8
+		(*proc).cwdLen = normLen as U64
+		0i32
+	}
+}
+
+@NoGc
+fun EnvRemoveKey(env: *U8, envLen: U64, key: *U8, keyLen: U64) -> U64 {
+	var off: U64 = 0u64
+	var curLen = envLen
+	unsafe {
+		for off < curLen {
+			var end = off
+			for end < curLen && *(env + (end as I64)) != 0u8 {
+				end = end + 1u64
+			}
+			var eq = off
+			for eq < end && *(env + (eq as I64)) != 61u8 {
+				eq = eq + 1u64
+			}
+			let nextOff = if end < curLen { end + 1u64 } else { end }
+			if eq < end && (eq - off) == keyLen && BytesEqual(env + (off as I64), key, keyLen) {
+				let tailLen = curLen - nextOff
+				var i: U64 = 0u64
+				for i < tailLen {
+					*(env + ((off + i) as I64)) = *(env + ((nextOff + i) as I64))
+					i = i + 1u64
+				}
+				curLen = curLen - (nextOff - off)
+				continue
+			}
+			off = nextOff
+		}
+	}
+	curLen
+}
+
+@NoGc
+fun ProcSetenvForCurrent(keyPtr: U64, keyLen: U64, valPtr: U64, valLen: U64) -> I32 {
+	if keyPtr == 0u64 || keyLen == 0u64 {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	let key = keyPtr as *U8
+	unsafe {
+		var ki: U64 = 0u64
+		for ki < keyLen {
+			let ch = *(key + (ki as I64))
+			if ch == 0u8 || ch == 61u8 {
+				return abi.LIN_PAL_ERR_INVALID as I32
+			}
+			ki = ki + 1u64
+		}
+		let proc = gCurrentProc
+		if (proc as U64) == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		let env = &((*proc).envBuf[0]) as *U8
+		let envLen = (*proc).envLen
+
+		// Unset if val == NULL
+		if valPtr == 0u64 {
+			(*proc).envLen = EnvRemoveKey(env, envLen, key, keyLen)
+			return 0i32
+		}
+
+		// Stage new env into temporary buffer so capacity failure preserves existing env
+		var tmp: Array[U8, 2048] = Array.Zero()
+		CopyRawBytes(&tmp[0] as *U8, env, envLen)
+		var newLen = EnvRemoveKey(&tmp[0] as *U8, envLen, key, keyLen)
+		let entryLen = keyLen + 1u64 + valLen + 1u64
+		if entryLen < keyLen || newLen + entryLen < newLen || newLen + entryLen > PROC_ENV_MAX {
+			return abi.LIN_PAL_ERR_OTHER as I32
+		}
+		CopyRawBytes((&tmp[0] as *U8) + (newLen as I64), key, keyLen)
+		newLen = newLen + keyLen
+		tmp[newLen as I64] = 61u8 // '='
+		newLen = newLen + 1u64
+		if valLen > 0u64 {
+			CopyRawBytes((&tmp[0] as *U8) + (newLen as I64), valPtr as *U8, valLen)
+			newLen = newLen + valLen
+		}
+		tmp[newLen as I64] = 0u8
+		newLen = newLen + 1u64
+
+		CopyRawBytes(env, &tmp[0] as *U8, newLen)
+		(*proc).envLen = newLen
+		0i32
+	}
+}
+
+@NoGc
+fun HasDotASuffix(s: *U8, len: U64) -> Bool {
+	if len < 2u64 {
+		return false
+	}
+	unsafe {
+		let c0 = *(s + ((len - 2u64) as I64))
+		let c1 = *(s + ((len - 1u64) as I64))
+		c0 == 46u8 && (c1 == 97u8 || c1 == 65u8)
+	}
+}
+
+@NoGc
+fun TryLoadApp(
+	path: *U8,
+	pathLen: U64,
+	outPhys: *U64,
+	outPages: *U64,
+	outInit: *U64,
+	outEntry: *U64,
+	outShutdown: *U64,
+) -> I32 {
+	unsafe {
+		let hooks = arch.ArchGetHooks()
+		match (*hooks).loadAppFromPath {
+			.Some(cb) => cb(path, pathLen, outPhys, outPages, outInit, outEntry, outShutdown)
+			.None => abi.LIN_PAL_ERR_UNSUPPORTED as I32
+		}
+	}
+}
+
+@NoGc
+fun ResolveAndLoadApp(
+	childCwd: *U8,
+	childCwdLen: U64,
+	arg0: *U8,
+	arg0Len: U64,
+	outPhys: *U64,
+	outPages: *U64,
+	outInit: *U64,
+	outEntry: *U64,
+	outShutdown: *U64,
+) -> I32 {
+	var cand: Array[U8, 256] = Array.Zero()
+
+	// 1. Exact path normalized against childCwd
+	let c1Len = unsafe NormalizePath(childCwd, childCwdLen, arg0, arg0Len, &cand[0] as *U8, PROC_CWD_MAX)
+	if c1Len > 0 {
+		let rc = TryLoadApp(unsafe { &cand[0] as *U8 }, c1Len as U64, outPhys, outPages, outInit, outEntry, outShutdown)
+		if rc == 0i32 {
+			return 0i32
+		}
+		if rc == abi.LIN_PAL_ERR_UNSUPPORTED as I32 {
+			return rc
+		}
+	}
+
+	// 2. If relative without leading '/', try /apps/<arg0>, /apps/<arg0>.a, /apps/<arg0>.A
+	let isAbs = unsafe { arg0Len > 0u64 && *arg0 == 47u8 }
+	if !isAbs && arg0Len + 9u64 < PROC_CWD_MAX {
+		let pfx = "/apps/"
+		let pfxBytes = pfx.Bytes()
+		var i = 0
+		unsafe {
+			for i < pfxBytes.Len() {
+				cand[i] = pfxBytes[i]
+				i = i + 1
+			}
+			CopyRawBytes((&cand[0] as *U8) + (i as I64), arg0, arg0Len)
+			let baseLen = (i as U64) + arg0Len
+			cand[baseLen as I64] = 0u8
+			if TryLoadApp(&cand[0] as *U8, baseLen, outPhys, outPages, outInit, outEntry, outShutdown) == 0i32 {
+				return 0i32
+			}
+			if !HasDotASuffix(arg0, arg0Len) {
+				cand[baseLen as I64] = 46u8 // '.'
+				cand[(baseLen + 1u64) as I64] = 97u8 // 'a'
+				cand[(baseLen + 2u64) as I64] = 0u8
+				if TryLoadApp(&cand[0] as *U8, baseLen + 2u64, outPhys, outPages, outInit, outEntry, outShutdown) == 0i32 {
+					return 0i32
+				}
+				cand[(baseLen + 1u64) as I64] = 65u8 // 'A'
+				if TryLoadApp(&cand[0] as *U8, baseLen + 2u64, outPhys, outPages, outInit, outEntry, outShutdown) == 0i32 {
+					return 0i32
+				}
+			}
+		}
+	}
+	abi.LIN_PAL_ERR_NOT_FOUND as I32
+}
+
+@NoGc
+fun AllocChildRecord() -> I64 {
+	unsafe {
+		var i = 0
+		for i < MAX_CHILDREN {
+			if !gChildren[i].active {
+				gChildren[i] = ChildRecord{
+					active: true
+					pad0: 0u8
+					pad1: 0u8
+					pad2: 0u8
+					exitCode: 0i32
+				}
+				return i as I64
+			}
+			i = i + 1
+		}
+	}
+	-1
+}
+
+@NoGc
+fun ProcSpawnForCurrent(argsPtr: U64) -> I64 {
+	unsafe {
+		let parent = gCurrentProc
+		if (parent as U64) == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		let cr3 = (*parent).cr3
+		let args = *(argsPtr as *abi.ProcSpawnArgs)
+
+		if (args.nulArgv as U64) == 0u64 || args.argvBytes == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		if !mm.VmmIsUserRangeMapped(cr3, args.nulArgv as U64, args.argvBytes, false) {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+		if (args.cwd as U64) != 0u64 && args.cwdLen > 0u64 {
+			if !mm.VmmIsUserRangeMapped(cr3, args.cwd as U64, args.cwdLen, false) {
+				return abi.LIN_PAL_ERR_INVALID
+			}
+		}
+		if (args.nulEnv as U64) != 0u64 && args.envBytes > 0u64 {
+			if !mm.VmmIsUserRangeMapped(cr3, args.nulEnv as U64, args.envBytes, false) {
+				return abi.LIN_PAL_ERR_INVALID
+			}
+		}
+		if (args.outPipes3 as U64) != 0u64 {
+			if !mm.VmmIsUserRangeMapped(cr3, args.outPipes3 as U64, 24u64, true) {
+				return abi.LIN_PAL_ERR_INVALID
+			}
+		}
+
+		// Copy argv, cwd, env from parent user space before switching contexts
+		var childArgv: Array[U8, 256] = Array.Zero()
+		let childArgvLen = if args.argvBytes > PROC_ARGV_MAX { PROC_ARGV_MAX } else { args.argvBytes }
+		CopyRawBytes(&childArgv[0] as *U8, args.nulArgv, childArgvLen)
+
+		// Extract arg0 (bytes up to first NUL or childArgvLen)
+		var arg0Len: U64 = 0u64
+		for arg0Len < childArgvLen && childArgv[arg0Len as I64] != 0u8 {
+			arg0Len = arg0Len + 1u64
+		}
+		if arg0Len == 0u64 {
+			return abi.LIN_PAL_ERR_INVALID
+		}
+
+		var childCwd: Array[U8, 256] = Array.Zero()
+		var childCwdLen: U64 = 1u64
+		if (args.cwd as U64) != 0u64 && args.cwdLen > 0u64 {
+			let n = NormalizePath(
+				&((*parent).cwdBuf[0]) as *U8,
+				(*parent).cwdLen,
+				args.cwd,
+				args.cwdLen,
+				&childCwd[0] as *U8,
+				PROC_CWD_MAX,
+			)
+			if n < 0 {
+				return n
+			}
+			childCwdLen = n as U64
+		} else {
+			CopyRawBytes(&childCwd[0] as *U8, &((*parent).cwdBuf[0]) as *U8, (*parent).cwdLen)
+			childCwdLen = (*parent).cwdLen
+			childCwd[childCwdLen as I64] = 0u8
+		}
+
+		var childEnv: Array[U8, 2048] = Array.Zero()
+		var childEnvLen: U64 = 0u64
+		if (args.nulEnv as U64) == 0u64 {
+			// Inherit parent environment
+			childEnvLen = (*parent).envLen
+			CopyRawBytes(&childEnv[0] as *U8, &((*parent).envBuf[0]) as *U8, childEnvLen)
+		} else {
+			// Explicit child environment (envBytes == 0 => empty env)
+			childEnvLen = if args.envBytes > PROC_ENV_MAX { PROC_ENV_MAX } else { args.envBytes }
+			if childEnvLen > 0u64 {
+				CopyRawBytes(&childEnv[0] as *U8, args.nulEnv, childEnvLen)
+			}
+		}
+
+		if gSharedPalPhys == 0u64 || gSharedPalSize == 0u64 {
+			return abi.LIN_PAL_ERR_OTHER
+		}
+
+		// Load child ET_REL image from filesystem via kernel hook
+		var appPhys: U64 = 0u64
+		var appPages: U64 = 0u64
+		var initRip: U64 = 0u64
+		var entryRip: U64 = 0u64
+		var shutdownRip: U64 = 0u64
+		let loadRc = ResolveAndLoadApp(
+			&childCwd[0] as *U8,
+			childCwdLen,
+			&childArgv[0] as *U8,
+			arg0Len,
+			&appPhys,
+			&appPages,
+			&initRip,
+			&entryRip,
+			&shutdownRip,
+		)
+		if loadRc < 0i32 {
+			return loadRc as I64
+		}
+
+		let childHandle = AllocChildRecord()
+		if childHandle < 0 {
+			mm.PmmFreePages(appPhys, appPages)
+			return abi.LIN_PAL_ERR_OTHER
+		}
+
+		let pid = gNextPid
+		gNextPid = gNextPid + 1u64
+		let child = ProcCreate(pid)
+		if (child as U64) == 0u64 {
+			gChildren[childHandle].active = false
+			mm.PmmFreePages(appPhys, appPages)
+			return abi.LIN_PAL_ERR_OTHER
+		}
+
+		if !ProcMapSharedPal(child, gSharedPalPhys, gSharedPalSize) ||
+				!ProcMapUserRegion(child, abi.USER_APP_BASE, appPhys, appPages * abi.PAGE_SIZE, true) ||
+				!ProcAllocUserStack(child) {
+			ProcDestroy(child)
+			gChildren[childHandle].active = false
+			mm.PmmFreePages(appPhys, appPages)
+			return abi.LIN_PAL_ERR_OTHER
+		}
+
+		ProcSetArgv(child, &childArgv[0] as *U8, childArgvLen)
+		ProcSetCwd(child, &childCwd[0] as *U8, childCwdLen)
+		CopyRawBytes(&((*child).envBuf[0]) as *U8, &childEnv[0] as *U8, childEnvLen)
+		(*child).envLen = childEnvLen
+
+		// Set up stdio redirection / anonymous pipes
+		let stdinMode = (args.stdioFlags >> abi.LIN_PAL_STDIO_STDIN_SHIFT) & abi.LIN_PAL_STDIO_MASK
+		let stdoutMode = (args.stdioFlags >> abi.LIN_PAL_STDIO_STDOUT_SHIFT) & abi.LIN_PAL_STDIO_MASK
+		let stderrMode = (args.stdioFlags >> abi.LIN_PAL_STDIO_STDERR_SHIFT) & abi.LIN_PAL_STDIO_MASK
+
+		var parentStdinWr: I64 = -1
+		var parentStdoutRd: I64 = -1
+		var parentStderrRd: I64 = -1
+
+		if stdinMode == abi.LIN_PAL_STDIO_PIPED {
+			var rdEnd: I64 = -1
+			var wrEnd: I64 = -1
+			if !PipeAlloc(&rdEnd, &wrEnd) {
+				ProcDestroy(child)
+				gChildren[childHandle].active = false
+				mm.PmmFreePages(appPhys, appPages)
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			(*child).stdinPipeId = rdEnd
+			(*child).ownsStdinPipe = true
+			parentStdinWr = wrEnd
+		} else if stdinMode == abi.LIN_PAL_STDIO_NULL {
+			(*child).stdinPipeId = STDIO_FD_NULL
+		} else {
+			(*child).stdinPipeId = (*parent).stdinPipeId
+		}
+
+		if stdoutMode == abi.LIN_PAL_STDIO_PIPED {
+			var rdEnd: I64 = -1
+			var wrEnd: I64 = -1
+			if !PipeAlloc(&rdEnd, &wrEnd) {
+				if parentStdinWr >= PIPE_HANDLE_BASE {
+					_ = PipeClose(parentStdinWr)
+				}
+				ProcDestroy(child)
+				gChildren[childHandle].active = false
+				mm.PmmFreePages(appPhys, appPages)
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			(*child).stdoutPipeId = wrEnd
+			(*child).ownsStdoutPipe = true
+			parentStdoutRd = rdEnd
+		} else if stdoutMode == abi.LIN_PAL_STDIO_NULL {
+			(*child).stdoutPipeId = STDIO_FD_NULL
+		} else {
+			(*child).stdoutPipeId = (*parent).stdoutPipeId
+		}
+
+		if stderrMode == abi.LIN_PAL_STDIO_PIPED {
+			var rdEnd: I64 = -1
+			var wrEnd: I64 = -1
+			if !PipeAlloc(&rdEnd, &wrEnd) {
+				if parentStdinWr >= PIPE_HANDLE_BASE {
+					_ = PipeClose(parentStdinWr)
+				}
+				if parentStdoutRd >= PIPE_HANDLE_BASE {
+					_ = PipeClose(parentStdoutRd)
+				}
+				ProcDestroy(child)
+				gChildren[childHandle].active = false
+				mm.PmmFreePages(appPhys, appPages)
+				return abi.LIN_PAL_ERR_OTHER
+			}
+			(*child).stderrPipeId = wrEnd
+			(*child).ownsStderrPipe = true
+			parentStderrRd = rdEnd
+		} else if stderrMode == abi.LIN_PAL_STDIO_NULL {
+			(*child).stderrPipeId = STDIO_FD_NULL
+		} else {
+			(*child).stderrPipeId = (*parent).stderrPipeId
+		}
+
+		// Write parent pipe handles while parent CR3 is active
+		if (args.outPipes3 as U64) != 0u64 {
+			let outArr = args.outPipes3
+			*outArr = parentStdinWr
+			*(outArr + 1) = parentStdoutRd
+			*(outArr + 2) = parentStderrRd
+		}
+
+		// Run child synchronously; ProcRun saves & restores parent PCB, CR3, TSS.RSP0, PerCpu, and GS MSRs
+		let runRes = ProcRun(child, initRip, entryRip, shutdownRip)
+
+		let exitCode = if runRes.status == abi.PROC_EXIT_CLEAN {
+			runRes.exitCode
+		} else {
+			-1i32
+		}
+		gChildren[childHandle].exitCode = exitCode
+
+		// Destroy child (closes child's owned pipe ends; leaves parent's ends open!)
+		ProcDestroy(child)
+		mm.PmmFreePages(appPhys, appPages)
+
+		childHandle
+	}
+}
+
+@NoGc
+fun ProcWaitForCurrent(handle: I64, nonblock: I32, outExitCodePtr: U64) -> I32 {
+	_ = nonblock
+	if handle < 0 || handle >= MAX_CHILDREN {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		if !gChildren[handle].active {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		if outExitCodePtr != 0u64 {
+			*(outExitCodePtr as *I32) = gChildren[handle].exitCode
+		}
+		gChildren[handle].active = false
+	}
+	0i32
+}
+
+@NoGc
+fun ProcKillForCurrent(handle: I64) -> I32 {
+	if handle < 0 || handle >= MAX_CHILDREN {
+		return abi.LIN_PAL_ERR_INVALID as I32
+	}
+	unsafe {
+		if !gChildren[handle].active {
+			return abi.LIN_PAL_ERR_INVALID as I32
+		}
+		gChildren[handle].active = false
+	}
+	0i32
+}
+
+// --- User Entry Stub ---
+
 @NoGc
 fun WriteUserEntryStub(stubPhys: U64) {
 	// Writes tiny Ring 3 entry trampoline at USER_STUB_BASE (read-only executable):
@@ -289,9 +1438,18 @@ fun WriteUserEntryStub(stubPhys: U64) {
 			*(dst + i) = code[i]
 			i = i + 1
 		}
-		// Trailing ud2 (never reached after SYS_PAL_EXIT)
 		*(dst + 32) = 0x0Fu8
 		*(dst + 33) = 0x0Bu8
+	}
+}
+
+// --- Public Process API ---
+
+@NoGc
+pub fun ProcSetSharedPal(palPhys: U64, palSize: U64) {
+	unsafe {
+		gSharedPalPhys = palPhys
+		gSharedPalSize = palSize
 	}
 }
 
@@ -301,38 +1459,37 @@ pub fun ProcSetArgv(proc: *Process, ptr: *U8, len: U64) {
 		if (proc as U64) == 0u64 {
 			return
 		}
-		mem.Zero(&(*proc).argvBuf[0] as *U8, 256)
+		mem.Zero(&(*proc).argvBuf[0] as *U8, PROC_ARGV_MAX as I64)
 		if (ptr as U64) == 0u64 || len == 0u64 {
 			(*proc).argvLen = 0u64
 			return
 		}
-		let n = if len > 256u64 { 256u64 } else { len }
-		var i: U64 = 0u64
-		for i < n {
-			(*proc).argvBuf[i as I64] = *(ptr + (i as I64))
-			i = i + 1u64
-		}
+		let n = if len > PROC_ARGV_MAX { PROC_ARGV_MAX } else { len }
+		CopyRawBytes(&(*proc).argvBuf[0] as *U8, ptr, n)
 		(*proc).argvLen = n
 	}
 }
 
 @NoGc
-fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
+pub fun ProcSetCwd(proc: *Process, ptr: *U8, len: U64) {
 	unsafe {
-		let proc = gCurrentProc
 		if (proc as U64) == 0u64 {
-			return 0
+			return
 		}
-		let need = (*proc).argvLen
-		if dst == 0u64 || cap < need {
-			return need as I64
+		mem.Zero(&(*proc).cwdBuf[0] as *U8, PROC_CWD_MAX as I64)
+		if (ptr as U64) == 0u64 || len == 0u64 {
+			(*proc).cwdBuf[0] = 47u8
+			(*proc).cwdLen = 1u64
+			return
 		}
-		var i: U64 = 0u64
-		for i < need {
-			*((dst + i) as *U8) = (*proc).argvBuf[i as I64]
-			i = i + 1u64
+		var root: U8 = 47u8
+		let n = NormalizePath(&root, 1u64, ptr, len, &(*proc).cwdBuf[0] as *U8, PROC_CWD_MAX)
+		if n <= 0 {
+			(*proc).cwdBuf[0] = 47u8
+			(*proc).cwdLen = 1u64
+		} else {
+			(*proc).cwdLen = n as U64
 		}
-		need as I64
 	}
 }
 
@@ -340,17 +1497,41 @@ fun ReadArgvForCurrent(dst: U64, cap: U64) -> I64 {
 pub fun ProcInit() {
 	unsafe {
 		mem.Zero(&gProcs[0] as *U8, SizeOf[Array[Process, 16]]())
+		mem.Zero(&gPipes[0] as *U8, SizeOf[Array[PipeSlot, 16]]())
+		mem.Zero(&gChildren[0] as *U8, SizeOf[Array[ChildRecord, 32]]())
 		gCurrentProc = 0 as I64 as *Process
 		gProcInitialized = true
 	}
 	arch.ArchSetUserFaultHandler(.Some(CFunc.Of(OnUserFault)))
-	arch.ArchSetProcessCallbacks(
-		.Some(CFunc.Of(AllocUserPagesForCurrent)),
-		.Some(CFunc.Of(FreeUserPagesForCurrent)),
-		.Some(CFunc.Of(OnUserExit)),
-		.Some(CFunc.Of(OnUserAbort)),
-	)
-	arch.ArchSetProcArgsCallback(.Some(CFunc.Of(ReadArgvForCurrent)))
+
+	var cbs: arch.ProcSyscallCallbacks = arch.ProcSyscallCallbacks{
+		allocPages: .Some(CFunc.Of(AllocUserPagesForCurrent))
+		freePages: .Some(CFunc.Of(FreeUserPagesForCurrent))
+		writeStream: .Some(CFunc.Of(WriteStreamForCurrent))
+		onExit: .Some(CFunc.Of(OnUserExit))
+		onAbort: .Some(CFunc.Of(OnUserAbort))
+		fsOpen: .Some(CFunc.Of(FsOpenForCurrent))
+		fsRead: .Some(CFunc.Of(FsReadForCurrent))
+		fsWrite: .Some(CFunc.Of(FsWriteForCurrent))
+		fsClose: .Some(CFunc.Of(FsCloseForCurrent))
+		fsStat: .Some(CFunc.Of(FsStatForCurrent))
+		fsReaddir: .Some(CFunc.Of(FsReaddirForCurrent))
+		fsMkdir: .Some(CFunc.Of(FsMkdirForCurrent))
+		fsRemove: .Some(CFunc.Of(FsRemoveForCurrent))
+		fsRename: .Some(CFunc.Of(FsRenameForCurrent))
+		fsSeek: .Some(CFunc.Of(FsSeekForCurrent))
+		fsSync: .Some(CFunc.Of(FsSyncForCurrent))
+		procArgs: .Some(CFunc.Of(ReadArgvForCurrent))
+		procEnv: .Some(CFunc.Of(ProcEnvForCurrent))
+		procGetcwd: .Some(CFunc.Of(ProcGetcwdForCurrent))
+		procChdir: .Some(CFunc.Of(ProcChdirForCurrent))
+		procSetenv: .Some(CFunc.Of(ProcSetenvForCurrent))
+		procReadStdin: .Some(CFunc.Of(ReadStdinForCurrent))
+		procSpawn: .Some(CFunc.Of(ProcSpawnForCurrent))
+		procWait: .Some(CFunc.Of(ProcWaitForCurrent))
+		procKill: .Some(CFunc.Of(ProcKillForCurrent))
+	}
+	arch.ArchSetProcSyscallCallbacks(&cbs)
 }
 
 @NoGc
@@ -410,6 +1591,11 @@ pub fun ProcCreate(pid: U64) -> *Process {
 		(*slot).kernelStackTop = (kstack + (PROC_KSTACK_PAGES * abi.PAGE_SIZE)) & 0xFFFFFFFFFFFFFFF0u64
 		(*slot).userHeapNext = abi.USER_HEAP_BASE
 		(*slot).userStubPhys = stubPhys
+		(*slot).cwdBuf[0] = 47u8 // '/'
+		(*slot).cwdLen = 1u64
+		(*slot).stdinPipeId = STDIO_FD_INHERIT
+		(*slot).stdoutPipeId = STDIO_FD_INHERIT
+		(*slot).stderrPipeId = STDIO_FD_INHERIT
 		slot
 	}
 }
@@ -512,8 +1698,14 @@ pub fun ProcRun(proc: *Process, initRip: U64, entryRip: U64, shutdownRip: U64) -
 			}
 		}
 
+		// Save previous process & GS MSR state on kernel stack so nested proc_spawn
+		// safely returns to parent's SyscallDispatch with swapgs state intact.
+		let prevProc = gCurrentProc
 		let prevFlags = arch.ArchReadFlags()
 		arch.ArchDisableInterrupts()
+		let prevGsBase = arch.ArchGetGsBase()
+		let prevKernelGsBase = arch.ArchGetKernelGsBase()
+		let prevPid = if (prevProc as U64) != 0u64 { (*prevProc).pid } else { 0u64 }
 
 		(*proc).result = abi.ProcRunResult{
 			status: abi.PROC_EXIT_CLEAN
@@ -548,10 +1740,11 @@ pub fun ProcRun(proc: *Process, initRip: U64, entryRip: U64, shutdownRip: U64) -
 		let outRes = (*proc).result
 		let savedFlags = (*proc).ctx.savedFlags
 
-		gCurrentProc = 0 as I64 as *Process
+		gCurrentProc = prevProc
 		arch.ArchSetTssRsp0(savedTss)
 		arch.ArchSetKernelRsp(savedKsp)
-		arch.ArchSetCurrentPid(0u64)
+		arch.ArchSetCurrentPid(prevPid)
+		arch.ArchSetGsBases(prevGsBase, prevKernelGsBase)
 
 		if (savedFlags & 0x200u64) != 0u64 {
 			arch.ArchEnableInterrupts()
@@ -568,6 +1761,20 @@ pub fun ProcDestroy(proc: *Process) {
 		}
 		if gCurrentProc == proc {
 			gCurrentProc = 0 as I64 as *Process
+		}
+
+		// Close any pipe ends owned exclusively by this process
+		if (*proc).ownsStdinPipe && (*proc).stdinPipeId >= PIPE_HANDLE_BASE {
+			_ = PipeClose((*proc).stdinPipeId)
+			(*proc).ownsStdinPipe = false
+		}
+		if (*proc).ownsStdoutPipe && (*proc).stdoutPipeId >= PIPE_HANDLE_BASE {
+			_ = PipeClose((*proc).stdoutPipeId)
+			(*proc).ownsStdoutPipe = false
+		}
+		if (*proc).ownsStderrPipe && (*proc).stderrPipeId >= PIPE_HANDLE_BASE {
+			_ = PipeClose((*proc).stderrPipeId)
+			(*proc).ownsStderrPipe = false
 		}
 
 		// Free user stack physical frames
